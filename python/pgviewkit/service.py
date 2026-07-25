@@ -723,6 +723,8 @@ class PGViewService:
             ):
                 view = self._view(view_name)
                 async with self._subscription_limiter:
+                    if stop_signal.is_set():
+                        return
                     iterator = await self._guarded_call(
                         self.backend.subscribe,
                         self.program.name,
@@ -742,6 +744,8 @@ class PGViewService:
                             # SDK blocks on an HTTP socket. The pre/post probes
                             # discard a batch when lifecycle or drain wins.
                             await self._guarded_subscription_probe()
+                            if stop_signal.is_set():
+                                return
                             item = await self._subscription_call(
                                 _next_or_end,
                                 iterator,

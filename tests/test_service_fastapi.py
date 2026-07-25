@@ -1467,6 +1467,101 @@ async def test_aclose_signals_blocked_stream_discards_batch_and_retains_permit()
 
 
 @pytest.mark.asyncio
+async def test_aclose_does_not_construct_stream_waiting_for_lifetime_permit() -> None:
+    backend = _Backend(batches=(_batch(sequence=1),))
+    service = PGViewService(
+        backend,
+        _program(),
+        view_names={"artist_sales"},
+        max_subscription_concurrency=1,
+    )
+    first = service.subscribe("artist_sales")
+    second = service.subscribe("artist_sales")
+    assert (await anext(first)).sequence == 1
+    second_finished = anyio.Event()
+
+    async def consume_second() -> None:
+        with pytest.raises(StopAsyncIteration):
+            await anext(second)
+        second_finished.set()
+
+    async def close_service() -> None:
+        await service.aclose()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume_second)
+        with anyio.fail_after(1):
+            while service.active_operations != 2:
+                await anyio.lowlevel.checkpoint()
+        task_group.start_soon(close_service)
+        with anyio.fail_after(1):
+            while service.state is PGViewServiceState.OPEN:
+                await anyio.lowlevel.checkpoint()
+
+        assert backend.subscription_calls == [
+            (
+                "chinook",
+                "artist_sales",
+                {
+                    "include_snapshot": True,
+                    "backpressure": True,
+                    "timeout_s": 30.0,
+                    "max_batches": None,
+                },
+            )
+        ]
+        assert second_finished.is_set() is False
+        await first.aclose()
+        with anyio.fail_after(1):
+            await second_finished.wait()
+
+    assert len(backend.subscription_calls) == 1
+    assert service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_aclose_after_subscription_probe_never_enters_blocking_next() -> None:
+    backend = _BlockingSubscriptionBackend()
+    probe_entered = anyio.Event()
+    probe_release = anyio.Event()
+
+    async def execute(operation: Callable[[], Any]) -> Any:
+        function = getattr(operation, "func", None)
+        if getattr(function, "__name__", None) == "status":
+            probe_entered.set()
+            await probe_release.wait()
+        return operation()
+
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        async_deployment_executor=execute,
+    )
+    subscription = service.subscribe("artist_sales")
+    consume_finished = anyio.Event()
+
+    async def consume() -> None:
+        with pytest.raises(StopAsyncIteration):
+            await anext(subscription)
+        consume_finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume)
+        await probe_entered.wait()
+        task_group.start_soon(service.aclose)
+        with anyio.fail_after(1):
+            while service.state is PGViewServiceState.OPEN:
+                await anyio.lowlevel.checkpoint()
+        probe_release.set()
+        with anyio.fail_after(1):
+            await consume_finished.wait()
+
+    assert backend.next_entered.is_set() is False
+    assert service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
 async def test_subscription_close_is_shielded_until_blocking_sdk_close_returns() -> None:
     backend = _BlockingCloseBackend()
     service = _service(backend)
