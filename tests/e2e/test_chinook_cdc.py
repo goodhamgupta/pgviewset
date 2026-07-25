@@ -8,6 +8,7 @@ observed and reported but are not required to be transaction-atomic.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -22,27 +23,31 @@ from importlib import metadata
 from typing import Any
 from urllib.parse import urlsplit
 
+import anyio
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, text
 
 from pgviewkit import (
     CompilationProfile,
-    DeploymentController,
-    DeploymentManifest,
+    ControllerCompatibilityError,
+    DeploymentDisposition,
     FelderaBackend,
     MaterializedView,
-    PipelineSpec,
+    NativePostgresPipeline,
+    NativePostgresSourceBinding,
     PipelineState,
     PostgresAdvisoryLock,
     PostgresCDCConfig,
     PostgresDeploymentLedger,
-    PostgresPreflightEvidence,
+    PostgresDeploymentLedgerReader,
     RuntimeIdentity,
-    compile_pipeline,
+    SubscriptionMessageKind,
+    create_router,
     generate_postgres_setup,
     generate_postgres_state_store_setup,
-    reflect_table,
-    source_schema_fingerprint,
+    postgres_cdc_state_is_reset,
     validate_logical_replication,
 )
 from pgviewkit.capabilities import NativePostgresCdcCapability
@@ -78,8 +83,33 @@ FELDERA_IMAGE_DIGEST = "sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b06
 FELDERA_BUILD_ID = "feldera-official-0.324.0-arm64"
 FELDERA_PLATFORM = "linux/arm64"
 SDK_VERSION = metadata.version("feldera")
-SOURCE_TABLES = ("customer", "invoice", "invoice_line")
+SOURCE_TABLES = (
+    "genre",
+    "media_type",
+    "artist",
+    "album",
+    "track",
+    "employee",
+    "customer",
+    "invoice",
+    "invoice_line",
+    "playlist",
+    "playlist_track",
+)
 PUBLICATIONS = {table_name: f"pgviewkit_chinook_{table_name}_e2e" for table_name in SOURCE_TABLES}
+EXPECTED_SOURCE_COUNTS = {
+    "genre": 10,
+    "media_type": 3,
+    "artist": 14,
+    "album": 17,
+    "track": 30,
+    "employee": 5,
+    "customer": 5,
+    "invoice": 6,
+    "invoice_line": 30,
+    "playlist": 6,
+    "playlist_track": 72,
+}
 
 CUSTOMER_SALES_SQL = """
 SELECT
@@ -119,6 +149,195 @@ LEFT JOIN "invoice_line" AS il ON il."invoice_id" = i."invoice_id"
 GROUP BY i."invoice_id", i."customer_id", i."total"
 """.strip()
 
+TRACK_CATALOG_SQL = """
+SELECT
+    t."track_id" AS "track_id",
+    t."name" AS "track_name",
+    al."album_id" AS "album_id",
+    al."title" AS "album_title",
+    ar."artist_id" AS "artist_id",
+    ar."name" AS "artist_name",
+    g."genre_id" AS "genre_id",
+    g."name" AS "genre_name",
+    mt."media_type_id" AS "media_type_id",
+    mt."name" AS "media_type_name",
+    t."composer" AS "composer",
+    t."milliseconds" AS "milliseconds",
+    t."bytes" AS "bytes",
+    CAST(t."unit_price" AS DECIMAL(18, 2)) AS "unit_price"
+FROM "track" AS t
+JOIN "album" AS al ON al."album_id" = t."album_id"
+JOIN "artist" AS ar ON ar."artist_id" = al."artist_id"
+LEFT JOIN "genre" AS g ON g."genre_id" = t."genre_id"
+JOIN "media_type" AS mt ON mt."media_type_id" = t."media_type_id"
+WHERE t."milliseconds" >= 0
+""".strip()
+
+COUNTRY_REVENUE_SQL = """
+SELECT
+    COALESCE(i."billing_country", '') AS "country",
+    COUNT(DISTINCT i."invoice_id") AS "invoice_count",
+    COUNT(il."invoice_line_id") AS "line_count",
+    CAST(
+        COALESCE(
+            SUM(CAST(il."unit_price" * il."quantity" AS DECIMAL(18, 2))),
+            CAST(0 AS DECIMAL(18, 2))
+        )
+        AS DECIMAL(18, 2)
+    ) AS "revenue"
+FROM "invoice" AS i
+LEFT JOIN "invoice_line" AS il ON il."invoice_id" = i."invoice_id"
+GROUP BY COALESCE(i."billing_country", '')
+""".strip()
+
+GENRE_SALES_SQL = """
+SELECT
+    g."genre_id" AS "genre_id",
+    g."name" AS "genre_name",
+    COUNT(DISTINCT t."track_id") AS "track_count",
+    COUNT(il."invoice_line_id") AS "line_count",
+    COALESCE(SUM(CAST(il."quantity" AS BIGINT)), CAST(0 AS BIGINT)) AS "unit_count",
+    CAST(
+        COALESCE(
+            SUM(CAST(il."unit_price" * il."quantity" AS DECIMAL(18, 2))),
+            CAST(0 AS DECIMAL(18, 2))
+        )
+        AS DECIMAL(18, 2)
+    ) AS "revenue",
+    CAST(MIN(t."unit_price") AS DECIMAL(18, 2)) AS "min_track_price",
+    CAST(MAX(t."unit_price") AS DECIMAL(18, 2)) AS "max_track_price",
+    CAST(
+        ROUND(AVG(CAST(t."unit_price" AS DECIMAL(28, 8))), 4)
+        AS DECIMAL(18, 4)
+    )
+        AS "avg_track_price"
+FROM "genre" AS g
+LEFT JOIN "track" AS t ON t."genre_id" = g."genre_id"
+LEFT JOIN "invoice_line" AS il ON il."track_id" = t."track_id"
+GROUP BY g."genre_id", g."name"
+""".strip()
+
+PLAYLIST_TRACKS_SQL = """
+SELECT
+    p."playlist_id" AS "playlist_id",
+    pt."track_id" AS "track_id",
+    p."name" AS "playlist_name",
+    t."name" AS "track_name",
+    t."composer" AS "composer",
+    CAST(t."unit_price" AS DECIMAL(18, 2)) AS "unit_price"
+FROM "playlist" AS p
+JOIN "playlist_track" AS pt ON pt."playlist_id" = p."playlist_id"
+JOIN "track" AS t ON t."track_id" = pt."track_id"
+""".strip()
+
+CUSTOMER_SUPPORT_SQL = """
+SELECT
+    c."customer_id" AS "customer_id",
+    c."first_name" AS "first_name",
+    c."last_name" AS "last_name",
+    c."company" AS "company",
+    c."state" AS "state",
+    c."country" AS "country",
+    c."support_rep_id" AS "support_rep_id",
+    e."first_name" AS "support_first_name",
+    e."last_name" AS "support_last_name",
+    e."reports_to" AS "reports_to",
+    e."hire_date" AS "support_hire_date",
+    COUNT(i."invoice_id") AS "invoice_count",
+    CAST(
+        COALESCE(SUM(CAST(i."total" AS DECIMAL(18, 2))), CAST(0 AS DECIMAL(18, 2)))
+        AS DECIMAL(18, 2)
+    ) AS "declared_revenue"
+FROM "customer" AS c
+LEFT JOIN "employee" AS e ON e."employee_id" = c."support_rep_id"
+LEFT JOIN "invoice" AS i ON i."customer_id" = c."customer_id"
+GROUP BY
+    c."customer_id", c."first_name", c."last_name", c."company", c."state",
+    c."country", c."support_rep_id", e."first_name", e."last_name",
+    e."reports_to", e."hire_date"
+""".strip()
+
+SALES_STATISTICS_SQL = """
+SELECT
+    CAST(1 AS BIGINT) AS "metric_id",
+    COUNT(il."invoice_line_id") AS "line_count",
+    COUNT(DISTINCT il."invoice_id") AS "invoice_count",
+    COUNT(DISTINCT il."track_id") AS "distinct_track_count",
+    COALESCE(SUM(CAST(il."quantity" AS BIGINT)), CAST(0 AS BIGINT)) AS "unit_count",
+    CAST(MIN(il."unit_price") AS DECIMAL(18, 2)) AS "min_unit_price",
+    CAST(MAX(il."unit_price") AS DECIMAL(18, 2)) AS "max_unit_price",
+    CAST(
+        ROUND(AVG(CAST(il."unit_price" AS DECIMAL(28, 8))), 4)
+        AS DECIMAL(18, 4)
+    )
+        AS "avg_unit_price"
+FROM "invoice_line" AS il
+""".strip()
+
+EMPLOYEE_DIRECTORY_SQL = """
+SELECT
+    e."employee_id" AS "employee_id",
+    e."first_name" AS "first_name",
+    e."last_name" AS "last_name",
+    e."title" AS "title",
+    e."reports_to" AS "reports_to",
+    e."birth_date" AS "birth_date",
+    e."hire_date" AS "hire_date",
+    e."state" AS "state",
+    e."country" AS "country",
+    e."email" AS "email"
+FROM "employee" AS e
+""".strip()
+
+SOURCE_CARDINALITY_SQL = """
+SELECT 1 AS "source_id", 'genre' AS "source_name", COUNT(*) AS "row_count"
+FROM "genre"
+UNION ALL
+SELECT 2 AS "source_id", 'media_type' AS "source_name", COUNT(*) AS "row_count"
+FROM "media_type"
+UNION ALL
+SELECT 3 AS "source_id", 'artist' AS "source_name", COUNT(*) AS "row_count"
+FROM "artist"
+UNION ALL
+SELECT 4 AS "source_id", 'album' AS "source_name", COUNT(*) AS "row_count"
+FROM "album"
+UNION ALL
+SELECT 5 AS "source_id", 'track' AS "source_name", COUNT(*) AS "row_count"
+FROM "track"
+UNION ALL
+SELECT 6 AS "source_id", 'employee' AS "source_name", COUNT(*) AS "row_count"
+FROM "employee"
+UNION ALL
+SELECT 7 AS "source_id", 'customer' AS "source_name", COUNT(*) AS "row_count"
+FROM "customer"
+UNION ALL
+SELECT 8 AS "source_id", 'invoice' AS "source_name", COUNT(*) AS "row_count"
+FROM "invoice"
+UNION ALL
+SELECT 9 AS "source_id", 'invoice_line' AS "source_name", COUNT(*) AS "row_count"
+FROM "invoice_line"
+UNION ALL
+SELECT 10 AS "source_id", 'playlist' AS "source_name", COUNT(*) AS "row_count"
+FROM "playlist"
+UNION ALL
+SELECT 11 AS "source_id", 'playlist_track' AS "source_name", COUNT(*) AS "row_count"
+FROM "playlist_track"
+""".strip()
+
+ALBUM_TRACK_SUMMARY_SQL = """
+SELECT
+    al."album_id" AS "album_id",
+    al."title" AS "album_title",
+    COUNT(t."track_id") AS "track_count",
+    COALESCE(
+        SUM(CAST(t."milliseconds" AS BIGINT)),
+        CAST(0 AS BIGINT)
+    ) AS "total_milliseconds"
+FROM "album" AS al
+LEFT JOIN "track" AS t ON t."album_id" = al."album_id"
+GROUP BY al."album_id", al."title"
+""".strip()
+
 POSTGRES_ORACLES = {
     "customer_sales": """
         SELECT
@@ -147,12 +366,183 @@ POSTGRES_ORACLES = {
         GROUP BY i.invoice_id, i.customer_id, i.total
         ORDER BY i.invoice_id
     """,
+    "track_catalog": """
+        SELECT
+            t.track_id,
+            t.name AS track_name,
+            al.album_id,
+            al.title AS album_title,
+            ar.artist_id,
+            ar.name AS artist_name,
+            g.genre_id,
+            g.name AS genre_name,
+            mt.media_type_id,
+            mt.name AS media_type_name,
+            t.composer,
+            t.milliseconds,
+            t.bytes,
+            t.unit_price::numeric(18, 2) AS unit_price
+        FROM track AS t
+        JOIN album AS al ON al.album_id = t.album_id
+        JOIN artist AS ar ON ar.artist_id = al.artist_id
+        LEFT JOIN genre AS g ON g.genre_id = t.genre_id
+        JOIN media_type AS mt ON mt.media_type_id = t.media_type_id
+        WHERE t.milliseconds >= 0
+        ORDER BY t.track_id
+    """,
+    "country_revenue": """
+        SELECT
+            COALESCE(i.billing_country, '') AS country,
+            COUNT(DISTINCT i.invoice_id)::bigint AS invoice_count,
+            COUNT(il.invoice_line_id)::bigint AS line_count,
+            COALESCE(SUM(il.unit_price * il.quantity), 0)::numeric(18, 2) AS revenue
+        FROM invoice AS i
+        LEFT JOIN invoice_line AS il ON il.invoice_id = i.invoice_id
+        GROUP BY COALESCE(i.billing_country, '')
+        ORDER BY country
+    """,
+    "genre_sales": """
+        SELECT
+            g.genre_id,
+            g.name AS genre_name,
+            COUNT(DISTINCT t.track_id)::bigint AS track_count,
+            COUNT(il.invoice_line_id)::bigint AS line_count,
+            COALESCE(SUM(il.quantity), 0)::bigint AS unit_count,
+            COALESCE(SUM(il.unit_price * il.quantity), 0)::numeric(18, 2) AS revenue,
+            MIN(t.unit_price)::numeric(18, 2) AS min_track_price,
+            MAX(t.unit_price)::numeric(18, 2) AS max_track_price,
+            ROUND(AVG(t.unit_price), 4)::numeric(18, 4) AS avg_track_price
+        FROM genre AS g
+        LEFT JOIN track AS t ON t.genre_id = g.genre_id
+        LEFT JOIN invoice_line AS il ON il.track_id = t.track_id
+        GROUP BY g.genre_id, g.name
+        ORDER BY g.genre_id
+    """,
+    "playlist_tracks": """
+        SELECT
+            p.playlist_id,
+            pt.track_id,
+            p.name AS playlist_name,
+            t.name AS track_name,
+            t.composer,
+            t.unit_price::numeric(18, 2) AS unit_price
+        FROM playlist AS p
+        JOIN playlist_track AS pt ON pt.playlist_id = p.playlist_id
+        JOIN track AS t ON t.track_id = pt.track_id
+        ORDER BY p.playlist_id, pt.track_id
+    """,
+    "customer_support": """
+        SELECT
+            c.customer_id,
+            c.first_name,
+            c.last_name,
+            c.company,
+            c.state,
+            c.country,
+            c.support_rep_id,
+            e.first_name AS support_first_name,
+            e.last_name AS support_last_name,
+            e.reports_to,
+            e.hire_date AS support_hire_date,
+            COUNT(i.invoice_id)::bigint AS invoice_count,
+            COALESCE(SUM(i.total), 0)::numeric(18, 2) AS declared_revenue
+        FROM customer AS c
+        LEFT JOIN employee AS e ON e.employee_id = c.support_rep_id
+        LEFT JOIN invoice AS i ON i.customer_id = c.customer_id
+        GROUP BY
+            c.customer_id, c.first_name, c.last_name, c.company, c.state,
+            c.country, c.support_rep_id, e.first_name, e.last_name,
+            e.reports_to, e.hire_date
+        ORDER BY c.customer_id
+    """,
+    "sales_statistics": """
+        SELECT
+            1::bigint AS metric_id,
+            COUNT(il.invoice_line_id)::bigint AS line_count,
+            COUNT(DISTINCT il.invoice_id)::bigint AS invoice_count,
+            COUNT(DISTINCT il.track_id)::bigint AS distinct_track_count,
+            COALESCE(SUM(il.quantity), 0)::bigint AS unit_count,
+            MIN(il.unit_price)::numeric(18, 2) AS min_unit_price,
+            MAX(il.unit_price)::numeric(18, 2) AS max_unit_price,
+            ROUND(AVG(il.unit_price), 4)::numeric(18, 4) AS avg_unit_price
+        FROM invoice_line AS il
+        ORDER BY metric_id
+    """,
+    "employee_directory": """
+        SELECT
+            e.employee_id,
+            e.first_name,
+            e.last_name,
+            e.title,
+            e.reports_to,
+            e.birth_date,
+            e.hire_date,
+            e.state,
+            e.country,
+            e.email
+        FROM employee AS e
+        ORDER BY e.employee_id
+    """,
+    "source_cardinality": """
+        SELECT 1 AS source_id, 'genre' AS source_name, COUNT(*)::bigint AS row_count
+        FROM genre
+        UNION ALL
+        SELECT 2, 'media_type', COUNT(*)::bigint FROM media_type
+        UNION ALL
+        SELECT 3, 'artist', COUNT(*)::bigint FROM artist
+        UNION ALL
+        SELECT 4, 'album', COUNT(*)::bigint FROM album
+        UNION ALL
+        SELECT 5, 'track', COUNT(*)::bigint FROM track
+        UNION ALL
+        SELECT 6, 'employee', COUNT(*)::bigint FROM employee
+        UNION ALL
+        SELECT 7, 'customer', COUNT(*)::bigint FROM customer
+        UNION ALL
+        SELECT 8, 'invoice', COUNT(*)::bigint FROM invoice
+        UNION ALL
+        SELECT 9, 'invoice_line', COUNT(*)::bigint FROM invoice_line
+        UNION ALL
+        SELECT 10, 'playlist', COUNT(*)::bigint FROM playlist
+        UNION ALL
+        SELECT 11, 'playlist_track', COUNT(*)::bigint FROM playlist_track
+        ORDER BY source_id
+    """,
+    "album_track_summary": """
+        SELECT
+            al.album_id,
+            al.title AS album_title,
+            COUNT(t.track_id)::bigint AS track_count,
+            COALESCE(SUM(t.milliseconds), 0)::bigint AS total_milliseconds
+        FROM album AS al
+        LEFT JOIN track AS t ON t.album_id = al.album_id
+        GROUP BY al.album_id, al.title
+        ORDER BY al.album_id
+    """,
 }
 
 VIEW_KEYS = {
-    "customer_sales": "customer_id",
-    "invoice_totals": "invoice_id",
+    "customer_sales": ("customer_id",),
+    "invoice_totals": ("invoice_id",),
+    "track_catalog": ("track_id",),
+    "country_revenue": ("country",),
+    "genre_sales": ("genre_id",),
+    "playlist_tracks": ("playlist_id", "track_id"),
+    "customer_support": ("customer_id",),
+    "sales_statistics": ("metric_id",),
+    "employee_directory": ("employee_id",),
+    "source_cardinality": ("source_id",),
+    "album_track_summary": ("album_id",),
 }
+BASE_VIEW_NAMES = tuple(
+    view_name for view_name in POSTGRES_ORACLES if view_name != "album_track_summary"
+)
+UPGRADE_VIEW_NAMES = tuple(POSTGRES_ORACLES)
+E2E_CURSOR_SIGNING_KEY = b"pgviewkit-e2e-shared-cursor-signing-key-v2"
+E2E_DEPLOYMENT_IDENTITY_KEY = b"pgviewkit-e2e-deployment-identity-key-v1"
+TOAST_PROBE_COMPOSER = "".join(
+    hashlib.sha256(f"pgviewkit-toast-probe-{index}".encode()).hexdigest() for index in range(512)
+)
 
 
 @dataclass(frozen=True)
@@ -469,14 +859,20 @@ def _reset_chinook(
         connection.exec_driver_sql("DROP SCHEMA IF EXISTS pgviewkit_control CASCADE")
         metadata.drop_all(connection)
     load_chinook(engine)
+    # Chinook's original Composer column is VARCHAR(220), which cannot exercise
+    # PostgreSQL's unchanged-TOAST marker. Widen only the disposable E2E copy
+    # and force external storage so the live connector has to reconstruct the
+    # value from the REPLICA IDENTITY FULL old-row image on a later update.
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE track ALTER COLUMN composer TYPE TEXT")
+        connection.exec_driver_sql("ALTER TABLE track ALTER COLUMN composer SET STORAGE EXTERNAL")
 
 
 def _configure_sources(
     engine: Engine,
     source_uri: str,
-) -> tuple[tuple[Any, ...], tuple[PostgresPreflightEvidence, ...]]:
-    sources: list[Any] = []
-    evidence: list[PostgresPreflightEvidence] = []
+) -> tuple[NativePostgresSourceBinding, ...]:
+    bindings: list[NativePostgresSourceBinding] = []
     state_store_plan = generate_postgres_state_store_setup()
     assert source_uri not in state_store_plan.sql
     with engine.begin() as connection:
@@ -499,78 +895,91 @@ def _configure_sources(
 
         report = validate_logical_replication(engine, cdc, raise_on_error=True)
         assert report.ok, {check.code: check.message for check in report.checks if not check.passed}
-        evidence.append(
-            PostgresPreflightEvidence.from_report(
+        bindings.append(
+            NativePostgresSourceBinding.reflected(
+                cdc,
                 source_name=table_name,
                 connector_name=connector_name,
-                config=cdc,
-                report=report,
             )
         )
-
-        registration = reflect_table(
-            engine,
-            table_name,
-            schema="public",
-            feldera_name=table_name,
-            require_primary_key=True,
-        )
-        sources.append(
-            registration.to_source_table(connector=cdc.to_connector_config(name=connector_name))
-        )
-    return tuple(sources), tuple(evidence)
+    return tuple(bindings)
 
 
-def _pipeline(sources: tuple[Any, ...]) -> Any:
-    return compile_pipeline(
-        PipelineSpec(
-            name=PIPELINE_NAME,
-            sources=sources,
-            views=(
-                MaterializedView(
-                    name="customer_sales",
-                    query=CUSTOMER_SALES_SQL,
-                    primary_key=("customer_id",),
-                ),
-                MaterializedView(
-                    name="invoice_totals",
-                    query=INVOICE_TOTALS_SQL,
-                    primary_key=("invoice_id",),
-                ),
-            ),
-            description="Chinook PostgreSQL CDC differential E2E",
-            # Exercise the package default. Feldera's DEV profile builds a
-            # second, debug-info-heavy dependency graph (~13 GiB for 0.324.0)
-            # and is not a semantic requirement of this conformance workload.
-            compilation_profile=CompilationProfile.OPTIMIZED,
-        )
+def _pipeline(
+    sources: tuple[NativePostgresSourceBinding, ...],
+    *,
+    include_upgrade_view: bool = False,
+) -> NativePostgresPipeline:
+    views = (
+        MaterializedView(
+            name="customer_sales",
+            query=CUSTOMER_SALES_SQL,
+            primary_key=("customer_id",),
+        ),
+        MaterializedView(
+            name="invoice_totals",
+            query=INVOICE_TOTALS_SQL,
+            primary_key=("invoice_id",),
+        ),
+        MaterializedView(
+            name="track_catalog",
+            query=TRACK_CATALOG_SQL,
+            primary_key=("track_id",),
+        ),
+        MaterializedView(
+            name="country_revenue",
+            query=COUNTRY_REVENUE_SQL,
+            primary_key=("country",),
+        ),
+        MaterializedView(
+            name="genre_sales",
+            query=GENRE_SALES_SQL,
+            primary_key=("genre_id",),
+        ),
+        MaterializedView(
+            name="playlist_tracks",
+            query=PLAYLIST_TRACKS_SQL,
+            primary_key=("playlist_id", "track_id"),
+        ),
+        MaterializedView(
+            name="customer_support",
+            query=CUSTOMER_SUPPORT_SQL,
+            primary_key=("customer_id",),
+        ),
+        MaterializedView(
+            name="sales_statistics",
+            query=SALES_STATISTICS_SQL,
+            primary_key=("metric_id",),
+        ),
+        MaterializedView(
+            name="employee_directory",
+            query=EMPLOYEE_DIRECTORY_SQL,
+            primary_key=("employee_id",),
+        ),
+        MaterializedView(
+            name="source_cardinality",
+            query=SOURCE_CARDINALITY_SQL,
+            primary_key=("source_id",),
+        ),
     )
-
-
-def _live_source_schema_fingerprint(engine: Engine, source_uri: str) -> str:
-    sources = []
-    for table_name in SOURCE_TABLES:
-        cdc = PostgresCDCConfig(
-            uri=source_uri,
-            publication=PUBLICATIONS[table_name],
-            source_table=f"public.{table_name}",
+    if include_upgrade_view:
+        views += (
+            MaterializedView(
+                name="album_track_summary",
+                query=ALBUM_TRACK_SUMMARY_SQL,
+                primary_key=("album_id",),
+            ),
         )
-        registration = reflect_table(
-            engine,
-            table_name,
-            schema="public",
-            feldera_name=table_name,
-            require_primary_key=True,
-        )
-        # Reattach the declared connector identity to the freshly reflected
-        # columns. source_schema_fingerprint hashes database/schema/table/name,
-        # never the URI password.
-        sources.append(
-            registration.to_source_table(
-                connector=cdc.to_connector_config(name=f"cdc_{table_name}")
-            )
-        )
-    return source_schema_fingerprint(tuple(sources))
+    return NativePostgresPipeline(
+        name=PIPELINE_NAME,
+        sources=sources,
+        views=views,
+        description="Full 11-table Chinook PostgreSQL CDC differential E2E",
+        # Exercise the package default. Feldera's DEV profile builds a
+        # second, debug-info-heavy dependency graph (~13 GiB for 0.324.0)
+        # and is not a semantic requirement of this conformance workload.
+        compilation_profile=CompilationProfile.OPTIMIZED,
+    )
 
 
 def _normalize_value(value: Any) -> Any:
@@ -580,19 +989,24 @@ def _normalize_value(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, bytes):
         return value.hex()
+    if isinstance(value, str) and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?",
+        value,
+    ):
+        return datetime.fromisoformat(value.replace(" ", "T")).isoformat()
     return value
 
 
 def _normalize_rows(
     rows: list[Mapping[str, Any]] | tuple[dict[str, Any], ...],
     *,
-    key: str,
+    key: tuple[str, ...],
 ) -> list[dict[str, Any]]:
     normalized = [
         {str(column).lower(): _normalize_value(value) for column, value in row.items()}
         for row in rows
     ]
-    return sorted(normalized, key=lambda row: row[key])
+    return sorted(normalized, key=lambda row: tuple(row[column] for column in key))
 
 
 def _postgres_rows(engine: Engine, view_name: str) -> list[dict[str, Any]]:
@@ -608,9 +1022,10 @@ def _feldera_rows(
     backend: FelderaBackend,
     view_name: str,
 ) -> list[dict[str, Any]]:
+    order_by = ", ".join(f'"{column}"' for column in VIEW_KEYS[view_name])
     result = backend.query(
         PIPELINE_NAME,
-        f'SELECT * FROM "{view_name}" ORDER BY "{VIEW_KEYS[view_name]}" LIMIT 10001',
+        f'SELECT * FROM "{view_name}" ORDER BY {order_by} LIMIT 10001',
     )
     return _normalize_rows(result.rows, key=VIEW_KEYS[view_name])
 
@@ -623,6 +1038,7 @@ def _await_convergence(
     engine: Engine,
     backend: FelderaBackend,
     *,
+    view_names: tuple[str, ...] = BASE_VIEW_NAMES,
     timeout_seconds: float = 90,
     stable_polls: int = 3,
 ) -> Convergence:
@@ -639,12 +1055,8 @@ def _await_convergence(
     while time.monotonic() < deadline:
         polls += 1
         try:
-            expected = {
-                view_name: _postgres_rows(engine, view_name) for view_name in POSTGRES_ORACLES
-            }
-            actual = {
-                view_name: _feldera_rows(backend, view_name) for view_name in POSTGRES_ORACLES
-            }
+            expected = {view_name: _postgres_rows(engine, view_name) for view_name in view_names}
+            actual = {view_name: _feldera_rows(backend, view_name) for view_name in view_names}
             last_expected = expected
             last_actual = actual
             last_error = None
@@ -685,10 +1097,70 @@ def _insert_cross_table_commit(engine: Engine) -> None:
         connection.execute(
             text(
                 """
-                INSERT INTO customer (
-                    customer_id, first_name, last_name, email
+                INSERT INTO artist (artist_id, name)
+                VALUES (99000, 'Élan 空')
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO album (album_id, title, artist_id)
+                VALUES (99000, 'CDC Δ Album', 99000)
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO track (
+                    track_id, name, album_id, media_type_id, genre_id,
+                    composer, milliseconds, bytes, unit_price
                 ) VALUES (
-                    9000, 'Cross', 'Connector', 'cross.connector@example.test'
+                    99000, 'Quiescent View', 99000, 1, 1,
+                    NULL, 123456, NULL, 0.99
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO playlist (playlist_id, name)
+                VALUES (99000, '')
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO playlist_track (playlist_id, track_id)
+                VALUES (99000, 99000)
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO customer (
+                    customer_id, first_name, last_name, company, state,
+                    country, email, support_rep_id
+                ) VALUES (
+                    9000, 'Cross', 'Connector', '', NULL,
+                    'Testland', 'cross.connector@example.test', 3
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO customer (
+                    customer_id, first_name, last_name, company, state,
+                    country, email, support_rep_id
+                ) VALUES (
+                    9002, 'Zoë', '空', '', NULL,
+                    'Testland', 'no.invoice@example.test', 3
                 )
                 """
             )
@@ -697,9 +1169,9 @@ def _insert_cross_table_commit(engine: Engine) -> None:
             text(
                 """
                 INSERT INTO invoice (
-                    invoice_id, customer_id, invoice_date, total
+                    invoice_id, customer_id, invoice_date, billing_country, total
                 ) VALUES (
-                    9000, 9000, TIMESTAMP '2026-07-25 12:00:00', 0.99
+                    9000, 9000, TIMESTAMP '2026-07-25 12:00:00', 'Testland', 0.99
                 )
                 """
             )
@@ -710,7 +1182,7 @@ def _insert_cross_table_commit(engine: Engine) -> None:
                 INSERT INTO invoice_line (
                     invoice_line_id, invoice_id, track_id, unit_price, quantity
                 ) VALUES (
-                    99000, 9000, 2, 0.99, 1
+                    99000, 9000, 99000, 0.99, 1
                 )
                 """
             )
@@ -723,13 +1195,43 @@ def _update_cross_table_commit(engine: Engine) -> None:
             text("UPDATE invoice_line SET quantity = 3 WHERE invoice_line_id = 99000")
         )
         connection.execute(text("UPDATE invoice SET total = 2.97 WHERE invoice_id = 9000"))
+        connection.execute(text("UPDATE track SET genre_id = 2 WHERE track_id = 99000"))
+        connection.execute(text("UPDATE playlist SET name = 'CDC ✓' WHERE playlist_id = 99000"))
+
+
+def _prime_toast_probe(engine: Engine) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE track SET composer = :composer WHERE track_id = 99000"),
+            {"composer": TOAST_PROBE_COMPOSER},
+        )
+        storage = connection.execute(
+            text(
+                """
+                SELECT a.attstorage, pg_catalog.octet_length(t.composer)
+                FROM pg_catalog.pg_attribute AS a
+                CROSS JOIN track AS t
+                WHERE a.attrelid = 'track'::pg_catalog.regclass
+                  AND a.attname = 'composer'
+                  AND t.track_id = 99000
+                """
+            )
+        ).one()
+    assert storage == ("e", len(TOAST_PROBE_COMPOSER))
 
 
 def _delete_cross_table_commit(engine: Engine) -> None:
     with engine.begin() as connection:
         connection.execute(text("DELETE FROM invoice_line WHERE invoice_line_id = 99000"))
         connection.execute(text("DELETE FROM invoice WHERE invoice_id = 9000"))
-        connection.execute(text("DELETE FROM customer WHERE customer_id = 9000"))
+        connection.execute(text("DELETE FROM customer WHERE customer_id IN (9000, 9002)"))
+        connection.execute(
+            text("DELETE FROM playlist_track WHERE playlist_id = 99000 AND track_id = 99000")
+        )
+        connection.execute(text("DELETE FROM playlist WHERE playlist_id = 99000"))
+        connection.execute(text("DELETE FROM track WHERE track_id = 99000"))
+        connection.execute(text("DELETE FROM album WHERE album_id = 99000"))
+        connection.execute(text("DELETE FROM artist WHERE artist_id = 99000"))
 
 
 def _rollback_cross_table_write(engine: Engine) -> None:
@@ -769,6 +1271,45 @@ def _rollback_cross_table_write(engine: Engine) -> None:
             )
         )
         transaction.rollback()
+
+
+def _commit_rollback_barrier(engine: Engine) -> None:
+    """Commit later rows on every rolled-back connector to prove WAL advancement."""
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                INSERT INTO customer (
+                    customer_id, first_name, last_name, email, support_rep_id
+                ) VALUES (
+                    9003, 'Barrier', 'Committed', 'barrier@example.test', 3
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO invoice (
+                    invoice_id, customer_id, invoice_date, billing_country, total
+                ) VALUES (
+                    9003, 9003, TIMESTAMP '2026-07-25 12:03:00', 'Barrierland', 0.99
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO invoice_line (
+                    invoice_line_id, invoice_id, track_id, unit_price, quantity
+                ) VALUES (
+                    99003, 9003, 2, 0.99, 1
+                )
+                """
+            )
+        )
 
 
 def _write_while_paused(engine: Engine) -> None:
@@ -860,54 +1401,50 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             expected_database_sentinel=live_config.database_sentinel,
             destructive_database_ack=live_config.destructive_database_ack,
         )
-        sources, preflight_evidence = _configure_sources(engine, live_config.source_uri)
-        program = _pipeline(sources)
-
-        assert program.connectors
-        assert all(
-            connector.config["transport"]["name"] == "postgres_cdc_input"
-            for connector in program.connectors
-        )
-
-        controller = DeploymentController(
-            backend,
-            PostgresAdvisoryLock(engine),
-            PostgresDeploymentLedger(engine),
-            expected_sdk_version=SDK_VERSION,
-            source_schema_inspector=lambda _manifest: _live_source_schema_fingerprint(
-                engine,
-                live_config.source_uri,
-            ),
-            postgres_preflight_connection_resolver=lambda _config: engine,
-        )
+        sources = _configure_sources(engine, live_config.source_uri)
+        pipeline = _pipeline(sources)
         ledger = PostgresDeploymentLedger(engine)
         with engine.begin() as connection:
             for statement in ledger.setup_statements:
                 connection.exec_driver_sql(statement)
-        manifest = DeploymentManifest(
+        runtime_identity = RuntimeIdentity(
+            version=runtime_expectation.version,
+            revision=runtime_expectation.revision,
+            image_digest=runtime_expectation.image_digest,
+            build_id=runtime_expectation.build_id,
+            platform=runtime_expectation.platform,
+        )
+        prepared = pipeline.prepare(
+            backend,
+            PostgresAdvisoryLock(engine),
+            ledger,
             generation=1,
-            program=program,
-            runtime_identity=RuntimeIdentity(
-                version=runtime_expectation.version,
-                revision=runtime_expectation.revision,
-                image_digest=runtime_expectation.image_digest,
-                build_id=runtime_expectation.build_id,
-                platform=runtime_expectation.platform,
-            ),
+            runtime_identity=runtime_identity,
             sdk_version=SDK_VERSION,
             alpha_accepted=True,
-            postgres_preflight_evidence=preflight_evidence,
+            postgres_connection_resolver=lambda _config: engine,
+            readable_ledger=PostgresDeploymentLedgerReader(engine),
+            cursor_signing_key=E2E_CURSOR_SIGNING_KEY,
+            deployment_identity_key=E2E_DEPLOYMENT_IDENTITY_KEY,
         )
-        deployed = controller.apply(manifest, replace=True, wait=True)
-        assert deployed.program_hash == program.program_hash
+        assert prepared.report.ready is True
+        assert len(prepared.report.sources) == 11
+        assert len(prepared.report.preflight) == 11
+        assert all(item.ok for item in prepared.report.preflight)
+        assert live_config.source_uri not in repr(prepared)
+        assert live_config.source_uri not in prepared.report.model_dump_json()
+        before_apply = prepared.inspect()
+        assert before_apply.disposition is DeploymentDisposition.APPLY
+        assert before_apply.authoritative is False
+
+        deployed = prepared.apply()
+        assert deployed.deployment_identity == prepared._manifest.program_identity
         assert deployed.applied is True
         assert deployed.generation == 1
-        assert controller.apply(manifest, replace=True, wait=True).applied is False
+        assert prepared.apply().applied is False
 
-        generation_two = manifest.model_copy(update={"generation": 2})
-        advanced = controller.apply(generation_two, replace=True, wait=True)
-        assert advanced.applied is True
-        assert advanced.generation == 2
+        exact = prepared.inspect()
+        assert exact.disposition is DeploymentDisposition.NOOP
         with engine.connect() as connection:
             ledger_row = connection.execute(
                 text(
@@ -916,27 +1453,119 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
                 ),
                 {"pipeline_name": PIPELINE_NAME},
             ).one()
-        assert ledger_row == (2, generation_two.manifest_hash)
+        assert ledger_row == (1, exact.desired_manifest_hash)
+        with engine.connect() as connection:
+            fixture_counts = {
+                table_name: int(
+                    connection.execute(text(f'SELECT COUNT(*) FROM "{table_name}"')).scalar_one()
+                )
+                for table_name in SOURCE_TABLES
+            }
+        assert fixture_counts == EXPECTED_SOURCE_COUNTS
+        assert sum(fixture_counts.values()) == 198
 
-        started = backend.start(PIPELINE_NAME, wait=True, timeout_s=180)
+        started = prepared.start(
+            resnapshot_acknowledged=True,
+            wait=True,
+            timeout_s=180,
+        )
         assert started.state is PipelineState.RUNNING
         initial = _await_convergence(engine, backend)
         record_property("initial_snapshot_convergence", json.dumps(asdict(initial)))
+        for view_name in BASE_VIEW_NAMES:
+            expected_rows = _postgres_rows(engine, view_name)
+            actual_rows = _feldera_rows(backend, view_name)
+            assert actual_rows == expected_rows
+            record_property(f"{view_name}_row_count", str(len(actual_rows)))
+            record_property(
+                f"{view_name}_sha256",
+                hashlib.sha256(
+                    json.dumps(
+                        actual_rows,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest(),
+            )
+        cardinality = {
+            row["source_name"]: row["row_count"]
+            for row in _feldera_rows(backend, "source_cardinality")
+        }
+        assert cardinality == EXPECTED_SOURCE_COUNTS
+        employee_rows = _feldera_rows(backend, "employee_directory")
+        assert len(employee_rows) == EXPECTED_SOURCE_COUNTS["employee"]
+        assert next(row for row in employee_rows if row["employee_id"] == 1)["reports_to"] is None
+        assert (
+            next(row for row in employee_rows if row["employee_id"] == 1)["birth_date"]
+            == "1962-02-18T00:00:00"
+        )
+        initial_customer_rows = _feldera_rows(backend, "customer_support")
+        assert (
+            next(row for row in initial_customer_rows if row["customer_id"] == 1)["first_name"]
+            == "Luís"
+        )
+        assert (
+            next(row for row in initial_customer_rows if row["customer_id"] == 2)["company"] == ""
+        )
+        assert (
+            next(row for row in initial_customer_rows if row["customer_id"] == 2)[
+                "support_hire_date"
+            ]
+            == "2003-10-17T00:00:00"
+        )
 
         _insert_cross_table_commit(engine)
         inserted = _await_convergence(engine, backend)
         record_property("cross_table_insert_convergence", json.dumps(asdict(inserted)))
         invoice_rows = _feldera_rows(backend, "invoice_totals")
         assert any(row["invoice_id"] == 9000 for row in invoice_rows)
+        inserted_track = next(
+            row for row in _feldera_rows(backend, "track_catalog") if row["track_id"] == 99000
+        )
+        assert inserted_track["artist_name"] == "Élan 空"
+        assert inserted_track["composer"] is None
+        assert inserted_track["bytes"] is None
+        no_invoice_customer = next(
+            row for row in _feldera_rows(backend, "customer_support") if row["customer_id"] == 9002
+        )
+        assert no_invoice_customer["last_name"] == "空"
+        assert no_invoice_customer["company"] == ""
+        assert no_invoice_customer["state"] is None
+        assert no_invoice_customer["invoice_count"] == 0
+        inserted_playlist = next(
+            row for row in _feldera_rows(backend, "playlist_tracks") if row["playlist_id"] == 99000
+        )
+        assert inserted_playlist["playlist_name"] == ""
+
+        _prime_toast_probe(engine)
+        toast_primed = _await_convergence(engine, backend)
+        record_property("toast_value_convergence", json.dumps(asdict(toast_primed)))
+        primed_track = next(
+            row for row in _feldera_rows(backend, "track_catalog") if row["track_id"] == 99000
+        )
+        assert primed_track["composer"] == TOAST_PROBE_COMPOSER
 
         _update_cross_table_commit(engine)
         updated = _await_convergence(engine, backend)
-        record_property("cross_table_update_convergence", json.dumps(asdict(updated)))
+        record_property(
+            "cross_table_unchanged_toast_update_convergence",
+            json.dumps(asdict(updated)),
+        )
         changed = next(
             row for row in _feldera_rows(backend, "invoice_totals") if row["invoice_id"] == 9000
         )
         assert changed["declared_total"] == "2.97"
         assert changed["computed_total"] == "2.97"
+        moved_track = next(
+            row for row in _feldera_rows(backend, "track_catalog") if row["track_id"] == 99000
+        )
+        assert moved_track["genre_id"] == 2
+        assert moved_track["composer"] == TOAST_PROBE_COMPOSER
+        moved_playlist = next(
+            row for row in _feldera_rows(backend, "playlist_tracks") if row["playlist_id"] == 99000
+        )
+        assert moved_playlist["playlist_name"] == "CDC ✓"
 
         _delete_cross_table_commit(engine)
         deleted = _await_convergence(engine, backend)
@@ -944,10 +1573,14 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
         assert not any(
             row["invoice_id"] == 9000 for row in _feldera_rows(backend, "invoice_totals")
         )
+        assert not any(row["track_id"] == 99000 for row in _feldera_rows(backend, "track_catalog"))
 
         _rollback_cross_table_write(engine)
-        rolled_back = _await_convergence(engine, backend, stable_polls=5)
+        _commit_rollback_barrier(engine)
+        rolled_back = _await_convergence(engine, backend)
         record_property("rollback_stability", json.dumps(asdict(rolled_back)))
+        assert any(row["customer_id"] == 9003 for row in _feldera_rows(backend, "customer_sales"))
+        assert any(row["invoice_id"] == 9003 for row in _feldera_rows(backend, "invoice_totals"))
         assert not any(
             row["customer_id"] == 9001 for row in _feldera_rows(backend, "customer_sales")
         )
@@ -955,29 +1588,201 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             row["invoice_id"] == 9001 for row in _feldera_rows(backend, "invoice_totals")
         )
 
-        paused = backend.pause(PIPELINE_NAME, wait=True, timeout_s=180)
+        paused = prepared.pause(wait=True, timeout_s=180)
         assert paused.state is PipelineState.PAUSED
         _write_while_paused(engine)
         assert not any(
             row["invoice_id"] == 9010 for row in _feldera_rows(backend, "invoice_totals")
         )
-        resumed_action = backend.resume(PIPELINE_NAME, wait=True, timeout_s=180)
+        resumed_action = prepared.resume(wait=True, timeout_s=180)
         assert resumed_action.state is PipelineState.RUNNING
         resumed = _await_convergence(engine, backend)
         record_property("pause_resume_convergence", json.dumps(asdict(resumed)))
         assert any(row["invoice_id"] == 9010 for row in _feldera_rows(backend, "invoice_totals"))
 
-        stopped = backend.shutdown(
-            PIPELINE_NAME,
+        app = FastAPI()
+        app.include_router(
+            create_router(
+                prepared.service,
+                inspection_provider=prepared.inspect,
+            )
+        )
+        with TestClient(app) as client:
+            deployment_response = client.get("/pgviewkit/deployment")
+            assert deployment_response.status_code == 200
+            assert deployment_response.json()["disposition"] == "noop"
+            assert deployment_response.json()["authoritative"] is False
+
+            views_response = client.get("/pgviewkit/views")
+            assert views_response.status_code == 200
+            assert set(views_response.json()["views"]) == set(BASE_VIEW_NAMES)
+
+            first_page = client.get(
+                "/pgviewkit/views/playlist_tracks",
+                params={"limit": 2},
+            )
+            assert first_page.status_code == 200
+            first_payload = first_page.json()
+            assert len(first_payload["rows"]) == 2
+            assert first_payload["next_cursor"]
+            second_page = client.get(
+                "/pgviewkit/views/playlist_tracks",
+                params={"limit": 2, "cursor": first_payload["next_cursor"]},
+            )
+            assert second_page.status_code == 200
+            first_keys = {(row["playlist_id"], row["track_id"]) for row in first_payload["rows"]}
+            second_keys = {
+                (row["playlist_id"], row["track_id"]) for row in second_page.json()["rows"]
+            }
+            assert first_keys.isdisjoint(second_keys)
+
+            customer_snapshot = client.get(
+                "/pgviewkit/views/customer_support",
+                params={"limit": 100},
+            )
+            assert customer_snapshot.status_code == 200
+            customer_payload = customer_snapshot.json()
+            expected_customer_support = _postgres_rows(engine, "customer_support")
+            assert len(expected_customer_support) == 6
+            assert customer_payload["row_count"] == len(expected_customer_support)
+            assert (
+                _normalize_rows(
+                    customer_payload["rows"],
+                    key=VIEW_KEYS["customer_support"],
+                )
+                == expected_customer_support
+            )
+
+        async def first_best_effort_batch() -> Any:
+            stream = prepared.service.subscribe(
+                "customer_sales",
+                include_snapshot=False,
+                reliable=False,
+                timeout_s=5,
+                max_batches=1,
+            )
+            try:
+                return await anext(stream)
+            finally:
+                await stream.aclose()
+
+        first_batch = anyio.run(first_best_effort_batch)
+        assert first_batch.kind is SubscriptionMessageKind.RESYNC_REQUIRED
+
+        stopped = prepared.shutdown(
             # Feldera Community 0.324 rejects graceful stop as an
-            # enterprise-only feature. Forced stop is therefore tested only as
-            # a terminal lifecycle action; without an enterprise checkpoint,
-            # restarting cannot preserve the prior DBSP materialized state.
+            # enterprise-only feature. A forced stop loses DBSP storage while
+            # native ETL cursor state remains in PostgreSQL.
             force=True,
             wait=True,
             timeout_s=180,
         )
         assert stopped.state is PipelineState.STOPPED
+        with pytest.raises(
+            ControllerCompatibilityError,
+            match="verified full PostgreSQL CDC resnapshot",
+        ):
+            prepared.start(
+                resnapshot_acknowledged=True,
+                wait=True,
+                timeout_s=30,
+            )
+
+        upgraded_pipeline = _pipeline(sources, include_upgrade_view=True)
+        generation_two = upgraded_pipeline.prepare(
+            backend,
+            PostgresAdvisoryLock(engine),
+            ledger,
+            generation=2,
+            runtime_identity=runtime_identity,
+            sdk_version=SDK_VERSION,
+            alpha_accepted=True,
+            resnapshot_acknowledged=True,
+            postgres_connection_resolver=lambda _config: engine,
+            readable_ledger=PostgresDeploymentLedgerReader(engine),
+            cursor_signing_key=E2E_CURSOR_SIGNING_KEY,
+            deployment_identity_key=E2E_DEPLOYMENT_IDENTITY_KEY,
+        )
+        transition_token = generation_two.reset_for_resnapshot(
+            prior=prepared,
+            destructive_acknowledged=True,
+        )
+        assert all(postgres_cdc_state_is_reset(engine, (binding.config,)) for binding in sources)
+        advanced = generation_two.apply(resnapshot_token=transition_token)
+        assert advanced.applied is True
+        assert advanced.generation == 2
+        restarted = generation_two.start(
+            resnapshot_acknowledged=True,
+            resnapshot_token=transition_token,
+            wait=True,
+            timeout_s=180,
+        )
+        assert restarted.state is PipelineState.RUNNING
+        upgraded = _await_convergence(
+            engine,
+            backend,
+            view_names=UPGRADE_VIEW_NAMES,
+            timeout_seconds=180,
+        )
+        record_property("generation_two_full_resnapshot", json.dumps(asdict(upgraded)))
+        for view_name in UPGRADE_VIEW_NAMES:
+            assert _feldera_rows(backend, view_name) == _postgres_rows(
+                engine,
+                view_name,
+            )
+        assert len(_feldera_rows(backend, "album_track_summary")) == EXPECTED_SOURCE_COUNTS["album"]
+
+        with TestClient(app) as old_client:
+            assert old_client.get("/pgviewkit/health").status_code == 503
+
+        upgraded_app = FastAPI()
+        upgraded_app.include_router(
+            create_router(
+                generation_two.service,
+                inspection_provider=generation_two.inspect,
+            )
+        )
+        with TestClient(upgraded_app) as upgraded_client:
+            response = upgraded_client.get("/pgviewkit/views")
+            assert response.status_code == 200
+            assert set(response.json()["views"]) == set(UPGRADE_VIEW_NAMES)
+            summary = upgraded_client.get(
+                "/pgviewkit/views/album_track_summary",
+                params={"limit": 100},
+            )
+            assert summary.status_code == 200
+            assert summary.json()["row_count"] == EXPECTED_SOURCE_COUNTS["album"]
+
+        terminal = generation_two.shutdown(
+            force=True,
+            wait=True,
+            timeout_s=180,
+        )
+        assert terminal.state is PipelineState.STOPPED
+        deleted = generation_two.decommission(
+            destructive_acknowledged=True,
+        )
+        assert deleted.existed is True
+        with engine.connect() as connection:
+            tombstone = connection.execute(
+                text(
+                    f"SELECT generation, decommissioned "
+                    f"FROM {ledger.qualified_table} "
+                    "WHERE pipeline_name = :pipeline_name"
+                ),
+                {"pipeline_name": PIPELINE_NAME},
+            ).one()
+            ownership_count = int(
+                connection.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM {ledger.qualified_ownership_table} "
+                        "WHERE pipeline_name = :pipeline_name"
+                    ),
+                    {"pipeline_name": PIPELINE_NAME},
+                ).scalar_one()
+            )
+        assert tombstone == (2, True)
+        assert ownership_count == 0
     finally:
         try:
             if owns_pipeline_name:
