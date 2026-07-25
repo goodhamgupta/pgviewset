@@ -545,6 +545,7 @@ async def test_async_preflight_has_the_same_contract() -> None:
     assert report.ok is True
     assert len(connection.statements) == 2
     assert all(URI not in statement for statement in connection.statements)
+    assert "c.relreplident::text AS relreplident" in connection.statements[1]
 
 
 def test_setup_generation_is_reviewable_idempotent_sql_and_never_contains_credentials() -> None:

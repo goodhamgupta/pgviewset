@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
+import asyncpg
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
@@ -38,6 +39,7 @@ from pgviewkit import (
     postgres_cdc_pipeline_id,
     postgres_cdc_state_is_reset_async,
     quote_postgres_identifier,
+    validate_logical_replication_async,
 )
 
 pytestmark = pytest.mark.integration
@@ -550,6 +552,31 @@ async def test_async_facade_pool_size_one_never_second_checkouts(
 
     assert live_async_environment.evidence.maximum == 1
     assert live_async_environment.evidence.checkouts > before
+
+
+async def test_asyncpg_validation_decodes_replica_identity_as_text(
+    live_async_environment: _LiveAsyncEnvironment,
+    postgres_database_url: str,
+) -> None:
+    uri = _connector_uri(postgres_database_url)
+    config = PostgresCDCConfig(
+        uri=uri,
+        publication=live_async_environment.publication,
+        source_table=(
+            f"{quote_postgres_identifier(live_async_environment.schema)}."
+            f"{quote_postgres_identifier('orders')}"
+        ),
+    )
+    connection = await asyncpg.connect(uri)
+    try:
+        report = await validate_logical_replication_async(connection, config)
+        replica_identity = next(
+            check for check in report.checks if check.code == "replica_identity_full"
+        )
+        assert replica_identity.passed is True
+        assert connection.is_in_transaction() is False
+    finally:
+        await connection.close()
 
 
 async def test_live_async_advisory_contention_uses_distinct_sessions(

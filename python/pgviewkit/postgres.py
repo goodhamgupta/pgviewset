@@ -1719,7 +1719,7 @@ WITH source_relation AS (
         c.oid,
         c.relowner,
         c.relkind,
-        c.relreplident,
+        c.relreplident::text AS relreplident,
         c.relrowsecurity,
         c.relforcerowsecurity,
         EXISTS (
