@@ -324,9 +324,10 @@ The built-in async lock, ledger, default ledger reader, and source resolver
 should therefore receive the **same object** when they share a database pool.
 The controller can then hold the session-level advisory lock and execute
 connection-bound ledger/schema/preflight work without another checkout. The
-live PostgreSQL integration suite exercises the complete serial async facade
-with both a shared `AsyncEngine` and a borrowed `AsyncConnection` backed by
-`pool_size=1, max_overflow=0`; neither path attempts a nested checkout. A
+live PostgreSQL integration suite exercises serial
+plan/apply/lifecycle/decommission operations with both a shared `AsyncEngine`
+and a borrowed `AsyncConnection` backed by `pool_size=1, max_overflow=0`;
+neither path attempts a nested checkout. A
 different source `AsyncConnection` from the control engine, two source/control
 async-engine facade objects over the same pool, or nonidentical lock/ledger
 connectables sharing an engine/pool are rejected before I/O because they cannot
