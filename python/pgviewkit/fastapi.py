@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
 
+import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -365,12 +366,21 @@ def create_lifespan(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pgviewkit = service
+        primary_failure: BaseException | None = None
         try:
             if require_ready and not await service.ready():
                 raise RuntimeError(f"pipeline {service.program.name!r} is not running or paused")
             yield
+        except BaseException as exc:
+            primary_failure = exc
+            raise
         finally:
-            await service.aclose(timeout_s=shutdown_timeout_s)
+            try:
+                with anyio.CancelScope(shield=True):
+                    await service.aclose(timeout_s=shutdown_timeout_s)
+            except BaseException:
+                if primary_failure is None:
+                    raise
 
     return lifespan
 

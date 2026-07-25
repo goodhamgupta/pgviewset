@@ -2148,6 +2148,25 @@ async def test_lifespan_closes_after_body_failure_without_masking_primary_error(
 
 
 @pytest.mark.asyncio
+async def test_lifespan_cleanup_failure_does_not_mask_primary_application_error() -> None:
+    service = _service()
+    app = FastAPI()
+
+    async def fail_close(*, timeout_s: float | None = None) -> None:
+        del timeout_s
+        raise RuntimeError("shutdown cleanup failed")
+
+    service.aclose = fail_close  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="application failure") as raised:
+        async with create_lifespan(service)(app):
+            raise RuntimeError("application failure")
+
+    assert str(raised.value) == "application failure"
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.asyncio
 async def test_lifespan_surfaces_shutdown_timeout_and_leaves_service_draining() -> None:
     backend = _BlockingStatusBackend()
     service = _service(backend)
