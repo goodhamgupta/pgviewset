@@ -75,6 +75,7 @@ _DEPLOYMENT_IDENTITY_TAG_PART_LENGTH = 32
 _NATIVE_CDC_PROBE_SCOPE = "feldera_validate_program_postgres_cdc_endpoint_generation"
 _DEFAULT_HTTP_READ_TIMEOUT_S = 30.0
 _DEFAULT_HTTP_CONNECTION_TIMEOUT_S = 10.0
+_DEFAULT_COMPILATION_TIMEOUT_S = 600.0
 _FELDERA_0_324_RUNTIME_DEFAULTS: dict[str, Any] = {
     "checkpoint_during_suspend": True,
     "clock_resolution_usecs": 1_000_000,
@@ -918,6 +919,7 @@ class FelderaBackend(Backend):
         api_key: str | None = None,
         timeout: float = _DEFAULT_HTTP_READ_TIMEOUT_S,
         connection_timeout: float = _DEFAULT_HTTP_CONNECTION_TIMEOUT_S,
+        compilation_timeout: float = _DEFAULT_COMPILATION_TIMEOUT_S,
         verify: bool | str | None = None,
         image_digest: str | None = None,
         build_id: str,
@@ -929,6 +931,10 @@ class FelderaBackend(Backend):
         connection_timeout = self._positive_finite_timeout(
             connection_timeout,
             label="connection_timeout",
+        )
+        self._compilation_timeout = self._positive_finite_timeout(
+            compilation_timeout,
+            label="compilation_timeout",
         )
         # Feldera SDK 0.324 mutates one shared HTTP headers dictionary to set
         # Content-Type. Serialize SDK calls so worker threads cannot race that
@@ -1527,9 +1533,16 @@ class FelderaBackend(Backend):
                         "_wait_for_compilation",
                         None,
                     )
-                    if not callable(wait_for_compilation) or not _accepts_keyword(
-                        wait_for_compilation,
-                        "expected_program_version",
+                    if (
+                        not callable(wait_for_compilation)
+                        or not _accepts_keyword(
+                            wait_for_compilation,
+                            "expected_program_version",
+                        )
+                        or not _accepts_keyword(
+                            wait_for_compilation,
+                            "timeout_s",
+                        )
                     ):
                         raise UnsupportedSDKVersionError(
                             f"Unsupported Feldera SDK {self._sdk.version}: "
@@ -1539,6 +1552,7 @@ class FelderaBackend(Backend):
                     wait_for_compilation(
                         program.name,
                         expected_program_version=program_version,
+                        timeout_s=self._compilation_timeout,
                     )
                 current = self.status(program.name)
         except UnsupportedSDKVersionError:

@@ -230,6 +230,7 @@ class _Client:
     last_stream: _Stream | None = None
     last_builder: _Builder | None = None
     put_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    compilation_waits: list[tuple[str, int, float | None]] = field(default_factory=list)
     stream_iteration_error: Exception | None = None
     stream_close_error: Exception | None = None
 
@@ -264,7 +265,9 @@ class _Client:
         name: str,
         *,
         expected_program_version: int,
+        timeout_s: float | None = None,
     ) -> _Pipeline:
+        self.compilation_waits.append((name, expected_program_version, timeout_s))
         pipeline = self.pipelines[name]
         assert pipeline.program_version == expected_program_version
         return pipeline
@@ -585,7 +588,7 @@ def test_sdk_calls_are_serialized_around_shared_http_header_state() -> None:
 
 def test_deploy_passes_typed_configuration_and_reports_create_or_replace() -> None:
     client = _Client()
-    backend = _backend(client=client)
+    backend = _backend(client=client, compilation_timeout=12.5)
     program = _program(runtime_config={"workers": 2})
     deployment_identity = "d" * 64
 
@@ -620,6 +623,7 @@ def test_deploy_passes_typed_configuration_and_reports_create_or_replace() -> No
         replace=True,
     )
     assert replaced.replaced is True
+    assert client.compilation_waits == [("orders", 2, 12.5)]
     assert backend.deployed_program_identity("orders") == deployment_identity
     assert backend.deployed_program_matches("orders", program) is True
 
