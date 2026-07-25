@@ -6,7 +6,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
+import pgviewkit.controller as controller_module
+from pgviewkit.backend import BackendPipelineIdentity
 from pgviewkit.capabilities import (
     NativePostgresCdcCapability,
     RuntimeCapabilityReport,
@@ -20,6 +23,7 @@ from pgviewkit.controller import (
     DeploymentAdmission,
     DeploymentController,
     DeploymentGenerationConflictError,
+    DeploymentLedgerError,
     DeploymentManifest,
     PostgresAdvisoryLock,
     PostgresDeploymentLedger,
@@ -30,19 +34,29 @@ from pgviewkit.errors import (
     BackendAuthenticationError,
     BackendError,
     BackendUnavailableError,
+    InvalidPipelineStateError,
+    PipelineNotFoundError,
     UnsupportedRuntimeCapabilityError,
 )
 from pgviewkit.models import (
     ColumnSpec,
     ConnectorConfig,
+    DeletionResult,
     DeploymentResult,
+    LifecycleAction,
+    LifecycleResult,
     MaterializedView,
     PipelineSpec,
     PipelineState,
     PipelineStatus,
+    QueryResult,
     SourceTable,
 )
-from pgviewkit.postgres import PostgresCDCConfig, validate_logical_replication
+from pgviewkit.postgres import (
+    PostgresCDCConfig,
+    postgres_cdc_pipeline_id,
+    validate_logical_replication,
+)
 
 _CDC_CONFIG = PostgresCDCConfig(
     uri="postgresql://cdc:secret@db/orders",
@@ -51,12 +65,21 @@ _CDC_CONFIG = PostgresCDCConfig(
 )
 _TEST_BUILD_ID = "feldera-test-build"
 _TEST_PLATFORM = "linux/arm64"
+_DEPLOYMENT_IDENTITY_KEY = b"pgviewkit-test-deployment-identity-key-v1"
+_BACKEND_PIPELINE_ID = "01983f1e-7b2a-7c4d-8e9f-0123456789ab"
 
 
 def _healthy_preflight_row(**overrides: object) -> dict[str, object]:
     values: dict[str, object] = {
         "session_user_matches": True,
         "session_database_matches": True,
+        "can_read_control_system": True,
+        "can_read_control_checkpoint": True,
+        "system_identifier": 7_203_817_239_100_000_001,
+        "timeline_id": 1,
+        "database_oid": 16_384,
+        "source_table_oid": 16_385,
+        "publication_oid": 16_386,
         "server_version_num": 170005,
         "wal_level": "logical",
         "max_replication_slots": 10,
@@ -78,6 +101,7 @@ def _healthy_preflight_row(**overrides: object) -> dict[str, object]:
         "publication_includes_all_columns": True,
         "publication_all_tables": False,
         "publication_table_count": 1,
+        "publication_schema_count": 0,
         "publishes_insert": True,
         "publishes_update": True,
         "publishes_delete": True,
@@ -106,6 +130,54 @@ class _PreflightResolver:
         return self.connection
 
 
+@dataclass
+class _CDCStateModel:
+    reset_ids: set[int]
+    checks: list[tuple[int, ...]] = field(default_factory=list)
+    resets: list[tuple[int, ...]] = field(default_factory=list)
+
+    def state_is_reset(
+        self,
+        _connectable: object,
+        configs: tuple[PostgresCDCConfig, ...],
+    ) -> bool:
+        pipeline_ids = tuple(sorted(postgres_cdc_pipeline_id(config) for config in configs))
+        self.checks.append(pipeline_ids)
+        return all(pipeline_id in self.reset_ids for pipeline_id in pipeline_ids)
+
+    def reset(
+        self,
+        _connectable: object,
+        configs: tuple[PostgresCDCConfig, ...],
+        *,
+        destructive_acknowledged: bool,
+    ) -> tuple[int, ...]:
+        assert destructive_acknowledged is True
+        pipeline_ids = tuple(sorted(postgres_cdc_pipeline_id(config) for config in configs))
+        self.resets.append(pipeline_ids)
+        self.reset_ids.update(pipeline_ids)
+        return pipeline_ids
+
+
+def _install_cdc_state_model(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reset_configs: tuple[PostgresCDCConfig, ...] = (),
+) -> _CDCStateModel:
+    state = _CDCStateModel({postgres_cdc_pipeline_id(config) for config in reset_configs})
+    monkeypatch.setattr(
+        controller_module,
+        "postgres_cdc_state_is_reset",
+        state.state_is_reset,
+    )
+    monkeypatch.setattr(
+        controller_module,
+        "reset_postgres_cdc_state",
+        state.reset,
+    )
+    return state
+
+
 def _default_preflight_resolver(_config: PostgresCDCConfig) -> _PreflightConnection:
     return _PreflightConnection()
 
@@ -119,24 +191,29 @@ def _program():
     )
 
 
-def _native_cdc_program(*, raw_ddl: bool = False):
+def _native_cdc_program(
+    *,
+    raw_ddl: bool = False,
+    config: PostgresCDCConfig = _CDC_CONFIG,
+):
+    source_schema, source_table = config.normalized_source_table.split(".", 1)
     if raw_ddl:
         source = SourceTable(
             name="orders_input",
-            ddl="""
+            ddl=f"""
                 CREATE TABLE orders_input (
                     id BIGINT NOT NULL PRIMARY KEY
                 ) WITH (
-                    'connectors' = '[{
-                        "transport": {
+                    'connectors' = '[{{
+                        "transport": {{
                             "name": "postgres_cdc_input",
-                            "config": {
-                                "uri": "postgresql://cdc:secret@db/orders",
-                                "publication": "orders_publication",
-                                "source_table": "public.orders"
-                            }
-                        }
-                    }]'
+                            "config": {{
+                                "uri": "{config.uri}",
+                                "publication": "{config.publication}",
+                                "source_table": "{config.normalized_source_table}"
+                            }}
+                        }}
+                    }}]'
                 )
             """,
         )
@@ -155,15 +232,11 @@ def _native_cdc_program(*, raw_ddl: bool = False):
                 ConnectorConfig(
                     name="orders_input_cdc",
                     transport="postgres_cdc_input",
-                    config={
-                        "uri": "postgresql://cdc:secret@db/orders",
-                        "publication": "orders_publication",
-                        "source_table": "public.orders",
-                    },
+                    config=config.transport_config(),
                 ),
             ),
-            postgres_source_schema="public",
-            postgres_source_table="orders",
+            postgres_source_schema=source_schema,
+            postgres_source_table=source_table,
         )
     return compile_pipeline(PipelineSpec(name="orders_cdc", sources=(source,)))
 
@@ -171,17 +244,18 @@ def _native_cdc_program(*, raw_ddl: bool = False):
 def _native_preflight_evidence(
     *,
     row: dict[str, object] | None = None,
+    config: PostgresCDCConfig = _CDC_CONFIG,
 ) -> tuple[PostgresPreflightEvidence, ...]:
     report = validate_logical_replication(
         _PreflightConnection(row),
-        _CDC_CONFIG,
+        config,
         raise_on_error=True,
     )
     return (
         PostgresPreflightEvidence.from_report(
             source_name="orders_input",
             connector_name="orders_input_cdc",
-            config=_CDC_CONFIG,
+            config=config,
             report=report,
         ),
     )
@@ -206,8 +280,11 @@ def _capability(
 @dataclass
 class _Lock:
     acquired: list[str] = field(default_factory=list)
+    shared_acquired: list[str] = field(default_factory=list)
     active: bool = False
+    shared_active: int = 0
     fail: bool = False
+    acquire_hook: Callable[[str], None] | None = None
 
     @contextmanager
     def acquire(self, pipeline_name: str) -> Iterator[None]:
@@ -217,16 +294,38 @@ class _Lock:
         assert self.active is False
         self.active = True
         try:
+            if self.acquire_hook is not None:
+                self.acquire_hook(pipeline_name)
             yield
         finally:
             self.active = False
+
+    @contextmanager
+    def acquire_shared(self, pipeline_name: str) -> Iterator[None]:
+        self.shared_acquired.append(pipeline_name)
+        if self.fail:
+            raise ControllerOwnershipError("already exclusively owned")
+        assert self.active is False
+        self.shared_active += 1
+        try:
+            yield
+        finally:
+            self.shared_active -= 1
 
 
 @dataclass
 class _Ledger:
     lock: _Lock
     records: dict[str, tuple[int, str]] = field(default_factory=dict)
-    admissions: list[tuple[str, int, str]] = field(default_factory=list)
+    backend_identities: dict[str, BackendPipelineIdentity] = field(default_factory=dict)
+    postgres_pipeline_ids: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    owners: dict[int, str] = field(default_factory=dict)
+    admissions: list[tuple[str, int, str, tuple[int, ...]]] = field(default_factory=list)
+    active: bool = False
+    verifications: list[tuple[str, int, str, tuple[int, ...]]] = field(default_factory=list)
+    decommissioned: set[str] = field(default_factory=set)
+    release_commit_failures: int = 0
+    release_applied_commit_failures: int = 0
 
     @contextmanager
     def admit(
@@ -234,22 +333,140 @@ class _Ledger:
         pipeline_name: str,
         generation: int,
         manifest_hash: str,
+        *,
+        postgres_pipeline_ids: tuple[int, ...] = (),
     ) -> Iterator[DeploymentAdmission]:
         assert self.lock.active, "ledger admission must occur under the controller lock"
-        self.admissions.append((pipeline_name, generation, manifest_hash))
+        target_ids = tuple(sorted(postgres_pipeline_ids))
+        self.admissions.append((pipeline_name, generation, manifest_hash, target_ids))
+        if len(set(target_ids)) != len(target_ids):
+            raise DeploymentLedgerError("duplicate test PostgreSQL CDC identity")
+        if pipeline_name in self.decommissioned:
+            raise StaleDeploymentGenerationError("test pipeline was permanently decommissioned")
+        for pipeline_id in target_ids:
+            owner = self.owners.get(pipeline_id)
+            if owner is not None and owner != pipeline_name:
+                raise ControllerOwnershipError("foreign test PostgreSQL CDC owner")
         current = self.records.get(pipeline_name)
         if current is not None and generation < current[0]:
             raise StaleDeploymentGenerationError("stale test generation")
         if current is not None and generation == current[0] and manifest_hash != current[1]:
             raise DeploymentGenerationConflictError("conflicting test generation")
+        current_ids = self.postgres_pipeline_ids.get(pipeline_name, ())
+        if current is not None and generation == current[0] and current_ids != target_ids:
+            raise DeploymentLedgerError("idempotent test ownership mismatch")
         admission = DeploymentAdmission(
             apply_required=current is None or generation != current[0],
             current_generation=None if current is None else current[0],
             current_manifest_hash=None if current is None else current[1],
+            current_postgres_pipeline_ids=current_ids,
+            current_backend_identity=(
+                None
+                if current is None
+                else self.backend_identities.get(
+                    pipeline_name,
+                    BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+                )
+            ),
         )
-        yield admission
-        if admission.apply_required:
-            self.records[pipeline_name] = (generation, manifest_hash)
+        assert self.active is False
+        self.active = True
+        try:
+            yield admission
+        except BaseException:
+            raise
+        else:
+            if admission.apply_required:
+                for pipeline_id in current_ids:
+                    if pipeline_id not in target_ids:
+                        self.owners.pop(pipeline_id, None)
+                for pipeline_id in target_ids:
+                    self.owners[pipeline_id] = pipeline_name
+                self.records[pipeline_name] = (generation, manifest_hash)
+                self.postgres_pipeline_ids[pipeline_name] = target_ids
+                assert admission.target_backend_identity is not None
+                self.backend_identities[pipeline_name] = admission.target_backend_identity
+        finally:
+            self.active = False
+
+    def verify(
+        self,
+        pipeline_name: str,
+        generation: int,
+        manifest_hash: str,
+        *,
+        postgres_pipeline_ids: tuple[int, ...] = (),
+    ) -> BackendPipelineIdentity:
+        assert self.lock.active or self.lock.shared_active > 0
+        target_ids = tuple(sorted(postgres_pipeline_ids))
+        self.verifications.append((pipeline_name, generation, manifest_hash, target_ids))
+        if self.records.get(pipeline_name) != (generation, manifest_hash):
+            raise DeploymentLedgerError("test ledger verification mismatch")
+        if pipeline_name in self.decommissioned:
+            raise ControllerDriftError("test ledger entry is decommissioned")
+        if self.postgres_pipeline_ids.get(pipeline_name, ()) != target_ids:
+            raise DeploymentLedgerError("test ledger ownership verification mismatch")
+        if any(self.owners.get(pipeline_id) != pipeline_name for pipeline_id in target_ids):
+            raise DeploymentLedgerError("test foreign ownership verification mismatch")
+        return self.backend_identities.get(
+            pipeline_name,
+            BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+        )
+
+    def is_decommissioned(
+        self,
+        pipeline_name: str,
+        generation: int,
+        manifest_hash: str,
+        *,
+        postgres_pipeline_ids: tuple[int, ...] = (),
+    ) -> bool:
+        assert self.lock.active
+        target_ids = tuple(sorted(postgres_pipeline_ids))
+        if self.records.get(pipeline_name) != (generation, manifest_hash):
+            raise DeploymentLedgerError("test ledger tombstone verification mismatch")
+        if pipeline_name in self.decommissioned:
+            if self.postgres_pipeline_ids.get(pipeline_name, ()) or any(
+                owner == pipeline_name for owner in self.owners.values()
+            ):
+                raise ControllerDriftError("test decommissioned ledger retained ownership")
+            return True
+        if self.postgres_pipeline_ids.get(pipeline_name, ()) != target_ids:
+            raise DeploymentLedgerError("test active ledger ownership verification mismatch")
+        return False
+
+    @contextmanager
+    def release(
+        self,
+        pipeline_name: str,
+        generation: int,
+        manifest_hash: str,
+        *,
+        postgres_pipeline_ids: tuple[int, ...] = (),
+    ) -> Iterator[None]:
+        assert self.lock.active
+        target_ids = tuple(sorted(postgres_pipeline_ids))
+        if pipeline_name in self.decommissioned:
+            raise ControllerDriftError("test ledger entry is decommissioned")
+        if self.records.get(pipeline_name) != (generation, manifest_hash):
+            raise DeploymentLedgerError("test ledger release mismatch")
+        if self.postgres_pipeline_ids.get(pipeline_name, ()) != target_ids:
+            raise DeploymentLedgerError("test ledger release ownership mismatch")
+        try:
+            yield
+        except BaseException:
+            raise
+        else:
+            if self.release_commit_failures:
+                self.release_commit_failures -= 1
+                raise DeploymentLedgerError("simulated ledger release commit failure")
+            self.postgres_pipeline_ids[pipeline_name] = ()
+            for pipeline_id in target_ids:
+                self.owners.pop(pipeline_id, None)
+            self.decommissioned.add(pipeline_name)
+            if self.release_applied_commit_failures:
+                self.release_applied_commit_failures -= 1
+                raise DeploymentLedgerError("simulated applied ledger release commit uncertainty")
 
 
 @dataclass
@@ -265,6 +482,13 @@ class _Backend:
     pipeline_state: PipelineState = PipelineState.RUNNING
     deployed_hashes: dict[str, str] = field(default_factory=dict)
     hash_calls: list[str] = field(default_factory=list)
+    content_matches: bool = True
+    content_calls: list[str] = field(default_factory=list)
+    backend_pipeline_id: str = _BACKEND_PIPELINE_ID
+    backend_pipeline_version: int = 1
+    lifecycle_calls: list[tuple[str, str, dict[str, object]]] = field(default_factory=list)
+    query_calls: list[tuple[str, str]] = field(default_factory=list)
+    delete_calls: list[tuple[str, bool, bool]] = field(default_factory=list)
 
     def capabilities(self) -> RuntimeCapabilityReport:
         self.capability_calls += 1
@@ -278,19 +502,73 @@ class _Backend:
 
     def status(self, pipeline_name: str) -> PipelineStatus:
         self.status_calls.append(pipeline_name)
+        if pipeline_name not in self.deployed_hashes:
+            raise PipelineNotFoundError(
+                "not found",
+                operation="status",
+                pipeline_name=pipeline_name,
+            )
         return PipelineStatus(pipeline_name=pipeline_name, state=self.pipeline_state)
 
-    def deployed_program_hash(self, pipeline_name: str) -> str | None:
+    def deployed_program_identity(self, pipeline_name: str) -> str | None:
         self.hash_calls.append(pipeline_name)
         return self.deployed_hashes.get(pipeline_name)
 
-    def deploy(self, program: Any, *, replace: bool, wait: bool) -> DeploymentResult:
+    def deployed_program_matches(self, pipeline_name: str, program: Any) -> bool:
+        assert program.name == pipeline_name
+        self.content_calls.append(pipeline_name)
+        return self.content_matches
+
+    def deployed_program_observation(
+        self,
+        pipeline_name: str,
+        program: Any,
+        *,
+        deployment_identity: str | None = None,
+    ) -> BackendPipelineIdentity | None:
+        assert program.name == pipeline_name
+        self.content_calls.append(pipeline_name)
+        if not self.content_matches or deployment_identity != self.deployed_hashes.get(
+            pipeline_name
+        ):
+            return None
+        return BackendPipelineIdentity(
+            self.backend_pipeline_id,
+            self.backend_pipeline_version,
+        )
+
+    def deployed_pipeline_identity(
+        self,
+        pipeline_name: str,
+    ) -> BackendPipelineIdentity | None:
+        if pipeline_name not in self.deployed_hashes:
+            return None
+        return BackendPipelineIdentity(
+            self.backend_pipeline_id,
+            self.backend_pipeline_version,
+        )
+
+    def deploy(
+        self,
+        program: Any,
+        *,
+        deployment_identity: str,
+        replace: bool,
+        wait: bool,
+    ) -> DeploymentResult:
         assert self.lock.active, "deployment must occur while the controller lock is held"
         self.deploy_calls.append((program, replace, wait))
-        self.deployed_hashes[program.name] = program.program_hash
+        if program.name in self.deployed_hashes:
+            self.backend_pipeline_version += 1
+        else:
+            self.backend_pipeline_version = 1
+        self.deployed_hashes[program.name] = deployment_identity
+        self.pipeline_state = PipelineState.STOPPED
         return DeploymentResult(
             pipeline_name=program.name,
-            program_hash=program.program_hash,
+            deployment_identity=deployment_identity,
+            backend_pipeline_id=self.backend_pipeline_id,
+            backend_pipeline_version=self.backend_pipeline_version,
             replaced=replace,
             status=PipelineStatus(
                 pipeline_name=program.name,
@@ -298,8 +576,127 @@ class _Backend:
             ),
         )
 
+    def _lifecycle(
+        self,
+        pipeline_name: str,
+        *,
+        action: LifecycleAction,
+        target: PipelineState,
+        **options: object,
+    ) -> LifecycleResult:
+        assert self.lock.active, "lifecycle mutation must occur inside the controller fence"
+        previous = self.pipeline_state
+        self.lifecycle_calls.append((action.value, pipeline_name, options))
+        self.pipeline_state = target
+        return LifecycleResult(
+            pipeline_name=pipeline_name,
+            action=action,
+            state=target,
+            previous_state=previous,
+            changed=previous is not target,
+        )
 
-def _manifest(**overrides: object) -> DeploymentManifest:
+    def start(
+        self,
+        pipeline_name: str,
+        *,
+        paused: bool = False,
+        wait: bool = True,
+        timeout_s: float | None = None,
+    ) -> LifecycleResult:
+        return self._lifecycle(
+            pipeline_name,
+            action=LifecycleAction.START_PAUSED if paused else LifecycleAction.START,
+            target=PipelineState.PAUSED if paused else PipelineState.RUNNING,
+            paused=paused,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+
+    def pause(
+        self,
+        pipeline_name: str,
+        *,
+        wait: bool = True,
+        timeout_s: float | None = None,
+    ) -> LifecycleResult:
+        return self._lifecycle(
+            pipeline_name,
+            action=LifecycleAction.PAUSE,
+            target=PipelineState.PAUSED,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+
+    def resume(
+        self,
+        pipeline_name: str,
+        *,
+        wait: bool = True,
+        timeout_s: float | None = None,
+    ) -> LifecycleResult:
+        return self._lifecycle(
+            pipeline_name,
+            action=LifecycleAction.RESUME,
+            target=PipelineState.RUNNING,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+
+    def shutdown(
+        self,
+        pipeline_name: str,
+        *,
+        force: bool = False,
+        wait: bool = True,
+        timeout_s: float | None = None,
+    ) -> LifecycleResult:
+        return self._lifecycle(
+            pipeline_name,
+            action=LifecycleAction.STOP,
+            target=PipelineState.STOPPED,
+            force=force,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+
+    def query(self, pipeline_name: str, sql: str) -> QueryResult:
+        assert self.lock.active or self.lock.shared_active > 0, (
+            "query must execute inside the controller fence"
+        )
+        self.query_calls.append((pipeline_name, sql))
+        return QueryResult(
+            pipeline_name=pipeline_name,
+            sql=sql,
+            columns=("value",),
+            rows=({"value": 1},),
+            observed_state=self.pipeline_state,
+        )
+
+    def delete(
+        self,
+        pipeline_name: str,
+        *,
+        clear_storage: bool = True,
+        missing_ok: bool = False,
+    ) -> DeletionResult:
+        assert self.lock.active, "delete must occur inside the controller fence"
+        self.delete_calls.append((pipeline_name, clear_storage, missing_ok))
+        existed = pipeline_name in self.deployed_hashes
+        self.deployed_hashes.pop(pipeline_name, None)
+        self.pipeline_state = PipelineState.NOT_FOUND
+        return DeletionResult(
+            pipeline_name=pipeline_name,
+            existed=existed,
+            storage_cleared=existed and clear_storage,
+        )
+
+
+def _manifest(
+    *,
+    deployment_identity_key: bytes = _DEPLOYMENT_IDENTITY_KEY,
+    **overrides: object,
+) -> DeploymentManifest:
     values: dict[str, object] = {
         "generation": 1,
         "program": _program(),
@@ -324,7 +721,22 @@ def _manifest(**overrides: object) -> DeploymentManifest:
         )
     ):
         values["postgres_preflight_evidence"] = _native_preflight_evidence()
-    return DeploymentManifest(**values)  # type: ignore[arg-type]
+    return DeploymentManifest.create(
+        deployment_identity_key=deployment_identity_key,
+        **values,  # type: ignore[arg-type]
+    )
+
+
+def _native_manifest(
+    *,
+    config: PostgresCDCConfig = _CDC_CONFIG,
+    generation: int = 1,
+) -> DeploymentManifest:
+    return _manifest(
+        generation=generation,
+        program=_native_cdc_program(config=config),
+        postgres_preflight_evidence=_native_preflight_evidence(config=config),
+    )
 
 
 def _controller(
@@ -336,12 +748,14 @@ def _controller(
     postgres_preflight_connection_resolver: (
         Callable[[PostgresCDCConfig], Any] | None
     ) = _default_preflight_resolver,
+    deployment_identity_key: bytes = _DEPLOYMENT_IDENTITY_KEY,
 ) -> DeploymentController:
     return DeploymentController(
         backend,  # type: ignore[arg-type]
         lock,
         ledger or _Ledger(lock),
         expected_sdk_version="0.324.0",
+        deployment_identity_key=deployment_identity_key,
         source_schema_inspector=source_schema_inspector
         or (lambda manifest: manifest.program.source_schema_fingerprint),
         postgres_preflight_connection_resolver=postgres_preflight_connection_resolver,
@@ -403,6 +817,70 @@ def test_manifest_hash_is_deterministic_and_covers_generation_and_compatibility(
         ).manifest_hash
     )
     assert len(manifest.manifest_hash) == 64
+    assert manifest.program_identity != manifest.program.program_hash
+    assert manifest.manifest_identity != manifest.program_identity
+    rotated = _manifest(deployment_identity_key=b"pgviewkit-rotated-deployment-identity-key")
+    assert rotated.program_identity != manifest.program_identity
+    assert rotated.manifest_identity != manifest.manifest_identity
+
+
+def test_wrong_deployment_identity_key_fails_before_lock_or_backend_access() -> None:
+    manifest = _manifest()
+    lock = _Lock()
+    backend = _Backend(lock)
+    controller = _controller(
+        backend,
+        lock,
+        deployment_identity_key=b"pgviewkit-rotated-deployment-identity-key",
+    )
+
+    with pytest.raises(
+        ControllerCompatibilityError,
+        match="structural or preflight-evidence validation",
+    ):
+        controller.apply(manifest)
+
+    assert lock.acquired == []
+    assert backend.capability_calls == 0
+    assert backend.status_calls == []
+    assert backend.deploy_calls == []
+
+
+def test_structural_validation_detaches_secret_bearing_validation_context() -> None:
+    manifest = _native_manifest()
+    connector = manifest.program.connectors[0]
+    connector_config = connector.config.to_dict()
+    connector_config["transport"]["config"]["uri"] = "postgresql://user:super-secret@db/orders"
+    changed_connector = BaseModel.model_copy(
+        connector,
+        update={"config": connector_config},
+    )
+    changed_program = BaseModel.model_copy(
+        manifest.program, update={"connectors": (changed_connector,)}
+    )
+    changed_manifest = manifest.model_copy(update={"program": changed_program})
+    lock = _Lock()
+    backend = _Backend(lock)
+
+    with pytest.raises(ControllerCompatibilityError) as raised:
+        _controller(backend, lock).apply(changed_manifest)
+
+    assert "super-secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert lock.acquired == []
+    assert backend.deploy_calls == []
+
+
+def test_manifest_repr_hides_secret_bearing_program_and_raw_verifiers() -> None:
+    manifest = _native_manifest()
+    rendered = repr(manifest)
+
+    assert _CDC_CONFIG.uri not in rendered
+    assert "secret" not in rendered
+    assert manifest.program.program_hash not in rendered
+    assert manifest.program.spec_hash not in rendered
 
 
 def test_manifest_requires_explicit_literal_alpha_acceptance() -> None:
@@ -433,6 +911,7 @@ def test_native_manifest_requires_exact_hash_bound_successful_preflight_evidence
     )
 
     assert manifest.postgres_preflight_evidence == (evidence,)
+    assert evidence.observed_identity.system_identifier == 7_203_817_239_100_000_001
     without_evidence = manifest.model_dump(mode="json")
     without_evidence["postgres_preflight_evidence"] = []
     with pytest.raises(ValueError, match="cover every native"):
@@ -442,6 +921,10 @@ def test_native_manifest_requires_exact_hash_bound_successful_preflight_evidence
     tampered["database"] = "another_database"
     with pytest.raises(ValueError, match="identity fingerprint"):
         PostgresPreflightEvidence.model_validate(tampered)
+    tampered_physical = evidence.model_dump(mode="json")
+    tampered_physical["observed_identity"]["timeline_id"] = 2
+    with pytest.raises(ValueError, match="physical source identity fingerprint"):
+        PostgresPreflightEvidence.model_validate(tampered_physical)
 
     capacity_warning = _native_preflight_evidence(
         row=_healthy_preflight_row(free_replication_slots=0)
@@ -462,6 +945,39 @@ def test_native_manifest_requires_exact_hash_bound_successful_preflight_evidence
         _controller(backend, lock).apply(copied_without_evidence)
     assert backend.capability_calls == 0
     assert lock.acquired == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("system_identifier", 7_203_817_239_100_000_002),
+        ("timeline_id", 2),
+        ("database_oid", 26_384),
+        ("source_table_oid", 26_385),
+        ("publication_oid", 26_386),
+    ],
+)
+def test_manifest_binds_physical_postgres_identity_separately_from_compiled_config(
+    field: str,
+    value: int,
+) -> None:
+    baseline_evidence = _native_preflight_evidence()[0]
+    changed_evidence = _native_preflight_evidence(row=_healthy_preflight_row(**{field: value}))[0]
+
+    assert (
+        changed_evidence.config_identity_fingerprint
+        == baseline_evidence.config_identity_fingerprint
+    )
+    assert changed_evidence.identity_fingerprint != baseline_evidence.identity_fingerprint
+    baseline = _manifest(
+        program=_native_cdc_program(),
+        postgres_preflight_evidence=(baseline_evidence,),
+    )
+    changed = _manifest(
+        program=_native_cdc_program(),
+        postgres_preflight_evidence=(changed_evidence,),
+    )
+    assert changed.manifest_hash != baseline.manifest_hash
 
 
 def test_native_manifest_rejects_evidence_for_another_database_or_table() -> None:
@@ -687,16 +1203,51 @@ def test_controller_applies_exact_program_under_single_owner_lock() -> None:
     result = controller.apply(manifest)
 
     assert result.pipeline_name == "orders"
-    assert result.program_hash == manifest.program.program_hash
+    assert result.deployment_identity == manifest.program_identity
     assert result.applied is True
     assert result.generation == 1
     assert lock.acquired == ["orders"]
     assert lock.active is False
-    assert backend.deploy_calls == [(manifest.program, True, True)]
+    assert backend.deploy_calls == [(manifest.program, False, True)]
     assert backend.capability_calls == 0
     assert backend.identity_calls == 1
-    assert controller.status("orders").state is PipelineState.RUNNING
-    assert backend.status_calls == ["orders"]
+    assert controller.status("orders").state is PipelineState.STOPPED
+    assert backend.status_calls == ["orders", "orders", "orders"]
+
+
+def test_deployment_tag_is_read_back_before_ledger_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    original_deploy = backend.deploy
+
+    def deploy_with_wrong_tag(
+        program: Any,
+        *,
+        deployment_identity: str,
+        replace: bool,
+        wait: bool,
+    ) -> DeploymentResult:
+        result = original_deploy(
+            program,
+            deployment_identity=deployment_identity,
+            replace=replace,
+            wait=wait,
+        )
+        backend.deployed_hashes[program.name] = "f" * 64
+        return result
+
+    monkeypatch.setattr(backend, "deploy", deploy_with_wrong_tag)
+
+    with pytest.raises(ControllerDriftError, match="ledger/backend drift"):
+        controller.apply(manifest)
+
+    assert ledger.records == {}
+    assert backend.deploy_calls == [(manifest.program, False, True)]
 
 
 def test_manifest_may_omit_the_operator_asserted_image_digest() -> None:
@@ -765,6 +1316,128 @@ def test_controller_reobserves_schema_inside_lock_before_opening_ledger() -> Non
     assert len(backend.deploy_calls) == 1
 
 
+@pytest.mark.parametrize("live_change", ["runtime_identity", "native_capability"])
+def test_apply_reobserves_live_runtime_after_exclusive_lock_acquisition(
+    live_change: str,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    resolver = _PreflightResolver()
+    inspections: list[str] = []
+    manifest = _native_manifest() if live_change == "native_capability" else _manifest()
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        source_schema_inspector=lambda observed: (
+            inspections.append(observed.program.name) or observed.program.source_schema_fingerprint
+        ),
+        postgres_preflight_connection_resolver=resolver,
+    )
+
+    def change_live_runtime(pipeline_name: str) -> None:
+        assert lock.active
+        assert pipeline_name == manifest.program.name
+        if live_change == "native_capability":
+            backend.capability_report = _capability(NativePostgresCdcCapability.UNSUPPORTED)
+        else:
+            changed_identity = backend.capability_report.identity.model_copy(
+                update={"revision": "changed-after-pre-lock-validation"}
+            )
+            backend.capability_report = backend.capability_report.model_copy(
+                update={"identity": changed_identity}
+            )
+
+    lock.acquire_hook = change_live_runtime
+    expected_error = (
+        UnsupportedRuntimeCapabilityError
+        if live_change == "native_capability"
+        else ControllerCompatibilityError
+    )
+
+    with pytest.raises(expected_error):
+        controller.apply(manifest)
+
+    assert lock.acquired == [manifest.program.name]
+    assert inspections == []
+    assert resolver.configs == []
+    assert ledger.admissions == []
+    assert ledger.records == {}
+    assert backend.status_calls == []
+    assert backend.hash_calls == []
+    assert backend.deploy_calls == []
+
+
+@pytest.mark.parametrize("action", ["start", "resume"])
+@pytest.mark.parametrize("live_change", ["runtime_identity", "native_capability"])
+def test_live_source_lifecycle_reobserves_runtime_inside_exclusive_fence(
+    action: str,
+    live_change: str,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    resolver = _PreflightResolver()
+    inspections: list[str] = []
+    manifest = _native_manifest() if live_change == "native_capability" else _manifest()
+    pipeline_ids = (
+        (postgres_cdc_pipeline_id(_CDC_CONFIG),) if manifest.requires_native_postgres_cdc else ()
+    )
+    ledger.records[manifest.program.name] = (
+        manifest.generation,
+        manifest.manifest_hash,
+    )
+    ledger.postgres_pipeline_ids[manifest.program.name] = pipeline_ids
+    for pipeline_id in pipeline_ids:
+        ledger.owners[pipeline_id] = manifest.program.name
+    backend.deployed_hashes[manifest.program.name] = manifest.program_identity
+    backend.pipeline_state = PipelineState.STOPPED if action == "start" else PipelineState.PAUSED
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        source_schema_inspector=lambda observed: (
+            inspections.append(observed.program.name) or observed.program.source_schema_fingerprint
+        ),
+        postgres_preflight_connection_resolver=resolver,
+    )
+
+    def change_live_runtime(pipeline_name: str) -> None:
+        assert lock.active
+        assert pipeline_name == manifest.program.name
+        if live_change == "native_capability":
+            backend.capability_report = _capability(NativePostgresCdcCapability.UNSUPPORTED)
+        else:
+            changed_identity = backend.capability_report.identity.model_copy(
+                update={"build_id": "changed-after-lock-acquisition"}
+            )
+            backend.capability_report = backend.capability_report.model_copy(
+                update={"identity": changed_identity}
+            )
+
+    lock.acquire_hook = change_live_runtime
+    expected_error = (
+        UnsupportedRuntimeCapabilityError
+        if live_change == "native_capability"
+        else ControllerCompatibilityError
+    )
+
+    with pytest.raises(expected_error):
+        if action == "start":
+            controller.start(manifest, resnapshot_acknowledged=True)
+        else:
+            controller.resume(manifest)
+
+    assert lock.acquired == [manifest.program.name]
+    assert inspections == []
+    assert resolver.configs == []
+    assert ledger.admissions == []
+    assert backend.status_calls == []
+    assert backend.hash_calls == []
+    assert backend.lifecycle_calls == []
+
+
 def test_source_schema_drift_aborts_backend_and_ledger_mutation() -> None:
     lock = _Lock()
     ledger = _Ledger(lock)
@@ -785,6 +1458,32 @@ def test_source_schema_drift_aborts_backend_and_ledger_mutation() -> None:
     assert ledger.records == {}
 
 
+def test_source_schema_observation_failure_detaches_secret_context() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+
+    def fail_observation(_manifest: DeploymentManifest) -> str:
+        raise RuntimeError("inspector leaked postgresql://user:secret@db/orders")
+
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        source_schema_inspector=fail_observation,
+    )
+
+    with pytest.raises(ControllerCompatibilityError) as raised:
+        controller.apply(_manifest())
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert ledger.admissions == []
+    assert backend.deploy_calls == []
+
+
 def test_generation_ledger_is_idempotent_and_rejects_stale_or_conflicting_reuse() -> None:
     lock = _Lock()
     ledger = _Ledger(lock)
@@ -799,7 +1498,7 @@ def test_generation_ledger_is_idempotent_and_rejects_stale_or_conflicting_reuse(
     assert retry.applied is False
     assert retry.generation == 1
     assert len(backend.deploy_calls) == 1
-    assert backend.status_calls == ["orders"]
+    assert backend.status_calls == ["orders", "orders", "orders"]
     assert ledger.records["orders"] == (1, generation_one.manifest_hash)
 
     generation_two = _manifest(generation=2)
@@ -828,6 +1527,979 @@ def test_generation_ledger_is_idempotent_and_rejects_stale_or_conflicting_reuse(
             )
         )
     assert len(backend.deploy_calls) == 2
+
+
+def test_generation_transition_rejects_delete_recreate_uuid_aba() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    generation_one = _manifest()
+    controller.apply(generation_one)
+
+    # An external delete/recreate can reset the core version while restoring
+    # the exact target content and keyed tags. The immutable UUID still changes.
+    backend.backend_pipeline_id = "01983f1e-7b2a-7c4d-8e9f-fedcba987654"
+    backend.backend_pipeline_version = 1
+
+    with pytest.raises(ControllerDriftError, match="different backend object"):
+        controller.apply(_manifest(generation=2))
+
+    assert len(backend.deploy_calls) == 1
+    assert ledger.records[generation_one.program.name] == (
+        generation_one.generation,
+        generation_one.manifest_hash,
+    )
+
+
+def test_first_create_rejects_an_untracked_backend_without_mutation() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock, pipeline_state=PipelineState.STOPPED)
+    manifest = _manifest()
+    backend.deployed_hashes[manifest.program.name] = "f" * 64
+
+    with pytest.raises(ControllerDriftError, match="untracked backend"):
+        _controller(backend, lock, ledger).apply(manifest)
+
+    assert backend.deploy_calls == []
+    assert ledger.records == {}
+    assert ledger.postgres_pipeline_ids == {}
+    assert lock.active is False
+    assert ledger.active is False
+
+
+def test_first_create_causally_reasserts_stopped_backend_before_ledger_commit() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock, pipeline_state=PipelineState.STOPPED)
+    manifest = _manifest()
+    backend.deployed_hashes[manifest.program.name] = manifest.program_identity
+
+    result = _controller(backend, lock, ledger).apply(manifest)
+
+    assert result.applied is True
+    assert result.replaced is True
+    assert result.status.state is PipelineState.STOPPED
+    assert len(backend.deploy_calls) == 1
+    assert backend.deploy_calls[0][1:] == (True, True)
+    assert ledger.records == {manifest.program.name: (manifest.generation, manifest.manifest_hash)}
+
+
+def test_non_native_generation_two_start_needs_no_postgres_resolver_or_token() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        postgres_preflight_connection_resolver=None,
+    )
+    manifest = _manifest(generation=2)
+    controller.apply(manifest)
+
+    result = controller.start(
+        manifest,
+        resnapshot_acknowledged=True,
+    )
+
+    assert result.action is LifecycleAction.START
+    assert result.state is PipelineState.RUNNING
+    assert backend.lifecycle_calls == [
+        (
+            "start",
+            manifest.program.name,
+            {"paused": False, "wait": True, "timeout_s": None},
+        )
+    ]
+
+
+def test_same_generation_changed_manifest_reset_is_rejected_before_mutation() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_v2_publication",
+        source_table="public.orders",
+    )
+    target = _native_manifest(config=target_config)
+
+    with pytest.raises(
+        ControllerCompatibilityError,
+        match="same-generation resnapshot",
+    ):
+        controller.reset_for_resnapshot(
+            prior,
+            target_manifest=target,
+            destructive_acknowledged=True,
+        )
+
+    assert lock.acquired == []
+    assert ledger.admissions == []
+    assert backend.status_calls == []
+    assert backend.deploy_calls == []
+
+
+def test_identity_changing_transition_requires_reset_token_for_apply_and_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    resolver = _PreflightResolver()
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        postgres_preflight_connection_resolver=resolver,
+    )
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_v2_publication",
+        source_table="archive.orders",
+    )
+    target = _native_manifest(config=target_config, generation=2)
+    state = _install_cdc_state_model(monkeypatch, reset_configs=(_CDC_CONFIG,))
+
+    assert controller.apply(prior).applied is True
+    prior_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    target_id = postgres_cdc_pipeline_id(target_config)
+    state.reset_ids.remove(prior_id)
+    state.reset_ids.add(target_id)
+
+    token = controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+    )
+    assert token._prior_program_identity == prior.program_identity
+    assert token._target_program_identity == target.program_identity
+
+    with pytest.raises(ControllerCompatibilityError, match="resnapshot token"):
+        controller.apply(target)
+    applied = controller.apply(target, resnapshot_token=token)
+    assert applied.applied is True
+    assert applied.generation == 2
+    assert ledger.postgres_pipeline_ids[target.program.name] == (target_id,)
+    assert ledger.owners == {target_id: target.program.name}
+
+    with pytest.raises(ControllerCompatibilityError, match="resnapshot token"):
+        controller.start(target, resnapshot_acknowledged=True)
+    started = controller.start(
+        target,
+        resnapshot_acknowledged=True,
+        resnapshot_token=token,
+    )
+    assert started.state is PipelineState.RUNNING
+    assert state.resets == [(prior_id,)]
+
+
+def test_apply_rejects_resnapshot_token_retargeted_without_target_program_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    authorized_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_authorized_publication",
+        source_table="archive.orders",
+    )
+    changed_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_changed_publication",
+        source_table="archive.orders",
+    )
+    authorized = _native_manifest(config=authorized_config, generation=2)
+    changed = _native_manifest(config=changed_config, generation=2)
+    _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG, authorized_config, changed_config),
+    )
+    controller.apply(prior)
+    token = controller.reset_for_resnapshot(
+        prior,
+        target_manifest=authorized,
+        destructive_acknowledged=True,
+    )
+
+    # Simulate hostile retargeting of every pre-existing target field. The
+    # separately bound keyed program identity must still make the token fail.
+    object.__setattr__(token, "_target_manifest_hash", changed.manifest_hash)
+    object.__setattr__(
+        token,
+        "_target_pipeline_ids",
+        (postgres_cdc_pipeline_id(changed_config),),
+    )
+    assert token._target_program_identity == authorized.program_identity
+    assert token._target_program_identity != changed.program_identity
+
+    with pytest.raises(ControllerCompatibilityError, match="resnapshot token"):
+        controller.apply(changed, resnapshot_token=token)
+
+    assert len(backend.deploy_calls) == 1
+    assert ledger.records[prior.program.name] == (
+        prior.generation,
+        prior.manifest_hash,
+    )
+
+
+def test_apply_rejects_authenticated_resnapshot_token_prior_program_tampering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_authenticated_target_publication",
+        source_table="archive.orders",
+    )
+    target = _native_manifest(config=target_config, generation=2)
+    _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG, target_config),
+    )
+    controller.apply(prior)
+    token = controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+    )
+
+    # Model a hostile caller bypassing __setattr__. Keeping the genuine prior
+    # identity while replacing its program used to redefine what live content
+    # that identity was allowed to represent.
+    object.__setattr__(token, "_prior_program", target.program)
+
+    with pytest.raises(ControllerCompatibilityError, match="resnapshot token"):
+        controller.apply(target, resnapshot_token=token)
+
+    assert len(backend.deploy_calls) == 1
+    assert backend.deployed_hashes[prior.program.name] == prior.program_identity
+    assert ledger.records[prior.program.name] == (
+        prior.generation,
+        prior.manifest_hash,
+    )
+
+
+def test_apply_uses_canonical_prior_program_not_token_duck_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_canonical_target_publication",
+        source_table="archive.orders",
+    )
+    target = _native_manifest(config=target_config, generation=2)
+    _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG, target_config),
+    )
+    controller.apply(prior)
+    token = controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+    )
+
+    class TrojanProgram:
+        # Preserve every field read by the token MAC while presenting different
+        # executable attributes to a later backend content verifier.
+        name = prior.program.name
+        program_hash = prior.program.program_hash
+        spec_hash = prior.program.spec_hash
+        sql = target.program.sql
+        udf_rust = target.program.udf_rust
+        udf_toml = target.program.udf_toml
+        runtime_config = target.program.runtime_config
+
+        @staticmethod
+        def model_dump(**_kwargs: Any) -> dict[str, Any]:
+            return prior.program.model_dump(mode="python", round_trip=True)
+
+    object.__setattr__(token, "_prior_program", TrojanProgram())
+
+    with pytest.raises(ControllerCompatibilityError, match="resnapshot token"):
+        controller.apply(target, resnapshot_token=token)
+
+    assert len(backend.deploy_calls) == 1
+    assert backend.deployed_hashes[prior.program.name] == prior.program_identity
+
+
+def test_start_requires_resnapshot_token_target_program_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_target_identity_publication",
+        source_table="archive.orders",
+    )
+    target = _native_manifest(config=target_config, generation=2)
+    _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG, target_config),
+    )
+    controller.apply(prior)
+    token = controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+    )
+    controller.apply(target, resnapshot_token=token)
+    object.__setattr__(token, "_target_program_identity", "f" * 64)
+
+    with pytest.raises(ControllerCompatibilityError, match="resnapshot token"):
+        controller.start(
+            target,
+            resnapshot_acknowledged=True,
+            resnapshot_token=token,
+        )
+
+    assert backend.lifecycle_calls == []
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_start_retry_reconciles_exact_target_before_rechecking_connector_state(
+    monkeypatch: pytest.MonkeyPatch,
+    paused: bool,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_uncertain_start_publication",
+        source_table="archive.orders",
+    )
+    target = _native_manifest(config=target_config, generation=2)
+    state = _install_cdc_state_model(monkeypatch, reset_configs=(_CDC_CONFIG,))
+    controller.apply(prior)
+    prior_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    target_id = postgres_cdc_pipeline_id(target_config)
+    state.reset_ids.remove(prior_id)
+    state.reset_ids.add(target_id)
+    token = controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+    )
+    controller.apply(target, resnapshot_token=token)
+    attempts: list[bool] = []
+    target_state = PipelineState.PAUSED if paused else PipelineState.RUNNING
+
+    def start_then_lose_response(
+        pipeline_name: str,
+        *,
+        paused: bool,
+        wait: bool,
+        timeout_s: float | None,
+    ) -> LifecycleResult:
+        assert pipeline_name == target.program.name
+        assert wait is True
+        assert timeout_s is None
+        attempts.append(paused)
+        backend.pipeline_state = target_state
+        state.reset_ids.remove(target_id)
+        raise BackendUnavailableError(
+            "response lost after server applied start",
+            operation="start",
+            pipeline_name=pipeline_name,
+            retryable=True,
+        )
+
+    monkeypatch.setattr(backend, "start", start_then_lose_response)
+    with pytest.raises(BackendUnavailableError):
+        controller.start(
+            target,
+            resnapshot_acknowledged=True,
+            resnapshot_token=token,
+            paused=paused,
+        )
+
+    expected_identity = token._target_program_identity
+    object.__setattr__(token, "_target_program_identity", "f" * 64)
+    with pytest.raises(ControllerCompatibilityError, match="resnapshot token"):
+        controller.start(
+            target,
+            resnapshot_acknowledged=True,
+            resnapshot_token=token,
+            paused=paused,
+        )
+    object.__setattr__(token, "_target_program_identity", expected_identity)
+
+    recovered = controller.start(
+        target,
+        resnapshot_acknowledged=True,
+        resnapshot_token=token,
+        paused=paused,
+    )
+
+    assert recovered.pipeline_name == target.program.name
+    assert recovered.action is (LifecycleAction.START_PAUSED if paused else LifecycleAction.START)
+    assert recovered.state is target_state
+    assert recovered.previous_state is target_state
+    assert recovered.changed is False
+    assert attempts == [paused]
+    assert target_id not in state.reset_ids
+
+
+def test_stopped_pending_target_can_remint_token_and_commit_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_v2_publication",
+        source_table="archive.orders",
+    )
+    target = _native_manifest(config=target_config, generation=2)
+    state = _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG, target_config),
+    )
+    controller.apply(prior)
+    prior_deploy_calls = tuple(backend.deploy_calls)
+
+    # Simulate create_or_replace succeeding before the durable ledger commit,
+    # followed by loss of the original process-local transition token.
+    backend.deployed_hashes[target.program.name] = target.program_identity
+    backend.pipeline_state = PipelineState.STOPPED
+    token = controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+    )
+    recovered = controller.apply(target, resnapshot_token=token)
+
+    assert recovered.applied is True
+    assert recovered.replaced is True
+    assert tuple(backend.deploy_calls[: len(prior_deploy_calls)]) == prior_deploy_calls
+    assert len(backend.deploy_calls) == len(prior_deploy_calls) + 1
+    assert ledger.records[target.program.name] == (
+        target.generation,
+        target.manifest_hash,
+    )
+    assert ledger.postgres_pipeline_ids[target.program.name] == (
+        postgres_cdc_pipeline_id(target_config),
+    )
+    assert state.resets == []
+
+
+def test_resnapshot_rejects_recreated_pending_target_before_destructive_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    prior = _native_manifest()
+    target_config = PostgresCDCConfig(
+        uri=_CDC_CONFIG.uri,
+        publication="orders_recreated_target_publication",
+        source_table="archive.orders",
+    )
+    target = _native_manifest(config=target_config, generation=2)
+    state = _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG, target_config),
+    )
+    controller.apply(prior)
+    state.reset_ids.remove(postgres_cdc_pipeline_id(_CDC_CONFIG))
+
+    backend.deployed_hashes[target.program.name] = target.program_identity
+    backend.pipeline_state = PipelineState.STOPPED
+    backend.backend_pipeline_id = "01983f1e-7b2a-7c4d-8e9f-fedcba987654"
+    backend.backend_pipeline_version = 1
+
+    with pytest.raises(ControllerDriftError, match="different pending target object"):
+        controller.reset_for_resnapshot(
+            prior,
+            target_manifest=target,
+            destructive_acknowledged=True,
+        )
+
+    assert state.resets == []
+    assert ledger.records[prior.program.name] == (
+        prior.generation,
+        prior.manifest_hash,
+    )
+
+
+@pytest.mark.parametrize(
+    "readable_state",
+    [PipelineState.RUNNING, PipelineState.PAUSED],
+)
+def test_query_operation_executes_inside_exact_manifest_fence(
+    readable_state: PipelineState,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+    backend.pipeline_state = readable_state
+
+    def query() -> QueryResult:
+        assert lock.active is False
+        assert lock.shared_active == 1
+        return backend.query(manifest.program.name, "SELECT * FROM order_totals")
+
+    result = controller.execute_for_manifest(manifest, query)
+
+    assert result.rows == ({"value": 1},)
+    assert backend.query_calls == [(manifest.program.name, "SELECT * FROM order_totals")]
+    assert lock.active is False
+    assert lock.shared_active == 0
+    assert ledger.active is False
+    assert lock.shared_acquired == [manifest.program.name]
+    assert len(ledger.verifications) == 1
+
+
+def test_tag_stable_backend_content_drift_blocks_status_and_prepared_reads() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+    backend.pipeline_state = PipelineState.RUNNING
+    backend.content_matches = False
+    operations: list[str] = []
+
+    with pytest.raises(ControllerDriftError, match="backend drift"):
+        controller.status_for_manifest(manifest)
+    with pytest.raises(ControllerDriftError, match="backend drift"):
+        controller.execute_for_manifest(
+            manifest,
+            lambda: operations.append("executed"),
+        )
+
+    assert backend.deployed_hashes[manifest.program.name] == manifest.program_identity
+    assert operations == []
+
+
+def test_post_callback_verification_discards_result_after_tag_stable_content_patch() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+    backend.pipeline_state = PipelineState.RUNNING
+
+    def query_during_out_of_band_patch() -> QueryResult:
+        result = backend.query(manifest.program.name, "SELECT * FROM order_totals")
+        backend.content_matches = False
+        return result
+
+    with pytest.raises(ControllerDriftError, match="backend drift"):
+        controller.execute_for_manifest(manifest, query_during_out_of_band_patch)
+
+    assert backend.query_calls == [(manifest.program.name, "SELECT * FROM order_totals")]
+    assert backend.deployed_hashes[manifest.program.name] == manifest.program_identity
+    assert backend.content_calls[-2:] == [manifest.program.name, manifest.program.name]
+
+
+def test_post_callback_verification_rejects_content_restore_version_aba() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+    backend.pipeline_state = PipelineState.RUNNING
+
+    def query_during_patch_and_restore() -> QueryResult:
+        result = backend.query(manifest.program.name, "SELECT * FROM order_totals")
+        backend.content_matches = False
+        backend.backend_pipeline_version += 1
+        backend.content_matches = True
+        backend.backend_pipeline_version += 1
+        return result
+
+    with pytest.raises(ControllerDriftError, match="backend drift"):
+        controller.execute_for_manifest(manifest, query_during_patch_and_restore)
+
+    assert backend.content_matches is True
+    assert backend.deployed_hashes[manifest.program.name] == manifest.program_identity
+    assert backend.backend_pipeline_version == 3
+
+
+def test_lifecycle_post_fence_rejects_content_restore_version_aba(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+    backend.pipeline_state = PipelineState.RUNNING
+    pause = backend.pause
+
+    def pause_during_patch_and_restore(
+        pipeline_name: str,
+        *,
+        wait: bool,
+        timeout_s: float | None,
+    ) -> LifecycleResult:
+        result = pause(pipeline_name, wait=wait, timeout_s=timeout_s)
+        backend.content_matches = False
+        backend.backend_pipeline_version += 1
+        backend.content_matches = True
+        backend.backend_pipeline_version += 1
+        return result
+
+    monkeypatch.setattr(backend, "pause", pause_during_patch_and_restore)
+
+    with pytest.raises(ControllerDriftError, match="backend drift"):
+        controller.pause(manifest)
+
+    assert backend.pipeline_state is PipelineState.PAUSED
+    assert backend.content_matches is True
+    assert backend.backend_pipeline_version == 3
+
+
+def test_post_callback_verification_discards_result_after_out_of_band_stop() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+    backend.pipeline_state = PipelineState.RUNNING
+
+    def query_during_out_of_band_stop() -> QueryResult:
+        result = backend.query(manifest.program.name, "SELECT * FROM order_totals")
+        backend.pipeline_state = PipelineState.STOPPED
+        return result
+
+    with pytest.raises(ControllerDriftError, match="serving state changed"):
+        controller.execute_for_manifest(manifest, query_during_out_of_band_stop)
+
+    assert backend.query_calls == [(manifest.program.name, "SELECT * FROM order_totals")]
+
+
+def test_prepared_read_never_passes_a_dedicated_lock_connection_to_ledger() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+    backend.pipeline_state = PipelineState.RUNNING
+    shared_connection_calls: list[str] = []
+    cross_connectable_verifications: list[object] = []
+
+    @contextmanager
+    def acquire_shared_connection(pipeline_name: str) -> Iterator[object]:
+        shared_connection_calls.append(pipeline_name)
+        yield object()
+
+    def verify_on_connection(connection: object, *_args: object, **_kwargs: object) -> None:
+        cross_connectable_verifications.append(connection)
+
+    lock.connectable = object()  # type: ignore[attr-defined]
+    ledger.connectable = object()  # type: ignore[attr-defined]
+    lock.acquire_shared_connection = acquire_shared_connection  # type: ignore[attr-defined]
+    ledger.verify_on_connection = verify_on_connection  # type: ignore[attr-defined]
+
+    result = controller.execute_for_manifest(
+        manifest,
+        lambda: backend.query(manifest.program.name, "SELECT * FROM order_totals"),
+    )
+
+    assert result.rows == ({"value": 1},)
+    assert shared_connection_calls == []
+    assert cross_connectable_verifications == []
+    assert lock.shared_acquired == [manifest.program.name]
+    assert len(ledger.verifications) == 1
+
+
+def test_reset_for_resnapshot_leaves_prepared_reads_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _native_manifest()
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    state = _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG,),
+    )
+    controller.apply(manifest)
+    state.reset_ids.remove(pipeline_id)
+
+    controller.reset_for_resnapshot(
+        manifest,
+        target_manifest=manifest,
+        destructive_acknowledged=True,
+    )
+    operations: list[str] = []
+
+    with pytest.raises(InvalidPipelineStateError) as raised:
+        controller.execute_for_manifest(
+            manifest,
+            lambda: operations.append("executed"),
+        )
+
+    assert raised.value.operation == "query"
+    assert raised.value.pipeline_name == manifest.program.name
+    assert raised.value.details == {"state": PipelineState.STOPPED.value}
+    assert operations == []
+
+
+def test_decommission_pre_delete_failure_leaves_prepared_reads_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _native_manifest()
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    state = _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG,),
+    )
+    controller.apply(manifest)
+    state.reset_ids.remove(pipeline_id)
+
+    def fail_delete(
+        pipeline_name: str,
+        *,
+        clear_storage: bool,
+        missing_ok: bool,
+    ) -> DeletionResult:
+        assert pipeline_name == manifest.program.name
+        assert clear_storage is True
+        assert missing_ok is False
+        raise BackendUnavailableError(
+            "response lost before delete",
+            operation="delete",
+            pipeline_name=pipeline_name,
+            retryable=True,
+        )
+
+    monkeypatch.setattr(backend, "delete", fail_delete)
+    with pytest.raises(BackendUnavailableError):
+        controller.decommission(
+            manifest,
+            destructive_acknowledged=True,
+        )
+
+    operations: list[str] = []
+    with pytest.raises(InvalidPipelineStateError) as raised:
+        controller.execute_for_manifest(
+            manifest,
+            lambda: operations.append("executed"),
+        )
+
+    assert state.resets == [(pipeline_id,)]
+    assert manifest.program.name in backend.deployed_hashes
+    assert ledger.decommissioned == set()
+    assert raised.value.details == {"state": PipelineState.STOPPED.value}
+    assert operations == []
+
+
+def test_decommission_revalidates_source_schema_before_state_reset_or_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    manifest = _native_manifest()
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    ledger.records[manifest.program.name] = (
+        manifest.generation,
+        manifest.manifest_hash,
+    )
+    ledger.postgres_pipeline_ids[manifest.program.name] = (pipeline_id,)
+    ledger.owners[pipeline_id] = manifest.program.name
+    backend.deployed_hashes[manifest.program.name] = manifest.program_identity
+    backend.pipeline_state = PipelineState.STOPPED
+    state = _install_cdc_state_model(monkeypatch)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        source_schema_inspector=lambda _manifest: "f" * 64,
+    )
+
+    with pytest.raises(ControllerCompatibilityError, match="source schema"):
+        controller.decommission(
+            manifest,
+            destructive_acknowledged=True,
+        )
+
+    assert state.checks == []
+    assert state.resets == []
+    assert backend.delete_calls == []
+    assert ledger.decommissioned == set()
+
+
+def test_native_decommission_resets_state_releases_ownership_and_tombstones_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _native_manifest()
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    state = _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG,),
+    )
+    controller.apply(manifest)
+    state.reset_ids.remove(pipeline_id)
+
+    deleted = controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+    )
+
+    assert deleted == DeletionResult(
+        pipeline_name=manifest.program.name,
+        existed=True,
+        storage_cleared=True,
+    )
+    assert state.resets == [(pipeline_id,)]
+    assert backend.delete_calls == [(manifest.program.name, True, False)]
+    assert ledger.records[manifest.program.name] == (
+        manifest.generation,
+        manifest.manifest_hash,
+    )
+    assert ledger.postgres_pipeline_ids[manifest.program.name] == ()
+    assert ledger.owners == {}
+    assert ledger.decommissioned == {manifest.program.name}
+    assert controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+    ) == DeletionResult(
+        pipeline_name=manifest.program.name,
+        existed=False,
+        storage_cleared=False,
+    )
+
+    deploy_count = len(backend.deploy_calls)
+    with pytest.raises(StaleDeploymentGenerationError, match="decommissioned"):
+        controller.apply(manifest)
+    with pytest.raises(StaleDeploymentGenerationError, match="decommissioned"):
+        controller.apply(_native_manifest(generation=2))
+    with pytest.raises(ControllerDriftError, match="decommissioned"):
+        controller.status_for_manifest(manifest)
+    assert len(backend.deploy_calls) == deploy_count
+
+
+def test_decommission_retry_tombstones_after_backend_delete_ledger_commit_failure() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock, release_commit_failures=1)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+
+    with pytest.raises(DeploymentLedgerError, match="release commit failure"):
+        controller.decommission(
+            manifest,
+            destructive_acknowledged=True,
+        )
+
+    assert manifest.program.name not in backend.deployed_hashes
+    assert ledger.decommissioned == set()
+    assert ledger.records[manifest.program.name] == (
+        manifest.generation,
+        manifest.manifest_hash,
+    )
+    operations: list[str] = []
+    with pytest.raises(ControllerDriftError):
+        controller.execute_for_manifest(
+            manifest,
+            lambda: operations.append("executed"),
+        )
+    assert operations == []
+
+    recovered = controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+    )
+
+    assert recovered == DeletionResult(
+        pipeline_name=manifest.program.name,
+        existed=False,
+        storage_cleared=False,
+    )
+    assert backend.delete_calls == [(manifest.program.name, True, False)]
+    assert ledger.decommissioned == {manifest.program.name}
+    assert controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+    ) == DeletionResult(
+        pipeline_name=manifest.program.name,
+        existed=False,
+        storage_cleared=False,
+    )
+
+
+def test_decommission_retry_recovers_server_applied_commit_after_client_failure() -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock, release_applied_commit_failures=1)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    controller.apply(manifest)
+
+    with pytest.raises(DeploymentLedgerError, match="commit uncertainty"):
+        controller.decommission(
+            manifest,
+            destructive_acknowledged=True,
+        )
+
+    assert manifest.program.name not in backend.deployed_hashes
+    assert ledger.decommissioned == {manifest.program.name}
+    assert ledger.postgres_pipeline_ids[manifest.program.name] == ()
+    assert ledger.owners == {}
+    assert controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+    ) == DeletionResult(
+        pipeline_name=manifest.program.name,
+        existed=False,
+        storage_cleared=False,
+    )
+    assert backend.delete_calls == [(manifest.program.name, True, False)]
+    with pytest.raises(StaleDeploymentGenerationError, match="decommissioned"):
+        controller.apply(_manifest(generation=2))
 
 
 @pytest.mark.parametrize(
@@ -860,10 +2532,17 @@ def test_postgres_ledger_setup_is_explicit_schema_qualified_and_constrained() ->
     ledger = PostgresDeploymentLedger(object(), schema="Control Schema", table="Deployments")
 
     assert ledger.qualified_table == '"Control Schema"."Deployments"'
+    assert ledger.qualified_ownership_table == '"Control Schema"."cdc_source_ownership"'
     assert ledger.setup_statements[0] == 'CREATE SCHEMA IF NOT EXISTS "Control Schema";'
     assert "generation > 0" in ledger.setup_sql
     assert "manifest_hash ~ '^[0-9a-f]{64}$'" in ledger.setup_sql
     assert "pipeline_name TEXT PRIMARY KEY" in ledger.setup_sql
+    assert "backend_pipeline_id UUID NOT NULL" in ledger.setup_sql
+    assert "TYPE UUID USING backend_pipeline_id::uuid" in ledger.setup_sql
+    assert "chr(0)" not in ledger.setup_sql
+    assert "decommissioned BOOLEAN NOT NULL DEFAULT FALSE" in ledger.setup_sql
+    assert "ADD COLUMN IF NOT EXISTS decommissioned" in ledger.setup_sql
+    assert "pipeline_id NUMERIC(20, 0) PRIMARY KEY" in ledger.setup_sql
 
 
 @pytest.mark.parametrize(
@@ -900,11 +2579,13 @@ def test_native_cdc_capability_failure_is_stable_and_precedes_creation(
         },
     }
     assert backend.capability_calls == 1
-    assert lock.acquired == []
+    assert lock.acquired == ["orders_cdc"]
     assert backend.deploy_calls == []
 
 
-def test_verified_native_cdc_capability_allows_normal_validation_and_apply() -> None:
+def test_verified_native_cdc_capability_allows_normal_validation_and_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     lock = _Lock()
     ledger = _Ledger(lock)
     backend = _Backend(
@@ -915,7 +2596,7 @@ def test_verified_native_cdc_capability_allows_normal_validation_and_apply() -> 
 
     def resolve(config: PostgresCDCConfig) -> _PreflightConnection:
         assert lock.active
-        assert ledger.admissions == []
+        assert ledger.active is False
         return preflight(config)
 
     controller = _controller(
@@ -925,6 +2606,7 @@ def test_verified_native_cdc_capability_allows_normal_validation_and_apply() -> 
         postgres_preflight_connection_resolver=resolve,
     )
     manifest = _manifest(program=_native_cdc_program())
+    _install_cdc_state_model(monkeypatch, reset_configs=(_CDC_CONFIG,))
 
     controller.validate_manifest(manifest)
     result = controller.apply(manifest)
@@ -932,9 +2614,9 @@ def test_verified_native_cdc_capability_allows_normal_validation_and_apply() -> 
     assert result.pipeline_name == "orders_cdc"
     assert backend.capability_calls == 2
     assert lock.acquired == ["orders_cdc"]
-    assert backend.deploy_calls == [(manifest.program, True, True)]
-    assert preflight.configs == [_CDC_CONFIG]
-    assert len(preflight.connection.statements) == 1
+    assert backend.deploy_calls == [(manifest.program, False, True)]
+    assert preflight.configs == [_CDC_CONFIG, _CDC_CONFIG]
+    assert len(preflight.connection.statements) == 2
 
 
 def test_native_cdc_requires_trusted_preflight_resolver_before_locking() -> None:
@@ -979,13 +2661,95 @@ def test_native_cdc_reruns_strict_preflight_and_fails_before_ledger(
         postgres_preflight_connection_resolver=resolver,
     )
 
-    with pytest.raises(ControllerCompatibilityError, match="revalidation failed"):
+    with pytest.raises(ControllerCompatibilityError, match="revalidation failed") as raised:
         controller.apply(_manifest(program=_native_cdc_program()))
 
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
     assert lock.acquired == ["orders_cdc"]
-    assert len(connection.statements) == 1
+    assert len(connection.statements) == 2
     assert ledger.admissions == []
     assert backend.deploy_calls == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("system_identifier", 7_203_817_239_100_000_002),
+        ("timeline_id", 2),
+        ("database_oid", 26_384),
+        ("source_table_oid", 26_385),
+        ("publication_oid", 26_386),
+    ],
+)
+@pytest.mark.parametrize(
+    "operation",
+    ["apply", "start", "resume", "reset", "decommission"],
+)
+def test_physical_postgres_identity_drift_fails_inside_exclusive_fence_before_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    field: str,
+    value: int,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    manifest = _native_manifest()
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    state = _install_cdc_state_model(monkeypatch, reset_configs=(_CDC_CONFIG,))
+    connection = _PreflightConnection(_healthy_preflight_row(**{field: value}))
+    resolver_calls: list[PostgresCDCConfig] = []
+
+    def resolve(config: PostgresCDCConfig) -> _PreflightConnection:
+        assert lock.active
+        resolver_calls.append(config)
+        return connection
+
+    if operation != "apply":
+        ledger.records[manifest.program.name] = (
+            manifest.generation,
+            manifest.manifest_hash,
+        )
+        ledger.postgres_pipeline_ids[manifest.program.name] = (pipeline_id,)
+        ledger.owners[pipeline_id] = manifest.program.name
+        backend.deployed_hashes[manifest.program.name] = manifest.program_identity
+        backend.pipeline_state = (
+            PipelineState.PAUSED if operation == "resume" else PipelineState.STOPPED
+        )
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        postgres_preflight_connection_resolver=resolve,
+    )
+
+    with pytest.raises(ControllerCompatibilityError, match="immutable manifest"):
+        if operation == "apply":
+            controller.apply(manifest)
+        elif operation == "start":
+            controller.start(manifest, resnapshot_acknowledged=True)
+        elif operation == "resume":
+            controller.resume(manifest)
+        elif operation == "reset":
+            controller.reset_for_resnapshot(
+                manifest,
+                target_manifest=manifest,
+                destructive_acknowledged=True,
+            )
+        else:
+            controller.decommission(
+                manifest,
+                destructive_acknowledged=True,
+            )
+
+    assert lock.acquired == [manifest.program.name]
+    assert resolver_calls == [_CDC_CONFIG]
+    assert backend.deploy_calls == []
+    assert backend.lifecycle_calls == []
+    assert backend.delete_calls == []
+    assert state.resets == []
+    assert ledger.decommissioned == set()
 
 
 @pytest.mark.parametrize(
@@ -1017,7 +2781,7 @@ def test_verified_native_cdc_requires_the_exact_manifest_runtime_identity(
     with pytest.raises(ControllerCompatibilityError, match="runtime identity"):
         _controller(backend, lock).apply(_manifest(program=_native_cdc_program()))
 
-    assert lock.acquired == []
+    assert lock.acquired == ["orders_cdc"]
     assert backend.deploy_calls == []
 
 
@@ -1043,7 +2807,7 @@ def test_capability_transport_failure_is_normalized_to_stable_unknown_error() ->
     }
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
-    assert lock.acquired == []
+    assert lock.acquired == ["orders_cdc"]
     assert backend.deploy_calls == []
 
 
@@ -1067,7 +2831,7 @@ def test_capability_authentication_failure_remains_distinct_and_blocks_deploy() 
     }
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
-    assert lock.acquired == []
+    assert lock.acquired == ["orders_cdc"]
     assert backend.deploy_calls == []
 
 
@@ -1082,35 +2846,78 @@ def test_controller_never_deploys_when_another_owner_holds_the_lock() -> None:
 
 
 class _Scalar:
-    def __init__(self, value: bool):
+    def __init__(self, value: bool, error: BaseException | None = None):
         self.value = value
+        self.error = error
 
     def scalar_one(self) -> bool:
+        if self.error is not None:
+            raise self.error
         return self.value
 
 
 class _AdvisoryConnection:
-    def __init__(self, acquired: bool):
+    def __init__(
+        self,
+        acquired: bool,
+        *,
+        fail_on: str | None = None,
+        fail_scalar_on: str | None = None,
+        unlock_succeeds: bool = True,
+        exit_error: BaseException | None = None,
+        invalidate_error: BaseException | None = None,
+    ):
         self.acquired = acquired
+        self.fail_on = fail_on
+        self.fail_scalar_on = fail_scalar_on
+        self.unlock_succeeds = unlock_succeeds
+        self.exit_error = exit_error
+        self.invalidate_error = invalidate_error
         self.calls: list[tuple[str, dict[str, int]]] = []
+        self.invalidations = 0
+        self.exit_saw_invalidated = False
 
     def __enter__(self) -> _AdvisoryConnection:
         return self
 
     def __exit__(self, *_args: object) -> None:
+        self.exit_saw_invalidated = self.invalidations > 0
+        if self.exit_error is not None:
+            raise self.exit_error
         return None
+
+    def invalidate(self) -> None:
+        self.invalidations += 1
+        if self.invalidate_error is not None:
+            raise self.invalidate_error
 
     def execute(self, statement: object, parameters: dict[str, int]) -> _Scalar:
         sql = str(statement)
         self.calls.append((sql, parameters))
-        return _Scalar(self.acquired if "pg_try_advisory_lock" in sql else True)
+        if self.fail_on is not None and self.fail_on in sql:
+            raise RuntimeError("driver leaked postgresql://user:secret@db/control")
+        scalar_error = (
+            RuntimeError("scalar leaked postgresql://user:secret@db/control")
+            if self.fail_scalar_on is not None and self.fail_scalar_on in sql
+            else None
+        )
+        value = self.acquired if "pg_try_advisory_lock" in sql else self.unlock_succeeds
+        return _Scalar(value, scalar_error)
 
 
 class _Connectable:
-    def __init__(self, connection: _AdvisoryConnection):
+    def __init__(
+        self,
+        connection: _AdvisoryConnection,
+        *,
+        connect_error: BaseException | None = None,
+    ):
         self.connection = connection
+        self.connect_error = connect_error
 
     def connect(self) -> _AdvisoryConnection:
+        if self.connect_error is not None:
+            raise self.connect_error
         return self.connection
 
 
@@ -1146,3 +2953,518 @@ def test_postgres_advisory_lock_reports_ownership_without_unlocking_unowned_key(
 
     assert len(connection.calls) == 1
     assert "pg_try_advisory_lock" in connection.calls[0][0]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("failure", ["connect", "acquire", "release", "exit"])
+def test_postgres_advisory_lock_redacts_driver_lifecycle_failures(
+    shared: bool,
+    failure: str,
+) -> None:
+    secret_error = RuntimeError("driver leaked postgresql://user:secret@db/control")
+    connection = _AdvisoryConnection(
+        acquired=True,
+        fail_on=(
+            ("pg_advisory_unlock_shared" if shared else "pg_advisory_unlock")
+            if failure == "release"
+            else (
+                ("pg_try_advisory_lock_shared" if shared else "pg_try_advisory_lock")
+                if failure == "acquire"
+                else None
+            )
+        ),
+        exit_error=secret_error if failure == "exit" else None,
+    )
+    lock = PostgresAdvisoryLock(
+        _Connectable(
+            connection,
+            connect_error=secret_error if failure == "connect" else None,
+        )
+    )
+    acquire = lock.acquire_shared if shared else lock.acquire
+
+    with pytest.raises(ControllerOwnershipError) as raised, acquire("orders"):
+        pass
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert connection.invalidations == (1 if failure in {"acquire", "release"} else 0)
+    assert connection.exit_saw_invalidated is (failure in {"acquire", "release"})
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_postgres_advisory_unlock_failure_never_masks_body_error(shared: bool) -> None:
+    unlock_name = "pg_advisory_unlock_shared" if shared else "pg_advisory_unlock"
+    connection = _AdvisoryConnection(
+        acquired=True,
+        fail_on=unlock_name,
+        invalidate_error=RuntimeError("discard failed"),
+    )
+    lock = PostgresAdvisoryLock(_Connectable(connection))
+    acquire = lock.acquire_shared if shared else lock.acquire
+
+    with pytest.raises(RuntimeError, match="primary operation failed") as raised, acquire("orders"):
+        raise RuntimeError("primary operation failed")
+
+    assert str(raised.value) == "primary operation failed"
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert connection.invalidations == 1
+    assert connection.exit_saw_invalidated is True
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_advisory_connection_exit_failure_preserves_detached_body_error(
+    shared: bool,
+) -> None:
+    secret_error = RuntimeError("driver leaked postgresql://user:secret@db/control")
+    connection = _AdvisoryConnection(
+        acquired=True,
+        exit_error=secret_error,
+    )
+    lock = PostgresAdvisoryLock(_Connectable(connection))
+    acquire = lock.acquire_shared if shared else lock.acquire
+    primary = RuntimeError("primary operation failed")
+
+    with pytest.raises(RuntimeError, match="primary operation failed") as raised, acquire("orders"):
+        raise primary
+
+    assert raised.value is primary
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("phase", ["acquire", "release"])
+def test_postgres_advisory_lock_discards_scalar_failure_sessions(
+    shared: bool,
+    phase: str,
+) -> None:
+    function = (
+        ("pg_try_advisory_lock_shared" if shared else "pg_try_advisory_lock")
+        if phase == "acquire"
+        else ("pg_advisory_unlock_shared" if shared else "pg_advisory_unlock")
+    )
+    connection = _AdvisoryConnection(
+        acquired=True,
+        fail_scalar_on=function,
+    )
+    lock = PostgresAdvisoryLock(_Connectable(connection))
+    acquire = lock.acquire_shared if shared else lock.acquire
+
+    with pytest.raises(ControllerOwnershipError) as raised, acquire("orders"):
+        pass
+
+    assert "secret" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert connection.invalidations == 1
+    assert connection.exit_saw_invalidated is True
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_postgres_advisory_lock_discards_false_unlock_sessions(shared: bool) -> None:
+    connection = _AdvisoryConnection(
+        acquired=True,
+        unlock_succeeds=False,
+    )
+    lock = PostgresAdvisoryLock(_Connectable(connection))
+    acquire = lock.acquire_shared if shared else lock.acquire
+
+    with pytest.raises(ControllerOwnershipError, match="release failed"), acquire("orders"):
+        pass
+
+    assert connection.invalidations == 1
+    assert connection.exit_saw_invalidated is True
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_false_advisory_unlock_never_masks_body_error(shared: bool) -> None:
+    connection = _AdvisoryConnection(
+        acquired=True,
+        unlock_succeeds=False,
+        invalidate_error=RuntimeError("discard failed"),
+    )
+    lock = PostgresAdvisoryLock(_Connectable(connection))
+    acquire = lock.acquire_shared if shared else lock.acquire
+
+    with pytest.raises(RuntimeError, match="primary operation failed") as raised, acquire("orders"):
+        raise RuntimeError("primary operation failed")
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert connection.invalidations == 1
+    assert connection.exit_saw_invalidated is True
+
+
+class _LedgerDBResult:
+    def __init__(
+        self,
+        *,
+        row: dict[str, object] | None = None,
+        rows: tuple[dict[str, object], ...] = (),
+        rowcount: int = 1,
+        scalar: bool = True,
+    ) -> None:
+        self.row = row
+        self.rows = rows
+        self.rowcount = rowcount
+        self.scalar = scalar
+
+    def mappings(self) -> _LedgerDBResult:
+        return self
+
+    def one_or_none(self) -> dict[str, object] | None:
+        return self.row
+
+    def all(self) -> tuple[dict[str, object], ...]:
+        return self.rows
+
+    def scalar_one(self) -> bool:
+        return self.scalar
+
+
+class _LedgerTransaction:
+    def __init__(
+        self,
+        *,
+        commit_error: BaseException | None = None,
+        rollback_error: BaseException | None = None,
+    ) -> None:
+        self.commit_error = commit_error
+        self.rollback_error = rollback_error
+
+    def commit(self) -> None:
+        if self.commit_error is not None:
+            raise self.commit_error
+
+    def rollback(self) -> None:
+        if self.rollback_error is not None:
+            raise self.rollback_error
+
+
+class _LedgerDBConnection:
+    def __init__(
+        self,
+        *,
+        row: dict[str, object] | None = None,
+        begin_error: BaseException | None = None,
+        fail_on: str | None = None,
+        exit_error: BaseException | None = None,
+        transaction: _LedgerTransaction | None = None,
+    ) -> None:
+        self.row = row
+        self.begin_error = begin_error
+        self.fail_on = fail_on
+        self.exit_error = exit_error
+        self.transaction = transaction or _LedgerTransaction()
+
+    def __enter__(self) -> _LedgerDBConnection:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        if self.exit_error is not None:
+            raise self.exit_error
+        return None
+
+    def begin(self) -> _LedgerTransaction:
+        if self.begin_error is not None:
+            raise self.begin_error
+        return self.transaction
+
+    def execute(
+        self,
+        statement: object,
+        _parameters: dict[str, object],
+    ) -> _LedgerDBResult:
+        sql = str(statement)
+        if self.fail_on is not None and self.fail_on in sql:
+            raise RuntimeError("driver leaked postgresql://user:secret@db/control")
+        if "pg_try_advisory_lock" in sql or "pg_advisory_unlock" in sql:
+            return _LedgerDBResult(scalar=True)
+        if sql.lstrip().startswith(
+            "SELECT generation, manifest_hash, backend_pipeline_id, "
+            "backend_pipeline_version, decommissioned"
+        ):
+            return _LedgerDBResult(row=self.row)
+        if sql.lstrip().startswith("SELECT pipeline_id, generation, manifest_hash"):
+            return _LedgerDBResult()
+        return _LedgerDBResult()
+
+
+class _LedgerDBConnectable:
+    def __init__(
+        self,
+        connection: _LedgerDBConnection,
+        *,
+        connect_error: BaseException | None = None,
+    ) -> None:
+        self.connection = connection
+        self.connect_error = connect_error
+
+    def connect(self) -> _LedgerDBConnection:
+        if self.connect_error is not None:
+            raise self.connect_error
+        return self.connection
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["connect", "begin", "read", "ownership", "update", "commit"],
+)
+def test_postgres_ledger_admission_redacts_connection_lifecycle_failures(
+    failure: str,
+) -> None:
+    secret_error = RuntimeError("driver leaked postgresql://user:secret@db/control")
+    fail_on = {
+        "read": "SELECT generation, manifest_hash, backend_pipeline_id",
+        "ownership": "pg_catalog.pg_advisory_xact_lock",
+        "update": "INSERT INTO",
+    }.get(failure)
+    connection = _LedgerDBConnection(
+        begin_error=secret_error if failure == "begin" else None,
+        fail_on=fail_on,
+        transaction=_LedgerTransaction(commit_error=secret_error if failure == "commit" else None),
+    )
+    ledger = PostgresDeploymentLedger(
+        _LedgerDBConnectable(
+            connection,
+            connect_error=secret_error if failure == "connect" else None,
+        )
+    )
+
+    with (
+        pytest.raises(DeploymentLedgerError) as raised,
+        ledger.admit(
+            "orders",
+            1,
+            "a" * 64,
+            postgres_pipeline_ids=(1,) if failure == "ownership" else (),
+        ),
+    ):
+        pass
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_postgres_ledger_verify_on_connection_detaches_driver_failure() -> None:
+    connection = _LedgerDBConnection(
+        fail_on="SELECT generation, manifest_hash, backend_pipeline_id"
+    )
+    ledger = PostgresDeploymentLedger(_LedgerDBConnectable(connection))
+
+    with pytest.raises(DeploymentLedgerError) as raised:
+        ledger.verify_on_connection(
+            connection,
+            "orders",
+            1,
+            "a" * 64,
+        )
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize("failure", ["connect", "exit"])
+def test_postgres_ledger_verify_detaches_connection_lifecycle_failure(
+    failure: str,
+) -> None:
+    secret_error = RuntimeError("driver leaked postgresql://user:secret@db/control")
+    connection = _LedgerDBConnection(
+        row={
+            "generation": 1,
+            "manifest_hash": "a" * 64,
+            "backend_pipeline_id": _BACKEND_PIPELINE_ID,
+            "backend_pipeline_version": 1,
+            "decommissioned": False,
+        },
+        exit_error=secret_error if failure == "exit" else None,
+    )
+    ledger = PostgresDeploymentLedger(
+        _LedgerDBConnectable(
+            connection,
+            connect_error=secret_error if failure == "connect" else None,
+        )
+    )
+
+    with pytest.raises(DeploymentLedgerError) as raised:
+        ledger.verify("orders", 1, "a" * 64)
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize("failure", ["connect", "query", "exit"])
+def test_postgres_ledger_tombstone_probe_detaches_driver_failure(
+    failure: str,
+) -> None:
+    secret_error = RuntimeError("driver leaked postgresql://user:secret@db/control")
+    connection = _LedgerDBConnection(
+        row={
+            "generation": 1,
+            "manifest_hash": "a" * 64,
+            "backend_pipeline_id": _BACKEND_PIPELINE_ID,
+            "backend_pipeline_version": 1,
+            "decommissioned": True,
+        },
+        fail_on=(
+            "SELECT generation, manifest_hash, backend_pipeline_id" if failure == "query" else None
+        ),
+        exit_error=secret_error if failure == "exit" else None,
+    )
+    ledger = PostgresDeploymentLedger(
+        _LedgerDBConnectable(
+            connection,
+            connect_error=secret_error if failure == "connect" else None,
+        )
+    )
+
+    with pytest.raises(DeploymentLedgerError) as raised:
+        ledger.is_decommissioned("orders", 1, "a" * 64)
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_same_session_prepared_read_preserves_detached_ledger_error() -> None:
+    connectable = _LedgerDBConnectable(
+        _LedgerDBConnection(fail_on="SELECT generation, manifest_hash, backend_pipeline_id")
+    )
+    manifest = _manifest()
+    backend = _Backend(_Lock())
+    backend.deployed_hashes[manifest.program.name] = manifest.program_identity
+    controller = DeploymentController(
+        backend,  # type: ignore[arg-type]
+        PostgresAdvisoryLock(connectable),
+        PostgresDeploymentLedger(connectable),
+        expected_sdk_version="0.324.0",
+        deployment_identity_key=_DEPLOYMENT_IDENTITY_KEY,
+        source_schema_inspector=lambda observed: observed.program.source_schema_fingerprint,
+    )
+
+    with pytest.raises(DeploymentLedgerError) as raised:
+        controller.execute_for_manifest(manifest, lambda: pytest.fail("unreachable"))
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize("failure", ["connect", "begin", "delete", "commit"])
+def test_postgres_ledger_release_redacts_driver_lifecycle_failures(
+    failure: str,
+) -> None:
+    secret_error = RuntimeError("driver leaked postgresql://user:secret@db/control")
+    transaction = _LedgerTransaction(commit_error=secret_error if failure == "commit" else None)
+    connection = _LedgerDBConnection(
+        row={
+            "generation": 1,
+            "manifest_hash": "a" * 64,
+            "backend_pipeline_id": _BACKEND_PIPELINE_ID,
+            "backend_pipeline_version": 1,
+            "decommissioned": False,
+        },
+        begin_error=secret_error if failure == "begin" else None,
+        fail_on="DELETE FROM" if failure == "delete" else None,
+        transaction=transaction,
+    )
+    ledger = PostgresDeploymentLedger(
+        _LedgerDBConnectable(
+            connection,
+            connect_error=secret_error if failure == "connect" else None,
+        )
+    )
+
+    with (
+        pytest.raises(DeploymentLedgerError) as raised,
+        ledger.release(
+            "orders",
+            1,
+            "a" * 64,
+        ),
+    ):
+        pass
+
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_postgres_ledger_rollback_failure_never_masks_release_body_error() -> None:
+    connection = _LedgerDBConnection(
+        row={
+            "generation": 1,
+            "manifest_hash": "a" * 64,
+            "backend_pipeline_id": _BACKEND_PIPELINE_ID,
+            "backend_pipeline_version": 1,
+            "decommissioned": False,
+        },
+        transaction=_LedgerTransaction(
+            rollback_error=RuntimeError("driver leaked postgresql://user:secret@db/control")
+        ),
+    )
+    ledger = PostgresDeploymentLedger(_LedgerDBConnectable(connection))
+
+    with (
+        pytest.raises(RuntimeError, match="primary cleanup failed") as raised,
+        ledger.release(
+            "orders",
+            1,
+            "a" * 64,
+        ),
+    ):
+        raise RuntimeError("primary cleanup failed")
+
+    assert str(raised.value) == "primary cleanup failed"
+
+
+@pytest.mark.parametrize("operation", ["admit", "release"])
+def test_ledger_connection_exit_failure_preserves_detached_body_error(
+    operation: str,
+) -> None:
+    secret_error = RuntimeError("driver leaked postgresql://user:secret@db/control")
+    connection = _LedgerDBConnection(
+        row=(
+            {
+                "generation": 1,
+                "manifest_hash": "a" * 64,
+                "backend_pipeline_id": _BACKEND_PIPELINE_ID,
+                "backend_pipeline_version": 1,
+                "decommissioned": False,
+            }
+            if operation == "release"
+            else None
+        ),
+        exit_error=secret_error,
+    )
+    ledger = PostgresDeploymentLedger(_LedgerDBConnectable(connection))
+    manager = (
+        ledger.admit("orders", 1, "a" * 64)
+        if operation == "admit"
+        else ledger.release("orders", 1, "a" * 64)
+    )
+    primary = RuntimeError("primary operation failed")
+
+    with pytest.raises(RuntimeError, match="primary operation failed") as raised, manager:
+        raise primary
+
+    assert raised.value is primary
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert "secret" not in str(raised.value)
+    assert "postgresql://" not in str(raised.value)

@@ -96,6 +96,21 @@ class RuntimeCapabilityReport(BaseModel):
         return normalized
 
 
+def runtime_identity_matches(
+    expected: RuntimeIdentity,
+    observed: RuntimeIdentity,
+) -> bool:
+    """Match an observed runtime, treating an omitted expected digest as a wildcard."""
+
+    return (
+        observed.version == expected.version
+        and observed.revision == expected.revision
+        and observed.build_id == expected.build_id
+        and observed.platform == expected.platform
+        and (expected.image_digest is None or observed.image_digest == expected.image_digest)
+    )
+
+
 # The host is deliberately invalid. Program validation compiles connector
 # configuration but never starts it, so no network or PostgreSQL mutation occurs.
 NATIVE_POSTGRES_CDC_PROBE_SQL = """
@@ -122,4 +137,5 @@ __all__ = [
     "NativePostgresCdcCapability",
     "RuntimeCapabilityReport",
     "RuntimeIdentity",
+    "runtime_identity_matches",
 ]

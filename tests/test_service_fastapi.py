@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -12,11 +14,17 @@ from uuid import UUID
 
 import anyio
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from pgviewkit.compiler import compile_pipeline
+from pgviewkit.controller import (
+    ControllerCompatibilityError,
+    ControllerDriftError,
+    ControllerOwnershipError,
+    DeploymentLedgerError,
+)
 from pgviewkit.errors import (
     BackendAuthenticationError,
     BackendTimeoutError,
@@ -25,7 +33,14 @@ from pgviewkit.errors import (
     PipelineConflictError,
     PipelineNotFoundError,
 )
-from pgviewkit.fastapi import create_lifespan, create_router
+from pgviewkit.fastapi import _raise_service_error, create_lifespan, create_router
+from pgviewkit.inspection import (
+    DeploymentDisposition,
+    DeploymentInspection,
+    DeploymentLedgerObservation,
+    InspectionReason,
+    LedgerObservationState,
+)
 from pgviewkit.models import (
     ChangeEvent,
     ChangeOperation,
@@ -36,7 +51,16 @@ from pgviewkit.models import (
     QueryResult,
     SubscriptionBatch,
 )
+from pgviewkit.observer import (
+    ObserverCallback,
+    OperationAction,
+    OperationEvent,
+    OperationOutcome,
+)
 from pgviewkit.service import PGViewService
+
+_CURSOR_SIGNING_KEY = b"pgviewkit-service-test-signing-key-v1"
+_ROTATED_CURSOR_SIGNING_KEY = b"pgviewkit-service-test-signing-key-v2"
 
 
 def _program():
@@ -221,20 +245,112 @@ class _BlockingStatusBackend(_Backend):
                 self.active_status_calls -= 1
 
 
-def _service(backend: _Backend | None = None) -> PGViewService:
+def _service(
+    backend: _Backend | None = None,
+    *,
+    observer: ObserverCallback | None = None,
+    cursor_signing_key: bytes = _CURSOR_SIGNING_KEY,
+    deployment_verifier: Callable[[], PipelineStatus] | None = None,
+    deployment_executor: Callable[[Callable[[], Any]], Any] | None = None,
+) -> PGViewService:
     return PGViewService(
         backend or _Backend(),  # type: ignore[arg-type]
         _program(),
         view_names={"artist_sales", 'odd"name'},
         max_concurrency=2,
         max_subscription_concurrency=2,
+        observer=observer,
+        cursor_signing_key=cursor_signing_key,
+        deployment_verifier=deployment_verifier,
+        deployment_executor=deployment_executor,
     )
 
 
-def _client(service: PGViewService) -> TestClient:
+def _client(
+    service: PGViewService,
+    *,
+    inspection_provider: Callable[[], DeploymentInspection] | None = None,
+) -> TestClient:
     app = FastAPI()
-    app.include_router(create_router(service))
+    app.include_router(create_router(service, inspection_provider=inspection_provider))
     return TestClient(app)
+
+
+def _inspection() -> DeploymentInspection:
+    digest = "a" * 64
+    return DeploymentInspection(
+        pipeline_name="chinook",
+        desired_generation=2,
+        desired_manifest_hash=digest,
+        desired_program_hash=digest,
+        desired_source_schema_fingerprint=digest,
+        disposition=DeploymentDisposition.APPLY,
+        reason_codes=(InspectionReason.APPLY_ABSENT,),
+        ledger=DeploymentLedgerObservation(state=LedgerObservationState.ABSENT),
+    )
+
+
+def test_optional_deployment_route_is_read_only_bounded_and_non_authoritative() -> None:
+    caller_thread = threading.get_ident()
+    provider_threads: list[int] = []
+
+    def provider() -> DeploymentInspection:
+        provider_threads.append(threading.get_ident())
+        return _inspection()
+
+    response = _client(
+        _service(),
+        inspection_provider=provider,
+    ).get("/pgviewkit/deployment")
+
+    assert response.status_code == 200
+    assert response.json()["disposition"] == "apply"
+    assert response.json()["authoritative"] is False
+    assert "desired_manifest_hash" not in response.json()
+    assert "desired_program_hash" not in response.json()
+    assert provider_threads and provider_threads[0] != caller_thread
+    assert _client(_service()).get("/pgviewkit/deployment").status_code == 404
+
+
+def test_deployment_route_redacts_provider_failures() -> None:
+    def provider() -> DeploymentInspection:
+        raise RuntimeError("postgresql://user:secret@example.invalid/database")
+
+    response = _client(
+        _service(),
+        inspection_provider=provider,
+    ).get("/pgviewkit/deployment")
+
+    assert response.status_code == 500
+    assert response.json()["detail"]["code"] == "PGVK_INTERNAL_ERROR"
+    assert "secret" not in response.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ControllerCompatibilityError("secret compatibility detail"),
+        ControllerDriftError("secret drift detail"),
+        ControllerOwnershipError("secret ownership detail"),
+        DeploymentLedgerError("secret ledger detail"),
+    ],
+)
+def test_public_http_error_chain_is_detached_from_internal_failures(
+    error: Exception,
+) -> None:
+    try:
+        raise RuntimeError("postgresql://role:secret@source.internal/database")
+    except RuntimeError:
+        with pytest.raises(HTTPException) as raised:
+            _raise_service_error(error)
+
+    public_error = raised.value
+    assert public_error.status_code == 503
+    assert public_error.detail["code"] == "PGVK_DEPLOYMENT_UNAVAILABLE"
+    assert public_error.__cause__ is None
+    assert public_error.__context__ is None
+    assert public_error.__suppress_context__ is True
+    assert "secret" not in str(public_error.detail)
 
 
 def test_service_construction_validates_bounded_worker_and_allowlist() -> None:
@@ -264,6 +380,13 @@ def test_service_construction_validates_bounded_worker_and_allowlist() -> None:
             backend,  # type: ignore[arg-type]
             _program(),
             view_names={"not_compiled"},
+        )
+    with pytest.raises(ValueError, match="at least 32 bytes"):
+        PGViewService(
+            backend,  # type: ignore[arg-type]
+            _program(),
+            view_names={"artist_sales"},
+            cursor_signing_key=b"too-short",
         )
     unkeyed = compile_pipeline(
         PipelineSpec(
@@ -299,6 +422,188 @@ async def test_service_runs_sdk_calls_off_loop_and_quotes_only_allowlisted_views
     ]
     assert backend.worker_threads
     assert all(thread != main_thread for thread in backend.worker_threads)
+
+
+@pytest.mark.asyncio
+async def test_deployment_executor_fences_subscription_boundaries_not_network_reads() -> None:
+    fence = {"active": False, "calls": 0}
+    observed: list[str] = []
+
+    class FencedIterator(Iterator[SubscriptionBatch]):
+        def __init__(self) -> None:
+            self.remaining = 1
+
+        def __next__(self) -> SubscriptionBatch:
+            assert fence["active"] is False
+            observed.append("next")
+            if self.remaining == 0:
+                raise StopIteration
+            self.remaining -= 1
+            return _batch()
+
+        def close(self) -> None:
+            observed.append("close")
+
+    class FencedBackend(_Backend):
+        def query(self, pipeline_name: str, sql: str) -> QueryResult:
+            assert fence["active"] is True
+            observed.append("query")
+            return super().query(pipeline_name, sql)
+
+        def subscribe(
+            self,
+            pipeline_name: str,
+            relation_name: str,
+            **kwargs: Any,
+        ) -> Iterator[SubscriptionBatch]:
+            assert fence["active"] is True
+            observed.append("subscribe")
+            self.subscription_calls.append((pipeline_name, relation_name, kwargs))
+            return FencedIterator()
+
+        def status(self, pipeline_name: str) -> PipelineStatus:
+            assert fence["active"] is True
+            observed.append("probe")
+            return super().status(pipeline_name)
+
+    def execute(operation: Callable[[], Any]) -> Any:
+        assert fence["active"] is False
+        fence["active"] = True
+        fence["calls"] += 1
+        try:
+            return operation()
+        finally:
+            fence["active"] = False
+
+    service = _service(
+        FencedBackend(),
+        deployment_executor=execute,
+    )
+    await service.snapshot("artist_sales")
+    batches = [batch async for batch in service.subscribe("artist_sales")]
+
+    assert len(batches) == 1
+    assert observed == [
+        "query",
+        "subscribe",
+        "probe",
+        "next",
+        "probe",
+        "probe",
+        "next",
+        "close",
+    ]
+    assert fence == {"active": False, "calls": 5}
+
+
+@pytest.mark.asyncio
+async def test_blocked_subscription_read_does_not_retain_deployment_fence() -> None:
+    backend = _BlockingSubscriptionBackend()
+    lifecycle_fence = threading.Lock()
+
+    def execute(operation: Callable[[], Any]) -> Any:
+        with lifecycle_fence:
+            return operation()
+
+    service = _service(backend, deployment_executor=execute)
+    received: list[SubscriptionBatch] = []
+
+    async def consume_one() -> None:
+        subscription = service.subscribe("artist_sales")
+        try:
+            received.append(await anext(subscription))
+        finally:
+            await subscription.aclose()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume_one)
+        entered = await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+        assert entered is True
+
+        def lifecycle_can_enter() -> bool:
+            acquired = lifecycle_fence.acquire(timeout=1)
+            if acquired:
+                lifecycle_fence.release()
+            return acquired
+
+        assert await anyio.to_thread.run_sync(lifecycle_can_enter) is True
+        backend.next_release.set()
+
+    assert received == [_batch()]
+    assert backend.stream_closed is True
+
+
+@pytest.mark.asyncio
+async def test_post_read_probe_discards_batch_after_deployment_mutation() -> None:
+    backend = _BlockingSubscriptionBackend()
+    lifecycle_fence = threading.Lock()
+    deployment_current = True
+
+    def execute(operation: Callable[[], Any]) -> Any:
+        with lifecycle_fence:
+            if not deployment_current:
+                raise ControllerDriftError("deployment changed while the upstream read was blocked")
+            return operation()
+
+    service = _service(backend, deployment_executor=execute)
+    received: list[SubscriptionBatch] = []
+    failures: list[ControllerDriftError] = []
+
+    async def consume_one() -> None:
+        subscription = service.subscribe("artist_sales")
+        try:
+            received.append(await anext(subscription))
+        except ControllerDriftError as exc:
+            failures.append(exc)
+        finally:
+            await subscription.aclose()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume_one)
+        entered = await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+        assert entered is True
+        with lifecycle_fence:
+            deployment_current = False
+        backend.next_release.set()
+
+    assert received == []
+    assert len(failures) == 1
+    assert backend.stream_closed is True
+
+
+@pytest.mark.asyncio
+async def test_service_observes_status_query_and_complete_subscription_lifetimes() -> None:
+    events: list[OperationEvent] = []
+    service = _service(observer=events.append)
+
+    status = await service.status()
+    snapshot = await service.snapshot("artist_sales")
+    batches = [batch async for batch in service.subscribe("artist_sales", max_batches=1)]
+
+    assert status.state is PipelineState.RUNNING
+    assert snapshot.observed_state is PipelineState.RUNNING
+    assert len(batches) == 1
+    assert [event.action for event in events] == [
+        OperationAction.STATUS,
+        OperationAction.QUERY,
+        OperationAction.SUBSCRIBE,
+    ]
+    assert all(event.outcome is OperationOutcome.SUCCEEDED for event in events)
+    assert [event.state for event in events] == ["running", "running", None]
+
+
+@pytest.mark.asyncio
+async def test_service_observes_validation_failure_without_sensitive_inputs() -> None:
+    events: list[OperationEvent] = []
+    service = _service(observer=events.append)
+
+    with pytest.raises(ValueError, match="invalid cursor"):
+        await service.snapshot("artist_sales", cursor="secret-not-base64!")
+
+    assert len(events) == 1
+    assert events[0].action is OperationAction.QUERY
+    assert events[0].outcome is OperationOutcome.FAILED
+    assert "secret-not-base64" not in events[0].model_dump_json()
 
 
 @pytest.mark.asyncio
@@ -391,11 +696,50 @@ async def test_service_rejects_structurally_invalid_and_mismatched_cursors() -> 
         backend,  # type: ignore[arg-type]
         changed_program,
         view_names={"artist_sales"},
+        cursor_signing_key=_CURSOR_SIGNING_KEY,
+        cursor_namespace="chinook-generation-2",
     )
     with pytest.raises(ValueError, match="does not match"):
         await changed_service.snapshot("artist_sales", cursor=cursor)
 
     assert backend.query_calls == calls_after_first_page
+
+
+@pytest.mark.asyncio
+async def test_hmac_cursor_is_shared_by_key_and_rejects_rotation_and_tampering() -> None:
+    backend = _Backend(
+        rows=(
+            {"artist_id": 1, "region": "APAC"},
+            {"artist_id": 2, "region": "EU"},
+        )
+    )
+    issuer = _service(backend)
+    cursor = (await issuer.snapshot("artist_sales", limit=1)).next_cursor
+    assert cursor is not None
+    backend.rows = ({"artist_id": 2, "region": "EU"},)
+
+    peer = _service(backend)
+    page = await peer.snapshot("artist_sales", limit=1, cursor=cursor)
+    assert page.rows == ({"artist_id": 2, "region": "EU"},)
+
+    rotated = _service(
+        backend,
+        cursor_signing_key=_ROTATED_CURSOR_SIGNING_KEY,
+    )
+    with pytest.raises(ValueError, match="invalid cursor signature"):
+        await rotated.snapshot("artist_sales", limit=1, cursor=cursor)
+
+    padding = "=" * ((4 - len(cursor) % 4) % 4)
+    envelope = json.loads(base64.urlsafe_b64decode(cursor + padding))
+    envelope[0][-1][0] = ["i", "999"]
+    tampered_raw = json.dumps(
+        envelope,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+    tampered = base64.urlsafe_b64encode(tampered_raw).rstrip(b"=").decode()
+    with pytest.raises(ValueError, match="invalid cursor signature"):
+        await peer.snapshot("artist_sales", limit=1, cursor=tampered)
 
 
 @pytest.mark.parametrize(
@@ -432,6 +776,7 @@ async def test_cursor_round_trips_supported_scalar_key_values_safely(
         backend,  # type: ignore[arg-type]
         program,
         view_names={"keyed"},
+        cursor_signing_key=_CURSOR_SIGNING_KEY,
     )
 
     cursor = (await service.snapshot("keyed", limit=1)).next_cursor
@@ -467,14 +812,15 @@ async def test_binary_cursor_atoms_are_typed_canonical_and_deterministic() -> No
             backend,  # type: ignore[arg-type]
             program,
             view_names={"keyed"},
+            cursor_signing_key=_CURSOR_SIGNING_KEY,
         )
 
         cursor = (await service.snapshot("keyed", limit=1)).next_cursor
         assert cursor is not None
         cursors.add(cursor)
         padding = "=" * ((4 - len(cursor) % 4) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(cursor + padding))
-        assert payload[-1] == [["bin", "-_8A"]]
+        envelope = json.loads(base64.urlsafe_b64decode(cursor + padding))
+        assert envelope[0][-1] == [["bin", "-_8A"]]
 
         backend.rows = ()
         await service.snapshot("keyed", limit=1, cursor=cursor)
@@ -706,7 +1052,7 @@ def test_http_health_readiness_views_and_snapshot_routes() -> None:
     assert health.json()["ok"] is True
     assert health.json()["ready"] is True
     assert health.json()["pipeline"]["state"] == "running"
-    assert len(health.json()["program_hash"]) == 64
+    assert "program_hash" not in health.json()
     assert ready.status_code == 200
     assert views.json() == {
         "pipeline_name": "chinook",
@@ -804,9 +1150,25 @@ def test_http_snapshot_rejects_noncanonical_binary_cursor_atoms(
     assert valid.status_code == 200
     cursor = valid.json()["next_cursor"]
     padding = "=" * ((4 - len(cursor) % 4) % 4)
-    payload = json.loads(base64.urlsafe_b64decode(cursor + padding))
-    payload[-1][0] = ["bin", binary_atom]
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    envelope = json.loads(base64.urlsafe_b64decode(cursor + padding))
+    envelope[0][-1][0] = ["bin", binary_atom]
+    payload_raw = json.dumps(
+        envelope[0],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+    envelope[1] = (
+        base64.urlsafe_b64encode(
+            hmac.new(
+                _CURSOR_SIGNING_KEY,
+                payload_raw,
+                hashlib.sha256,
+            ).digest()
+        )
+        .rstrip(b"=")
+        .decode()
+    )
+    raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode()
     malformed_cursor = base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
     calls_before = len(backend.query_calls)
 
@@ -1014,6 +1376,49 @@ def test_sse_rejects_unknown_view_before_sending_stream_headers() -> None:
     response = _client(_service()).get("/pgviewkit/views/private/events")
     assert response.status_code == 404
     assert response.json() == {"detail": "unknown view 'private'"}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ControllerDriftError("postgresql://reader:secret@source.internal/app"),
+        ControllerOwnershipError("postgresql://reader:secret@source.internal/app"),
+        DeploymentLedgerError("postgresql://reader:secret@source.internal/app"),
+    ],
+)
+def test_sse_reports_deployment_preflight_failures_before_stream_headers(
+    error: Exception,
+) -> None:
+    backend = _Backend()
+
+    def execute(_operation: Callable[[], Any]) -> Any:
+        raise error
+
+    response = _client(
+        _service(backend, deployment_executor=execute),
+    ).get("/pgviewkit/views/artist_sales/events")
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "PGVK_DEPLOYMENT_UNAVAILABLE"
+    assert not response.headers["content-type"].startswith("text/event-stream")
+    assert backend.subscription_calls == []
+    assert "secret" not in response.text
+
+
+def test_sse_requires_running_pipeline_before_stream_headers() -> None:
+    backend = _Backend(state=PipelineState.STOPPED)
+
+    def execute(operation: Callable[[], Any]) -> Any:
+        return operation()
+
+    response = _client(
+        _service(backend, deployment_executor=execute),
+    ).get("/pgviewkit/views/artist_sales/events")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "PGVK_INVALID_PIPELINE_STATE"
+    assert not response.headers["content-type"].startswith("text/event-stream")
+    assert backend.subscription_calls == []
 
 
 def test_websocket_streams_best_effort_snapshot_batches() -> None:

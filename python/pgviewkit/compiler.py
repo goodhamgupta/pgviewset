@@ -122,6 +122,7 @@ def _postgres_source_identities(source: SourceTable) -> list[dict[str, str | Non
             {
                 "source_name": identity.source_name,
                 "connector_name": identity.connector_name,
+                "endpoint_fingerprint": identity.endpoint_fingerprint,
                 "database": identity.database,
                 "schema": source.postgres_source_schema,
                 "table": source.postgres_source_table,

@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import math
+import secrets
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from functools import partial
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from uuid import UUID
 
 import anyio
 
 from .backend import Backend
 from .compiler import quote_identifier, quote_sql_string
+from .errors import InvalidPipelineStateError
 from .models import (
     CompiledProgram,
     PipelineState,
@@ -24,6 +28,7 @@ from .models import (
     QueryResult,
     SubscriptionBatch,
 )
+from .observer import ObserverCallback, OperationAction, observe_operation
 
 T = TypeVar("T")
 _END = object()
@@ -147,7 +152,8 @@ def _decode_cursor_atom(atom: Any) -> Any:
 
 def _encode_cursor(
     *,
-    program_hash: str,
+    cursor_key: bytes,
+    cursor_namespace: str,
     view_name: str,
     keys: tuple[str, ...],
     row: Mapping[str, Any],
@@ -162,9 +168,27 @@ def _encode_cursor(
         raise _PaginationInvariantError(
             "query result contains an invalid primary-key cursor value"
         ) from exc
-    payload = [_CURSOR_VERSION, program_hash, view_name, list(keys), values]
-    raw = json.dumps(
+    payload = [
+        _CURSOR_VERSION,
+        cursor_namespace,
+        view_name,
+        list(keys),
+        values,
+    ]
+    payload_raw = json.dumps(
         payload,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    signature = (
+        base64.urlsafe_b64encode(hmac.new(cursor_key, payload_raw, hashlib.sha256).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    envelope = [payload, signature]
+    raw = json.dumps(
+        envelope,
         allow_nan=False,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -178,7 +202,8 @@ def _encode_cursor(
 def _decode_cursor(
     cursor: str,
     *,
-    program_hash: str,
+    cursor_key: bytes,
+    cursor_namespace: str,
     view_name: str,
     keys: tuple[str, ...],
 ) -> tuple[Any, ...]:
@@ -188,9 +213,9 @@ def _decode_cursor(
         encoded = cursor.encode("ascii")
         padding = b"=" * ((4 - len(encoded) % 4) % 4)
         raw = base64.b64decode(encoded + padding, altchars=b"-_", validate=True)
-        payload = json.loads(raw.decode("utf-8"))
+        envelope = json.loads(raw.decode("utf-8"))
         canonical_raw = json.dumps(
-            payload,
+            envelope,
             allow_nan=False,
             ensure_ascii=False,
             separators=(",", ":"),
@@ -200,6 +225,22 @@ def _decode_cursor(
         raise ValueError("invalid cursor") from exc
     if raw != canonical_raw or cursor != canonical_cursor:
         raise ValueError("non-canonical cursor")
+    if not isinstance(envelope, list) or len(envelope) != 2 or not isinstance(envelope[1], str):
+        raise ValueError("invalid cursor")
+    payload, encoded_signature = envelope
+    payload_raw = json.dumps(
+        payload,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    expected_signature = (
+        base64.urlsafe_b64encode(hmac.new(cursor_key, payload_raw, hashlib.sha256).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    if not hmac.compare_digest(encoded_signature, expected_signature):
+        raise ValueError("invalid cursor signature")
     if not isinstance(payload, list) or len(payload) != 5:
         raise ValueError("invalid cursor")
     version, encoded_program, encoded_view, encoded_keys, encoded_values = payload
@@ -212,7 +253,11 @@ def _decode_cursor(
         or not all(isinstance(key, str) for key in encoded_keys)
     ):
         raise ValueError("invalid cursor")
-    if encoded_program != program_hash or encoded_view != view_name or tuple(encoded_keys) != keys:
+    if (
+        encoded_program != cursor_namespace
+        or encoded_view != view_name
+        or tuple(encoded_keys) != keys
+    ):
         raise ValueError("cursor does not match the requested program view")
     if not isinstance(encoded_values, list) or len(encoded_values) != len(keys):
         raise ValueError("invalid cursor")
@@ -270,6 +315,11 @@ class PGViewService:
         view_names: set[str] | frozenset[str] | tuple[str, ...],
         max_concurrency: int = 16,
         max_subscription_concurrency: int = 16,
+        observer: ObserverCallback | None = None,
+        deployment_verifier: Callable[[], PipelineStatus] | None = None,
+        deployment_executor: Callable[[Callable[[], Any]], Any] | None = None,
+        cursor_signing_key: bytes | None = None,
+        cursor_namespace: str | None = None,
     ) -> None:
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be positive")
@@ -289,6 +339,18 @@ class PGViewService:
         self.program = program
         self.view_names = normalized
         self._view_keys = {name: compiled_views[name] for name in normalized}
+        if cursor_signing_key is not None and len(cursor_signing_key) < 32:
+            raise ValueError("cursor_signing_key must contain at least 32 bytes")
+        # Direct service construction defaults to a process-local key. Prepared
+        # multi-worker services always inject an application-owned shared key.
+        # Neither path derives cursor material from secret-bearing program SQL.
+        self._cursor_key = (
+            secrets.token_bytes(32) if cursor_signing_key is None else bytes(cursor_signing_key)
+        )
+        self._cursor_namespace = program.name if cursor_namespace is None else cursor_namespace
+        self._observer = observer
+        self._deployment_verifier = deployment_verifier
+        self._deployment_executor = deployment_executor
         self._limiter = anyio.CapacityLimiter(max_concurrency)
         # A subscription permit spans the complete iterator lifetime, including
         # backend construction and close. A semaphore is deliberately used
@@ -329,17 +391,68 @@ class PGViewService:
             abandon_on_cancel=False,
         )
 
+    def _guarded_sync_call(
+        self,
+        function: Callable[..., T],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> T:
+        operation = partial(function, *args, **kwargs)
+        if self._deployment_executor is not None:
+            return cast(T, self._deployment_executor(operation))
+        if self._deployment_verifier is not None:
+            self._deployment_verifier()
+        return operation()
+
+    def _guarded_subscription_probe(self) -> PipelineStatus:
+        """Linearize one subscription boundary against the exact deployment."""
+
+        status = self._guarded_sync_call(
+            self.backend.status,
+            self.program.name,
+        )
+        if status.state is not PipelineState.RUNNING:
+            raise InvalidPipelineStateError(
+                "pipeline must be running to open or continue a subscription",
+                operation="subscribe",
+                pipeline_name=self.program.name,
+                details={"state": status.state.value},
+            )
+        return status
+
     def _view(self, view_name: str) -> str:
         if view_name not in self.view_names:
             raise KeyError(f"view {view_name!r} is not exposed by this service")
         return view_name
 
     async def status(self) -> PipelineStatus:
-        return await self._call(self.backend.status, self.program.name)
+        with observe_operation(
+            self._observer,
+            pipeline_name=self.program.name,
+            action=OperationAction.STATUS,
+        ) as span:
+            result = (
+                await self._call(self.backend.status, self.program.name)
+                if self._deployment_verifier is None
+                else await self._call(self._deployment_verifier)
+            )
+            span.annotate(state=result.state.value)
+            return result
 
     async def ready(self) -> bool:
         status = await self.status()
         return status.state in {PipelineState.RUNNING, PipelineState.PAUSED}
+
+    async def preflight_subscription(self) -> None:
+        """Probe the exact deployment before streaming response headers are sent.
+
+        This is advisory against races. Subscription construction and the
+        boundaries before and after every blocking ``next()`` are fenced; the
+        network read itself is deliberately outside the PostgreSQL lease.
+        """
+
+        await self._call(self._guarded_subscription_probe)
 
     async def snapshot(
         self,
@@ -355,43 +468,60 @@ class PGViewService:
         and deletes can appear, disappear, or move between pages.
         """
 
-        view = self._view(view_name)
-        if not 1 <= limit <= 10_000:
-            raise ValueError("limit must be between 1 and 10000")
-        keys = self._view_keys[view]
-        values = (
-            ()
-            if cursor is None
-            else _decode_cursor(
-                cursor,
-                program_hash=self.program.program_hash,
-                view_name=view,
-                keys=keys,
+        with observe_operation(
+            self._observer,
+            pipeline_name=self.program.name,
+            action=OperationAction.QUERY,
+        ) as span:
+            view = self._view(view_name)
+            if not 1 <= limit <= 10_000:
+                raise ValueError("limit must be between 1 and 10000")
+            keys = self._view_keys[view]
+            values = (
+                ()
+                if cursor is None
+                else _decode_cursor(
+                    cursor,
+                    cursor_key=self._cursor_key,
+                    cursor_namespace=self._cursor_namespace,
+                    view_name=view,
+                    keys=keys,
+                )
             )
-        )
-        where = "" if not values else f" WHERE {_keyset_predicate(keys, values)}"
-        order_by = ", ".join(f"{quote_identifier(key)} ASC" for key in keys)
-        sql = (
-            f"SELECT * FROM {quote_identifier(view)}{where} "
-            f"ORDER BY {order_by} LIMIT {int(limit) + 1}"
-        )
-        result = await self._call(self.backend.query, self.program.name, sql)
-        visible_rows = result.rows[:limit]
-        next_cursor = None
-        if len(result.rows) > limit:
-            next_cursor = _encode_cursor(
-                program_hash=self.program.program_hash,
-                view_name=view,
-                keys=keys,
-                row=visible_rows[-1],
+            where = "" if not values else f" WHERE {_keyset_predicate(keys, values)}"
+            order_by = ", ".join(f"{quote_identifier(key)} ASC" for key in keys)
+            sql = (
+                f"SELECT * FROM {quote_identifier(view)}{where} "
+                f"ORDER BY {order_by} LIMIT {int(limit) + 1}"
             )
-        return result.model_copy(
-            update={
-                "rows": visible_rows,
-                "row_count": len(visible_rows),
-                "next_cursor": next_cursor,
-            }
-        )
+            result = cast(
+                QueryResult,
+                await self._call(
+                    self._guarded_sync_call,
+                    self.backend.query,
+                    self.program.name,
+                    sql,
+                ),
+            )
+            if result.observed_state is not None:
+                span.annotate(state=result.observed_state.value)
+            visible_rows = result.rows[:limit]
+            next_cursor = None
+            if len(result.rows) > limit:
+                next_cursor = _encode_cursor(
+                    cursor_key=self._cursor_key,
+                    cursor_namespace=self._cursor_namespace,
+                    view_name=view,
+                    keys=keys,
+                    row=visible_rows[-1],
+                )
+            return result.model_copy(
+                update={
+                    "rows": visible_rows,
+                    "row_count": len(visible_rows),
+                    "next_cursor": next_cursor,
+                }
+            )
 
     async def subscribe(
         self,
@@ -404,43 +534,59 @@ class PGViewService:
     ) -> AsyncIterator[SubscriptionBatch]:
         """Yield normalized change batches without blocking the event loop."""
 
-        view = self._view(view_name)
-        async with self._subscription_limiter:
-            iterator = await self._subscription_call(
-                self.backend.subscribe,
-                self.program.name,
-                view,
-                include_snapshot=include_snapshot,
-                backpressure=reliable,
-                timeout_s=timeout_s,
-                max_batches=max_batches,
-            )
-            primary_failure = False
-            try:
-                while True:
-                    item = await self._subscription_call(_next_or_end, iterator)
-                    if item is _END:
-                        return
-                    if not isinstance(item, SubscriptionBatch):
-                        raise TypeError("backend subscription yielded an invalid batch")
-                    yield item
-            except BaseException:
-                primary_failure = True
-                raise
-            finally:
-                close = getattr(iterator, "close", None)
-                if callable(close):
-                    # Client disconnect/cancellation must release the SDK HTTP
-                    # stream before its lifetime permit is made available.
-                    try:
-                        with anyio.CancelScope(shield=True):
-                            await self._subscription_call(close)
-                    except BaseException:
-                        # A close failure is actionable when it is the only
-                        # failure. If iteration/cancellation already failed,
-                        # preserve that primary exception rather than masking it.
-                        if not primary_failure:
-                            raise
+        with observe_operation(
+            self._observer,
+            pipeline_name=self.program.name,
+            action=OperationAction.SUBSCRIBE,
+        ):
+            view = self._view(view_name)
+            async with self._subscription_limiter:
+                iterator = await self._subscription_call(
+                    self._guarded_sync_call,
+                    self.backend.subscribe,
+                    self.program.name,
+                    view,
+                    include_snapshot=include_snapshot,
+                    backpressure=reliable,
+                    timeout_s=timeout_s,
+                    max_batches=max_batches,
+                )
+                primary_failure = False
+                try:
+                    while True:
+                        # Do not retain a PostgreSQL shared advisory lease while
+                        # the SDK blocks on an HTTP socket.  The pre/post probes
+                        # are the linearization points: an exclusive lifecycle
+                        # mutation can proceed during the read, and a batch from
+                        # the old generation is discarded if that mutation wins.
+                        await self._subscription_call(self._guarded_subscription_probe)
+                        item = await self._subscription_call(
+                            _next_or_end,
+                            iterator,
+                        )
+                        if item is _END:
+                            return
+                        if not isinstance(item, SubscriptionBatch):
+                            raise TypeError("backend subscription yielded an invalid batch")
+                        await self._subscription_call(self._guarded_subscription_probe)
+                        yield item
+                except BaseException:
+                    primary_failure = True
+                    raise
+                finally:
+                    close = getattr(iterator, "close", None)
+                    if callable(close):
+                        # Client disconnect/cancellation must release the SDK HTTP
+                        # stream before its lifetime permit is made available.
+                        try:
+                            with anyio.CancelScope(shield=True):
+                                await self._subscription_call(close)
+                        except BaseException:
+                            # A close failure is actionable when it is the only
+                            # failure. If iteration/cancellation already failed,
+                            # preserve that primary exception rather than masking it.
+                            if not primary_failure:
+                                raise
 
 
 __all__ = ["PGViewService"]

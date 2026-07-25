@@ -1208,11 +1208,26 @@ class DeploymentResult(FrozenModel):
     """Successful creation or replacement of a compiled program."""
 
     pipeline_name: str
-    program_hash: str
+    deployment_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    backend_pipeline_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        pattern=r"^[^\x00]+$",
+    )
+    backend_pipeline_version: int | None = Field(default=None, ge=1)
     replaced: bool
     applied: bool = True
     generation: int | None = Field(default=None, ge=1)
     status: PipelineStatus
+
+    @model_validator(mode="after")
+    def _backend_identity_is_complete(self) -> DeploymentResult:
+        if (self.backend_pipeline_id is None) != (self.backend_pipeline_version is None):
+            raise ValueError(
+                "backend_pipeline_id and backend_pipeline_version must be provided together"
+            )
+        return self
 
 
 class DeletionResult(FrozenModel):

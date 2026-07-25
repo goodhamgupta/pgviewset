@@ -16,15 +16,19 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
+import re
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib import metadata
 from threading import RLock
 from types import ModuleType
 from typing import Any, NoReturn
+from uuid import UUID
 
-from .backend import Backend
+from .backend import Backend, BackendPipelineIdentity
 from .capabilities import (
     NATIVE_POSTGRES_CDC_PROBE_SQL,
     NativePostgresCdcCapability,
@@ -65,11 +69,366 @@ from .models import (
 )
 from .postgres import redact_connector_secrets
 
-_PROGRAM_HASH_TAG_PREFIXES = ("pgviewkit.ph1.", "pgviewkit.ph2.")
-_PROGRAM_HASH_TAG_PART_LENGTH = 32
+_DEPLOYMENT_IDENTITY_TAG_PREFIXES = ("pgviewkit.di1.", "pgviewkit.di2.")
+_DEPLOYMENT_IDENTITY_TAG_PART_LENGTH = 32
 _NATIVE_CDC_PROBE_SCOPE = "feldera_validate_program_postgres_cdc_endpoint_generation"
+_DEFAULT_HTTP_READ_TIMEOUT_S = 30.0
+_DEFAULT_HTTP_CONNECTION_TIMEOUT_S = 10.0
+_FELDERA_0_324_RUNTIME_DEFAULTS: dict[str, Any] = {
+    "checkpoint_during_suspend": True,
+    "clock_resolution_usecs": 1_000_000,
+    "cpu_profiler": True,
+    "datafusion_memory_mb": None,
+    "dev_tweaks": {},
+    "env": {},
+    "fault_tolerance": {
+        "checkpoint_interval_secs": 60,
+        "model": "none",
+    },
+    "hosts": 1,
+    "http_workers": None,
+    "init_containers": None,
+    "io_workers": None,
+    "logging": None,
+    "max_buffering_delay_usecs": 0,
+    "max_parallel_connector_init": None,
+    "max_rss_mb": None,
+    "min_batch_size_records": 0,
+    "pin_cpus": [],
+    "pipeline_template_configmap": None,
+    "provisioning_timeout_secs": None,
+    "resources": {
+        "cpu_cores_max": None,
+        "cpu_cores_min": None,
+        "memory_mb_max": None,
+        "memory_mb_min": None,
+        "namespace": None,
+        "service_account_name": None,
+        "storage_class": None,
+        "storage_mb_max": None,
+    },
+    "storage": {
+        "backend": {"name": "default"},
+        "cache_mib": None,
+        "compression": "default",
+        "min_step_storage_bytes": None,
+        "min_storage_bytes": None,
+    },
+    "tracing": False,
+    "tracing_endpoint_jaeger": "127.0.0.1:6831",
+    "workers": 8,
+}
+_FELDERA_0_324_RESOURCE_KEYS = frozenset(_FELDERA_0_324_RUNTIME_DEFAULTS["resources"])
+_FELDERA_0_324_STORAGE_KEYS = frozenset(_FELDERA_0_324_RUNTIME_DEFAULTS["storage"])
+_FELDERA_0_324_STORAGE_BACKEND_KEYS = frozenset({"name", "config"})
+_FELDERA_0_324_PIPELINE_TEMPLATE_KEYS = frozenset({"name", "key"})
+_FELDERA_0_324_FILE_BACKEND_DEFAULTS: dict[str, Any] = {
+    "async_threads": None,
+    "ioop_delay": None,
+    "sync": None,
+}
+_FELDERA_0_324_SYNC_DEFAULTS: dict[str, Any] = {
+    "access_key": None,
+    "bucket": None,
+    "checkers": None,
+    "endpoint": None,
+    "fail_if_no_checkpoint": False,
+    "flags": None,
+    "ignore_checksum": None,
+    "multi_thread_cutoff": None,
+    "multi_thread_streams": None,
+    "optimize_download_resources": True,
+    "provider": None,
+    "pull_interval": 10,
+    "push_interval": None,
+    "read_bucket": None,
+    "region": None,
+    "retention_min_age": 30,
+    "retention_min_count": 10,
+    "secret_key": None,
+    "standby": False,
+    "start_from_checkpoint": None,
+    "transfers": None,
+    "upload_concurrency": None,
+}
+_FELDERA_0_324_DEV_TWEAK_KEYS = frozenset(
+    {
+        "adaptive_joins",
+        "balancer_balance_tax",
+        "balancer_key_distribution_refresh_threshold",
+        "balancer_min_absolute_improvement_threshold",
+        "balancer_min_relative_improvement_threshold",
+        "bloom_false_positive_rate",
+        "buffer_cache_allocation_strategy",
+        "buffer_cache_strategy",
+        "buffer_max_buckets",
+        "disable_auto_transaction",
+        "eager_evict",
+        "enable_roaring",
+        "fbuf_slab_bytes_per_class",
+        "fetch_distinct",
+        "fetch_join",
+        "max_level0_batch_size_records",
+        "merger",
+        "merger_threads",
+        "negative_weight_multiplier",
+        "now_http_driven",
+        "now_offset",
+        "optimize_input_during_commit",
+        "splitter_chunk_size_records",
+        "stack_overflow_backtrace",
+        "storage_mb_max",
+        "streaming_exchange",
+    }
+)
 
 __all__ = ["FelderaBackend"]
+
+
+def _normalized_runtime_config_0_324(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve the complete pinned 0.324 server-stored runtime object.
+
+    Feldera deserializes the submitted JSON into ``RuntimeConfig`` and stores
+    its fully serialized form. Keeping the pinned default projection here lets
+    PgViewKit authenticate the complete object without learning defaults from
+    the mutable live pipeline.
+    """
+
+    authored = thaw_json(config)
+    if not isinstance(authored, dict):
+        raise ValueError("runtime_config must be an object")
+    unknown = set(authored).difference(_FELDERA_0_324_RUNTIME_DEFAULTS)
+    if unknown:
+        raise ValueError("runtime_config contains fields outside the pinned Feldera schema")
+    normalized = thaw_json(_FELDERA_0_324_RUNTIME_DEFAULTS)
+    if not isinstance(normalized, dict):  # pragma: no cover - module invariant
+        raise RuntimeError("invalid pinned Feldera runtime defaults")
+
+    for key, value in authored.items():
+        if key == "resources":
+            if not isinstance(value, dict):
+                raise ValueError("runtime_config.resources must be an object")
+            if set(value).difference(_FELDERA_0_324_RESOURCE_KEYS):
+                raise ValueError(
+                    "runtime_config.resources contains fields outside the pinned schema"
+                )
+            resources = dict(normalized["resources"])
+            resources.update(value)
+            normalized[key] = resources
+        elif key == "storage":
+            if value is False or value is None:
+                normalized[key] = None
+            elif value is True:
+                continue
+            elif isinstance(value, dict):
+                if set(value).difference(_FELDERA_0_324_STORAGE_KEYS):
+                    raise ValueError(
+                        "runtime_config.storage contains fields outside the pinned schema"
+                    )
+                storage = dict(normalized["storage"])
+                if "backend" in value:
+                    backend = value["backend"]
+                    if (
+                        not isinstance(backend, dict)
+                        or set(backend).difference(_FELDERA_0_324_STORAGE_BACKEND_KEYS)
+                        or not isinstance(backend.get("name"), str)
+                    ):
+                        raise ValueError(
+                            "runtime_config.storage.backend does not match the pinned schema"
+                        )
+                    backend_name = backend["name"]
+                    if backend_name == "default":
+                        if set(backend) != {"name"}:
+                            raise ValueError("the default storage backend does not accept config")
+                        storage["backend"] = {"name": "default"}
+                    elif backend_name == "file":
+                        file_config = backend.get("config")
+                        if not isinstance(file_config, dict) or set(file_config).difference(
+                            _FELDERA_0_324_FILE_BACKEND_DEFAULTS
+                        ):
+                            raise ValueError(
+                                "the file storage backend config does not match the pinned schema"
+                            )
+                        normalized_file = thaw_json(_FELDERA_0_324_FILE_BACKEND_DEFAULTS)
+                        if not isinstance(normalized_file, dict):  # pragma: no cover
+                            raise RuntimeError("invalid pinned file backend defaults")
+                        normalized_file.update(file_config)
+                        sync = file_config.get("sync")
+                        if sync is not None:
+                            if (
+                                not isinstance(sync, dict)
+                                or set(sync).difference(_FELDERA_0_324_SYNC_DEFAULTS)
+                                or not isinstance(sync.get("bucket"), str)
+                            ):
+                                raise ValueError(
+                                    "the file storage sync config does not match the pinned schema"
+                                )
+                            normalized_sync = thaw_json(_FELDERA_0_324_SYNC_DEFAULTS)
+                            if not isinstance(normalized_sync, dict):  # pragma: no cover
+                                raise RuntimeError("invalid pinned sync defaults")
+                            normalized_sync.update(sync)
+                            start_from_checkpoint = sync.get("start_from_checkpoint")
+                            if start_from_checkpoint is not None:
+                                if not isinstance(start_from_checkpoint, str):
+                                    raise ValueError(
+                                        "storage sync start_from_checkpoint must be a UUID "
+                                        "or 'latest'"
+                                    )
+                                if start_from_checkpoint == "latest":
+                                    normalized_start = "latest"
+                                else:
+                                    try:
+                                        normalized_start = str(UUID(start_from_checkpoint))
+                                    except (AttributeError, TypeError, ValueError):
+                                        raise ValueError(
+                                            "storage sync start_from_checkpoint must be a UUID "
+                                            "or 'latest'"
+                                        ) from None
+                                normalized_sync["start_from_checkpoint"] = normalized_start
+                            normalized_file["sync"] = normalized_sync
+                        storage["backend"] = {
+                            "name": "file",
+                            "config": normalized_file,
+                        }
+                    elif backend_name == "object":
+                        object_config = backend.get("config")
+                        if (
+                            not isinstance(object_config, dict)
+                            or not isinstance(object_config.get("url"), str)
+                            or not all(
+                                isinstance(item_key, str) and isinstance(item_value, str)
+                                for item_key, item_value in object_config.items()
+                            )
+                        ):
+                            raise ValueError(
+                                "the object storage backend config does not match the pinned schema"
+                            )
+                        storage["backend"] = {
+                            "name": "object",
+                            "config": object_config,
+                        }
+                    else:
+                        raise ValueError("unknown pinned Feldera storage backend")
+                storage.update(
+                    {item_key: item for item_key, item in value.items() if item_key != "backend"}
+                )
+                normalized[key] = storage
+            else:
+                raise ValueError("runtime_config.storage must be an object, boolean, or null")
+        elif key == "fault_tolerance":
+            if value is None:
+                normalized[key] = {
+                    "checkpoint_interval_secs": 60,
+                    "model": "none",
+                }
+                continue
+            if isinstance(value, str):
+                if value not in {"initial_state", "latest_checkpoint"}:
+                    raise ValueError(
+                        "runtime_config.fault_tolerance does not match the pinned schema"
+                    )
+                normalized[key] = {
+                    "checkpoint_interval_secs": 60,
+                    "model": "exactly_once",
+                }
+                continue
+            if not isinstance(value, dict) or set(value).difference(
+                {"model", "checkpoint_interval_secs"}
+            ):
+                raise ValueError("runtime_config.fault_tolerance does not match the pinned schema")
+            # In Feldera, an omitted fault_tolerance object means disabled,
+            # while an explicitly present object defaults to exactly-once.
+            fault_tolerance: dict[str, Any] = {
+                "checkpoint_interval_secs": 60,
+                "model": "exactly_once",
+            }
+            fault_tolerance.update(value)
+            model = value.get("model", "exactly_once")
+            if model is None or (isinstance(model, str) and model.lower() == "none"):
+                fault_tolerance["model"] = "none"
+            elif model not in {"at_least_once", "exactly_once"}:
+                raise ValueError(
+                    "runtime_config.fault_tolerance.model does not match the pinned schema"
+                )
+            normalized[key] = fault_tolerance
+        elif key in {"dev_tweaks", "env"}:
+            if not isinstance(value, dict):
+                raise ValueError(f"runtime_config.{key} must be an object")
+            if key == "env" and not all(
+                isinstance(env_key, str) and isinstance(env_value, str)
+                for env_key, env_value in value.items()
+            ):
+                raise ValueError("runtime_config.env must map strings to strings")
+            if key == "dev_tweaks":
+                # Named fields are Rust ``Option`` values and disappear when
+                # explicitly null. Unknown flattened fields are opaque JSON
+                # and therefore retain null.
+                value = {
+                    tweak_key: tweak_value
+                    for tweak_key, tweak_value in value.items()
+                    if not (tweak_key in _FELDERA_0_324_DEV_TWEAK_KEYS and tweak_value is None)
+                }
+                now_offset = value.get("now_offset")
+                if now_offset is not None:
+                    if not isinstance(now_offset, str):
+                        raise ValueError("runtime_config.dev_tweaks.now_offset must be RFC 3339")
+                    fraction_match = re.search(
+                        r"\.(?P<fraction>[0-9]+)(?:Z|[+-][0-9]{2}:[0-9]{2})$",
+                        now_offset,
+                    )
+                    fraction_digits = (
+                        "" if fraction_match is None else fraction_match.group("fraction")
+                    )
+                    if len(fraction_digits) > 9:
+                        raise ValueError("runtime_config.dev_tweaks.now_offset must be RFC 3339")
+                    try:
+                        parsed_offset = datetime.fromisoformat(now_offset.replace("Z", "+00:00"))
+                        if parsed_offset.tzinfo is None:
+                            raise ValueError
+                        parsed_offset = parsed_offset.astimezone(UTC)
+                    except (TypeError, ValueError):
+                        raise ValueError(
+                            "runtime_config.dev_tweaks.now_offset must be RFC 3339"
+                        ) from None
+                    nanosecond = (
+                        parsed_offset.microsecond * 1000
+                        if not fraction_digits
+                        else int(fraction_digits.ljust(9, "0"))
+                    )
+                    if nanosecond == 0:
+                        fractional = ""
+                    elif nanosecond % 1_000_000 == 0:
+                        fractional = f".{nanosecond // 1_000_000:03d}"
+                    elif nanosecond % 1000 == 0:
+                        fractional = f".{nanosecond // 1000:06d}"
+                    else:
+                        fractional = f".{nanosecond:09d}"
+                    value["now_offset"] = (
+                        f"{parsed_offset.year:04d}-{parsed_offset.month:02d}-"
+                        f"{parsed_offset.day:02d}T{parsed_offset.hour:02d}:"
+                        f"{parsed_offset.minute:02d}:{parsed_offset.second:02d}"
+                        f"{fractional}Z"
+                    )
+            normalized[key] = value
+        elif key == "pipeline_template_configmap":
+            if value is None:
+                normalized[key] = None
+            elif isinstance(value, dict):
+                if set(value).difference(_FELDERA_0_324_PIPELINE_TEMPLATE_KEYS) or not isinstance(
+                    value.get("name"), str
+                ):
+                    raise ValueError(
+                        "runtime_config.pipeline_template_configmap does not match "
+                        "the pinned schema"
+                    )
+                normalized[key] = {"key": "pipelineTemplate", **value}
+            else:
+                raise ValueError(
+                    "runtime_config.pipeline_template_configmap must be an object or null"
+                )
+        else:
+            normalized[key] = value
+    return normalized
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +441,8 @@ class _SDKBindings:
     api_error_type: Any
     communication_error_type: Any
     timeout_error_type: Any
+    request_error_type: Any
+    request_timeout_error_type: Any
     version: str
 
 
@@ -112,6 +473,7 @@ def _load_sdk_bindings() -> _SDKBindings:
     runtime_module = _load_module("feldera.runtime_config")
     enums_module = _load_module("feldera.enums")
     errors_module = _load_module("feldera.rest.errors")
+    requests_errors_module = _load_module("requests.exceptions")
     try:
         sdk_version = metadata.version("feldera")
     except metadata.PackageNotFoundError:
@@ -149,6 +511,16 @@ def _load_sdk_bindings() -> _SDKBindings:
             errors_module,
             "FelderaTimeoutError",
             location="feldera.rest.errors",
+        ),
+        request_error_type=_require_attribute(
+            requests_errors_module,
+            "RequestException",
+            location="requests.exceptions",
+        ),
+        request_timeout_error_type=_require_attribute(
+            requests_errors_module,
+            "Timeout",
+            location="requests.exceptions",
         ),
         version=sdk_version,
     )
@@ -511,8 +883,8 @@ class FelderaBackend(Backend):
         url: str = "http://127.0.0.1:8080",
         *,
         api_key: str | None = None,
-        timeout: float | None = None,
-        connection_timeout: float | None = None,
+        timeout: float = _DEFAULT_HTTP_READ_TIMEOUT_S,
+        connection_timeout: float = _DEFAULT_HTTP_CONNECTION_TIMEOUT_S,
         verify: bool | str | None = None,
         image_digest: str | None = None,
         build_id: str,
@@ -520,6 +892,11 @@ class FelderaBackend(Backend):
         client: Any | None = None,
     ) -> None:
         self._sdk = _load_sdk_bindings()
+        timeout = self._positive_finite_timeout(timeout, label="timeout")
+        connection_timeout = self._positive_finite_timeout(
+            connection_timeout,
+            label="connection_timeout",
+        )
         # Feldera SDK 0.324 mutates one shared HTTP headers dictionary to set
         # Content-Type. Serialize SDK calls so worker threads cannot race that
         # dictionary (including its Authorization entry).
@@ -535,6 +912,16 @@ class FelderaBackend(Backend):
                 verify=verify,
             )
         )
+        injected_config = getattr(self._client, "config", None) if client is not None else None
+        if injected_config is not None:
+            self._positive_finite_timeout(
+                getattr(injected_config, "timeout", None),
+                label="injected client read timeout",
+            )
+            self._positive_finite_timeout(
+                getattr(injected_config, "connection_timeout", None),
+                label="injected client connection timeout",
+            )
         listener = getattr(self._client, "listen_to_pipeline", None)
         if not callable(listener):
             raise UnsupportedSDKVersionError(
@@ -544,6 +931,18 @@ class FelderaBackend(Backend):
         self._image_digest = image_digest
         self._build_id = build_id
         self._platform = platform
+
+    @staticmethod
+    def _positive_finite_timeout(value: Any, *, label: str) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"{label} must be a positive finite number")
+        try:
+            normalized = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{label} must be a positive finite number") from None
+        if not math.isfinite(normalized) or normalized <= 0:
+            raise ValueError(f"{label} must be a positive finite number")
+        return normalized
 
     @property
     def sdk_version(self) -> str:
@@ -717,7 +1116,14 @@ class FelderaBackend(Backend):
             context += f" for pipeline {pipeline_name!r}"
         full_message = f"{context} (backend details redacted)"
 
-        if isinstance(exc, (self._sdk.timeout_error_type, TimeoutError)):
+        if isinstance(
+            exc,
+            (
+                self._sdk.timeout_error_type,
+                self._sdk.request_timeout_error_type,
+                TimeoutError,
+            ),
+        ):
             return BackendTimeoutError(
                 full_message,
                 operation=operation,
@@ -727,7 +1133,13 @@ class FelderaBackend(Backend):
                 details=details,
                 retryable=True,
             )
-        if isinstance(exc, self._sdk.communication_error_type):
+        if isinstance(
+            exc,
+            (
+                self._sdk.communication_error_type,
+                self._sdk.request_error_type,
+            ),
+        ):
             return BackendUnavailableError(
                 full_message,
                 operation=operation,
@@ -864,21 +1276,19 @@ class FelderaBackend(Backend):
             self._raise_translated(exc, operation="get", pipeline_name=pipeline_name)
 
     def _runtime_config(self, config: Mapping[str, Any]) -> Any:
+        if self._sdk.version != "0.324.0":
+            raise UnsupportedSDKVersionError(
+                "Authenticated runtime normalization is pinned to Feldera SDK 0.324.0.",
+                operation="deploy",
+            )
         runtime_type = self._sdk.runtime_config_type
         try:
-            if config:
-                from_dict = _require_attribute(
-                    runtime_type,
-                    "from_dict",
-                    location="feldera.runtime_config.RuntimeConfig",
-                )
-                return from_dict(thaw_json(config))
-            default = _require_attribute(
+            from_dict = _require_attribute(
                 runtime_type,
-                "default",
+                "from_dict",
                 location="feldera.runtime_config.RuntimeConfig",
             )
-            return default()
+            return from_dict(_normalized_runtime_config_0_324(config))
         except UnsupportedSDKVersionError:
             raise
         except (TypeError, ValueError) as exc:
@@ -907,15 +1317,23 @@ class FelderaBackend(Backend):
             )
         return value
 
-    def _builder(self, program: CompiledProgram) -> Any:
+    @staticmethod
+    def _validate_deployment_identity(deployment_identity: str) -> None:
+        if len(deployment_identity) != 64 or any(
+            character not in "0123456789abcdef" for character in deployment_identity
+        ):
+            raise ValueError("deployment_identity must be a lowercase 64-hex digest")
+
+    def _builder(self, program: CompiledProgram, deployment_identity: str) -> Any:
+        self._validate_deployment_identity(deployment_identity)
         program_hash_parts = (
-            program.program_hash[:_PROGRAM_HASH_TAG_PART_LENGTH],
-            program.program_hash[_PROGRAM_HASH_TAG_PART_LENGTH:],
+            deployment_identity[:_DEPLOYMENT_IDENTITY_TAG_PART_LENGTH],
+            deployment_identity[_DEPLOYMENT_IDENTITY_TAG_PART_LENGTH:],
         )
         program_hash_tags = [
             f"{prefix}{part}"
             for prefix, part in zip(
-                _PROGRAM_HASH_TAG_PREFIXES,
+                _DEPLOYMENT_IDENTITY_TAG_PREFIXES,
                 program_hash_parts,
                 strict=True,
             )
@@ -942,7 +1360,22 @@ class FelderaBackend(Backend):
                 operation="deploy",
             )
         try:
-            return self._sdk.builder_type(**kwargs)
+            builder = self._sdk.builder_type(**kwargs)
+            # Feldera 0.324's builder also consults process environment
+            # variables that are not constructor arguments.  Those knobs can
+            # change compiler inputs without changing ``CompiledProgram`` and
+            # therefore cannot participate in an authenticated deployment.
+            if getattr(builder, "runtime_version", None) is not None or bool(
+                getattr(builder, "use_platform_compiler", False)
+            ):
+                raise UnsupportedSDKVersionError(
+                    "Feldera runtime/compiler environment overrides are not "
+                    "supported by authenticated PgViewKit deployments.",
+                    operation="deploy",
+                )
+            return builder
+        except UnsupportedSDKVersionError:
+            raise
         except TypeError as exc:
             public_error = UnsupportedSDKVersionError(
                 f"Unsupported Feldera SDK {self._sdk.version}: "
@@ -952,16 +1385,63 @@ class FelderaBackend(Backend):
             del exc
             _raise_detached(public_error)
 
+    def _causally_reassert_builder(
+        self, builder: Any, program: CompiledProgram
+    ) -> Mapping[str, Any]:
+        """Reassert the exact request and retain its causal id/version response."""
+
+        http = getattr(self._client, "http", None)
+        put = getattr(http, "put", None)
+        if not callable(put):
+            raise UnsupportedSDKVersionError(
+                f"Unsupported Feldera SDK {self._sdk.version}: "
+                "the pinned causal pipeline PUT response is unavailable.",
+                operation="deploy",
+            )
+        # The 0.324 Python SDK's ``RuntimeConfig.to_dict()`` drops every
+        # top-level ``None``. That changes explicit Feldera semantics such as
+        # storage=false/null and clock_resolution_usecs=null back to server
+        # defaults. The exact raw PUT therefore uses PgViewKit's pinned,
+        # server-normalized mapping directly instead of SDK serialization.
+        runtime_payload = _normalized_runtime_config_0_324(program.runtime_config)
+        profile = getattr(builder, "compilation_profile", None)
+        profile_value = getattr(profile, "value", profile)
+        body = {
+            "name": program.name,
+            "program_code": program.sql.strip(),
+            "udf_rust": program.udf_rust,
+            "udf_toml": program.udf_toml,
+            "program_config": {
+                "cache": True,
+                "profile": profile_value,
+                "runtime_version": None,
+                "use_platform_compiler": False,
+            },
+            "runtime_config": runtime_payload,
+            "description": program.description,
+            "tags": list(getattr(builder, "tags", ())),
+        }
+        response = put(path=f"/pipelines/{program.name}", body=body)
+        if not isinstance(response, Mapping):
+            raise UnsupportedSDKVersionError(
+                f"Unsupported Feldera SDK {self._sdk.version}: "
+                "pipeline PUT did not return PipelineInfo.",
+                operation="deploy",
+            )
+        return response
+
     def deploy(
         self,
         program: CompiledProgram,
         *,
+        deployment_identity: str,
         replace: bool = True,
         wait: bool = True,
     ) -> DeploymentResult:
+        self._validate_deployment_identity(deployment_identity)
         previous = self.status(program.name)
         existed = previous.state is not PipelineState.NOT_FOUND
-        builder = self._builder(program)
+        builder = self._builder(program, deployment_identity)
         method_name = "create_or_replace" if replace else "create"
         method = getattr(builder, method_name, None)
         if not callable(method):
@@ -978,13 +1458,73 @@ class FelderaBackend(Backend):
             )
         try:
             with self._sdk_call_lock:
-                method(wait=wait)
+                # The high-level 0.324 builder discards the core-mutation PUT
+                # response. Submit without waiting, then exactly reassert the
+                # request. The latter may also restore explicit nulls erased by
+                # SDK serialization, and its direct PipelineInfo response is
+                # the causal id/version authority recorded by the controller.
+                method(wait=False)
+                causal = self._causally_reassert_builder(builder, program)
+                pipeline_id = causal.get("id")
+                pipeline_version = causal.get("version")
+                program_version = causal.get("program_version")
+                if (
+                    not isinstance(pipeline_id, str)
+                    or not isinstance(pipeline_version, int)
+                    or isinstance(pipeline_version, bool)
+                ):
+                    raise ValueError("invalid causal backend id/version")
+                causal_identity = BackendPipelineIdentity(
+                    pipeline_id=pipeline_id,
+                    pipeline_version=pipeline_version,
+                )
+                if (
+                    not isinstance(program_version, int)
+                    or isinstance(program_version, bool)
+                    or program_version < 1
+                ):
+                    raise UnsupportedSDKVersionError(
+                        f"Unsupported Feldera SDK {self._sdk.version}: "
+                        "pipeline PUT returned an invalid program_version.",
+                        operation="deploy",
+                    )
+                if wait:
+                    wait_for_compilation = getattr(
+                        self._client,
+                        "_wait_for_compilation",
+                        None,
+                    )
+                    if not callable(wait_for_compilation) or not _accepts_keyword(
+                        wait_for_compilation,
+                        "expected_program_version",
+                    ):
+                        raise UnsupportedSDKVersionError(
+                            f"Unsupported Feldera SDK {self._sdk.version}: "
+                            "causal compilation waiting is unavailable.",
+                            operation="deploy",
+                        )
+                    wait_for_compilation(
+                        program.name,
+                        expected_program_version=program_version,
+                    )
                 current = self.status(program.name)
+        except UnsupportedSDKVersionError:
+            raise
+        except ValueError as exc:
+            public_error = UnsupportedSDKVersionError(
+                f"Unsupported Feldera SDK {self._sdk.version}: "
+                "pipeline PUT returned an invalid id/version.",
+                operation="deploy",
+            )
+            del exc
+            _raise_detached(public_error)
         except Exception as exc:
             self._raise_translated(exc, operation="deploy", pipeline_name=program.name)
         return DeploymentResult(
             pipeline_name=program.name,
-            program_hash=program.program_hash,
+            deployment_identity=deployment_identity,
+            backend_pipeline_id=causal_identity.pipeline_id,
+            backend_pipeline_version=causal_identity.pipeline_version,
             replaced=replace and existed,
             status=current,
         )
@@ -1030,8 +1570,8 @@ class FelderaBackend(Backend):
                     raw_state="NOT_FOUND",
                 )
 
-    def deployed_program_hash(self, pipeline_name: str) -> str | None:
-        """Read the exact PgViewKit behavior-hash tag from a deployed pipeline."""
+    def deployed_program_identity(self, pipeline_name: str) -> str | None:
+        """Read the exact PgViewKit keyed-identity tag from a deployed pipeline."""
 
         try:
             with self._sdk_call_lock:
@@ -1040,37 +1580,209 @@ class FelderaBackend(Backend):
                 if not callable(tags_method):
                     raise UnsupportedSDKVersionError(
                         f"Unsupported Feldera SDK {self._sdk.version}: Pipeline.tags is required.",
-                        operation="deployed_program_hash",
+                        operation="deployed_program_identity",
                     )
                 raw_tags = tags_method()
-            if not isinstance(raw_tags, Sequence) or isinstance(raw_tags, (str, bytes, bytearray)):
-                return None
-            parts: list[list[str]] = [[] for _prefix in _PROGRAM_HASH_TAG_PREFIXES]
-            for raw_tag in raw_tags:
-                if not isinstance(raw_tag, str):
-                    continue
-                tag = raw_tag.split("|", 1)[0]
-                for index, prefix in enumerate(_PROGRAM_HASH_TAG_PREFIXES):
-                    if not tag.startswith(prefix):
-                        continue
-                    part = tag.removeprefix(prefix)
-                    if len(part) == _PROGRAM_HASH_TAG_PART_LENGTH and all(
-                        character in "0123456789abcdef" for character in part
-                    ):
-                        parts[index].append(part)
-                    break
-            if any(len(part) != 1 for part in parts):
-                return None
-            return "".join(part[0] for part in parts)
+            return self._deployment_identity_from_tags(raw_tags)
         except Exception as exc:
             try:
                 self._raise_translated(
                     exc,
-                    operation="deployed_program_hash",
+                    operation="deployed_program_identity",
                     pipeline_name=pipeline_name,
                 )
             except PipelineNotFoundError:
                 return None
+
+    def deployed_pipeline_identity(
+        self,
+        pipeline_name: str,
+    ) -> BackendPipelineIdentity | None:
+        """Read Feldera's immutable pipeline UUID and core version atomically."""
+
+        try:
+            with self._sdk_call_lock:
+                pipeline = self._sdk.pipeline_type.get(pipeline_name, self._client)
+                live = getattr(pipeline, "_inner", pipeline)
+                live_pipeline_id = getattr(live, "id", None)
+                live_pipeline_version = getattr(live, "version", None)
+            if (
+                not isinstance(live_pipeline_id, str)
+                or not isinstance(live_pipeline_version, int)
+                or isinstance(live_pipeline_version, bool)
+            ):
+                return None
+            try:
+                return BackendPipelineIdentity(
+                    pipeline_id=live_pipeline_id,
+                    pipeline_version=live_pipeline_version,
+                )
+            except ValueError:
+                return None
+        except Exception as exc:
+            try:
+                self._raise_translated(
+                    exc,
+                    operation="deployed_pipeline_identity",
+                    pipeline_name=pipeline_name,
+                )
+            except PipelineNotFoundError:
+                return None
+
+    @staticmethod
+    def _deployment_identity_from_tags(raw_tags: Any) -> str | None:
+        if not isinstance(raw_tags, Sequence) or isinstance(
+            raw_tags,
+            (str, bytes, bytearray),
+        ):
+            return None
+        parts: list[list[str]] = [[] for _prefix in _DEPLOYMENT_IDENTITY_TAG_PREFIXES]
+        for raw_tag in raw_tags:
+            if not isinstance(raw_tag, str):
+                continue
+            tag = raw_tag.split("|", 1)[0]
+            for index, prefix in enumerate(_DEPLOYMENT_IDENTITY_TAG_PREFIXES):
+                if not tag.startswith(prefix):
+                    continue
+                part = tag.removeprefix(prefix)
+                if len(part) == _DEPLOYMENT_IDENTITY_TAG_PART_LENGTH and all(
+                    character in "0123456789abcdef" for character in part
+                ):
+                    parts[index].append(part)
+                break
+        if any(len(part) != 1 for part in parts):
+            return None
+        return "".join(part[0] for part in parts)
+
+    @staticmethod
+    def _runtime_config_payload(value: Any) -> Mapping[str, Any] | None:
+        if not isinstance(value, Mapping):
+            to_dict = getattr(value, "to_dict", None)
+            if not callable(to_dict):
+                return None
+            value = to_dict()
+            if not isinstance(value, Mapping):
+                return None
+        payload = thaw_json(value)
+        if not isinstance(payload, Mapping) or not all(isinstance(key, str) for key in payload):
+            return None
+        return {key: item for key, item in payload.items() if isinstance(key, str)}
+
+    def deployed_program_observation(
+        self,
+        pipeline_name: str,
+        program: CompiledProgram,
+        *,
+        deployment_identity: str | None = None,
+    ) -> BackendPipelineIdentity | None:
+        """Return one exact full-content, physical-id, and core-version read.
+
+        ``Pipeline.get`` performs one ``selector=all`` read. Reading the
+        resulting inner object directly keeps SQL, UDFs, program configuration,
+        complete normalized runtime configuration, physical pipeline id, and
+        monotonically increasing core version in one atomic observation.
+        """
+
+        if pipeline_name != program.name:
+            return None
+        try:
+            with self._sdk_call_lock:
+                pipeline = self._sdk.pipeline_type.get(pipeline_name, self._client)
+                live = getattr(pipeline, "_inner", pipeline)
+                live_pipeline_id = getattr(live, "id", None)
+                live_pipeline_version = getattr(live, "version", None)
+                live_tags = getattr(live, "tags", None)
+                if callable(live_tags):
+                    live_tags = live_tags()
+                live_sql = getattr(live, "program_code", None)
+                live_udf_rust = getattr(live, "udf_rust", None)
+                live_udf_toml = getattr(live, "udf_toml", None)
+                live_program_config = getattr(live, "program_config", None)
+                live_runtime_config = getattr(live, "runtime_config", None)
+
+            if not isinstance(live_sql, str):
+                return None
+            if not isinstance(live_udf_rust, str) or not isinstance(live_udf_toml, str):
+                return None
+            if not isinstance(live_program_config, Mapping):
+                return None
+            if not isinstance(live_runtime_config, Mapping):
+                return None
+            if (
+                not isinstance(live_pipeline_id, str)
+                or not isinstance(live_pipeline_version, int)
+                or isinstance(live_pipeline_version, bool)
+            ):
+                return None
+            live_deployment_identity = self._deployment_identity_from_tags(live_tags)
+            if live_deployment_identity is None or (
+                deployment_identity is not None and live_deployment_identity != deployment_identity
+            ):
+                return None
+            try:
+                live_identity = BackendPipelineIdentity(
+                    pipeline_id=live_pipeline_id,
+                    pipeline_version=live_pipeline_version,
+                )
+            except ValueError:
+                return None
+
+            profile = self._compilation_profile(program.compilation_profile)
+            expected_profile = getattr(profile, "value", profile)
+            expected_program_config_keys = {
+                "cache",
+                "profile",
+                "runtime_version",
+                "use_platform_compiler",
+            }
+            if set(live_program_config) != expected_program_config_keys:
+                return None
+            normalized_program_config = {
+                "cache": live_program_config.get("cache"),
+                "profile": live_program_config.get("profile"),
+                "runtime_version": live_program_config.get("runtime_version"),
+                "use_platform_compiler": live_program_config.get("use_platform_compiler"),
+            }
+            expected_program_config = {
+                "cache": True,
+                "profile": expected_profile,
+                "runtime_version": None,
+                "use_platform_compiler": False,
+            }
+
+            expected_runtime_config = _normalized_runtime_config_0_324(program.runtime_config)
+            normalized_live_runtime = self._runtime_config_payload(live_runtime_config)
+            if normalized_live_runtime is None:
+                return None
+
+            matches = (
+                live_sql.strip() == program.sql.strip()
+                and live_udf_rust == program.udf_rust
+                and live_udf_toml == program.udf_toml
+                and normalized_program_config == expected_program_config
+                and normalized_live_runtime == expected_runtime_config
+            )
+            return live_identity if matches else None
+        except ValueError:
+            return None
+        except Exception as exc:
+            try:
+                self._raise_translated(
+                    exc,
+                    operation="deployed_program_observation",
+                    pipeline_name=pipeline_name,
+                )
+            except PipelineNotFoundError:
+                return None
+
+    def deployed_program_matches(
+        self,
+        pipeline_name: str,
+        program: CompiledProgram,
+    ) -> bool:
+        """Compatibility boolean derived from the atomic exact observation."""
+
+        return self.deployed_program_observation(pipeline_name, program) is not None
 
     def _lifecycle(
         self,
@@ -1078,6 +1790,7 @@ class FelderaBackend(Backend):
         *,
         action: LifecycleAction,
         method_name: str,
+        target_state: PipelineState,
         wait: bool,
         timeout_s: float | None,
         extra_kwargs: Mapping[str, Any] | None = None,
@@ -1089,6 +1802,23 @@ class FelderaBackend(Backend):
                 operation=action.value,
                 pipeline_name=pipeline_name,
                 status_code=404,
+            )
+        if (
+            previous.state is target_state
+            and previous.error is None
+            and previous.program_state
+            not in {
+                ProgramState.SQL_ERROR,
+                ProgramState.RUST_ERROR,
+                ProgramState.SYSTEM_ERROR,
+            }
+        ):
+            return LifecycleResult(
+                pipeline_name=pipeline_name,
+                action=action,
+                state=previous.state,
+                previous_state=previous.state,
+                changed=False,
             )
         pipeline = self._pipeline(pipeline_name)
         method = getattr(pipeline, method_name, None)
@@ -1138,6 +1868,7 @@ class FelderaBackend(Backend):
             pipeline_name,
             action=LifecycleAction.START_PAUSED if paused else LifecycleAction.START,
             method_name="start_paused" if paused else "start",
+            target_state=PipelineState.PAUSED if paused else PipelineState.RUNNING,
             wait=wait,
             timeout_s=timeout_s,
         )
@@ -1153,6 +1884,7 @@ class FelderaBackend(Backend):
             pipeline_name,
             action=LifecycleAction.RESUME,
             method_name="resume",
+            target_state=PipelineState.RUNNING,
             wait=wait,
             timeout_s=timeout_s,
         )
@@ -1168,6 +1900,7 @@ class FelderaBackend(Backend):
             pipeline_name,
             action=LifecycleAction.PAUSE,
             method_name="pause",
+            target_state=PipelineState.PAUSED,
             wait=wait,
             timeout_s=timeout_s,
         )
@@ -1184,6 +1917,7 @@ class FelderaBackend(Backend):
             pipeline_name,
             action=LifecycleAction.STOP,
             method_name="stop",
+            target_state=PipelineState.STOPPED,
             wait=wait,
             timeout_s=timeout_s,
             extra_kwargs={"force": force},
@@ -1382,6 +2116,22 @@ class FelderaBackend(Backend):
                 )
             kwargs["send_snapshot"] = True
 
+        observed = self.status(pipeline_name)
+        if observed.state is PipelineState.NOT_FOUND:
+            raise PipelineNotFoundError(
+                f"pipeline {pipeline_name!r} does not exist",
+                operation="subscribe",
+                pipeline_name=pipeline_name,
+                status_code=404,
+            )
+        if observed.state is not PipelineState.RUNNING:
+            raise InvalidPipelineStateError(
+                "pipeline must be running to open a subscription",
+                operation="subscribe",
+                pipeline_name=pipeline_name,
+                details={"state": observed.state.value},
+            )
+
         try:
             with self._sdk_call_lock:
                 stream = listener(
@@ -1396,6 +2146,7 @@ class FelderaBackend(Backend):
         def iterator() -> Iterator[SubscriptionBatch]:
             sequence = 0
             data_batches = 0
+            limit_reached = False
             body_failed = False
             try:
                 if not backpressure:
@@ -1430,15 +2181,50 @@ class FelderaBackend(Backend):
                     sequence += 1
                     data_batches += 1
                     if max_batches is not None and data_batches >= max_batches:
+                        limit_reached = True
                         break
+                if not limit_reached:
+                    # Feldera 0.324 has one HTTP output sender per endpoint:
+                    # another listener replaces the prior sender and closes its
+                    # stream.  Timeouts and transport EOF are likewise not a
+                    # proof of continuity.  Never turn any of those endings
+                    # into a silent, apparently complete delta log.
+                    yield SubscriptionBatch(
+                        pipeline_name=pipeline_name,
+                        relation_name=relation_name,
+                        sequence=sequence,
+                        kind=SubscriptionMessageKind.RESYNC_REQUIRED,
+                        snapshot=False,
+                        lossless=False,
+                    )
             except BaseException as exc:
                 body_failed = True
                 if isinstance(exc, Exception):
-                    self._raise_translated(
+                    translated = self._translated_error(
                         exc,
                         operation="subscribe",
                         pipeline_name=pipeline_name,
                     )
+                    del exc
+                    if isinstance(
+                        translated,
+                        (BackendTimeoutError, BackendUnavailableError),
+                    ):
+                        # A socket timeout, truncated response, or transport
+                        # reset proves neither continuity nor completeness.
+                        # Convert it into the same terminal protocol record as
+                        # clean unexpected EOF so callers cannot mistake a
+                        # broken transport for a complete delta log.
+                        yield SubscriptionBatch(
+                            pipeline_name=pipeline_name,
+                            relation_name=relation_name,
+                            sequence=sequence,
+                            kind=SubscriptionMessageKind.RESYNC_REQUIRED,
+                            snapshot=False,
+                            lossless=False,
+                        )
+                        return
+                    _raise_detached(translated)
                 raise
             finally:
                 close = getattr(stream, "close", None)

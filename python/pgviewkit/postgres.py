@@ -16,11 +16,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import inspect
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, cast
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 CheckSeverity = Literal["warning", "error"]
 
@@ -43,6 +45,10 @@ _EMBEDDED_POSTGRES_URI_RE = re.compile(
 _POSTGRES_URI_SCHEME_RE = re.compile(
     r"(?i)\Apostgres(?:ql)?(?:\+[a-z0-9_.-]+)?\Z",
 )
+_CANONICAL_CDC_HOST_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\Z")
+_CANONICAL_CDC_DATABASE_RE = re.compile(r"\A[A-Za-z0-9._~-]+\Z")
+_CANONICAL_CDC_USERNAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9._~-]*\Z")
+_CANONICAL_CDC_PASSWORD_RE = re.compile(r"\A[A-Za-z0-9._~-]+\Z")
 _AUTHORIZATION_HEADER_RE = re.compile(
     r"(?im)\b(?P<name>(?:proxy[-_ ]?)?authorization)\s*[:=]\s*[^\r\n]*"
 )
@@ -100,6 +106,19 @@ class ReplicationPreconditionError(ReplicationValidationError):
         self.report = report
         codes = ", ".join(check.code for check in report.errors)
         super().__init__(f"PostgreSQL logical replication preconditions failed: {codes}")
+
+
+def _raise_detached_postgres_error(error: Exception) -> NoReturn:
+    """Raise a public PostgreSQL error without retaining driver diagnostics."""
+
+    error = error.with_traceback(None)
+    try:
+        raise error from None
+    except Exception as public_error:
+        public_error.__cause__ = None
+        public_error.__context__ = None
+        public_error.__suppress_context__ = True
+        raise
 
 
 def _is_simple_identifier(value: str) -> bool:
@@ -234,12 +253,44 @@ def _postgres_uri_identity(uri: str) -> tuple[str, str]:
     """Return the unambiguous effective ``(user, database)`` from a URI."""
 
     parsed = urlsplit(uri)
-    query = parse_qs(parsed.query, keep_blank_values=True)
     authority_user = unquote(parsed.username or "")
     path_database = unquote(parsed.path[1:] if parsed.path.startswith("/") else parsed.path)
-    query_user = query.get("user", [authority_user])[0]
-    query_database = query.get("dbname", [path_database])[0]
-    return query_user, query_database
+    return authority_user, path_database
+
+
+def _postgres_uri_pipeline_components(uri: str) -> tuple[str, int, str]:
+    """Return the exact URL components hashed by pinned Supabase ETL.
+
+    ``PostgresCDCConfig`` admits only a deliberately small canonical URI
+    subset. Within that subset Python's spelling is byte-identical to
+    ``url::Url::{host_str,port,path}`` in the Rust dependency pinned by
+    Feldera 0.324. This is a safety boundary: guessing URL canonicalization
+    could inspect or delete a different connector's state.
+    """
+
+    parsed = urlsplit(uri)
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    raw_host = authority.rsplit(":", 1)[0] if ":" in authority else authority
+    return raw_host, parsed.port or 5432, parsed.path[1:]
+
+
+def _postgres_uri_endpoint_fingerprint(uri: str) -> str:
+    """Hash the effective host and port without retaining endpoint text.
+
+    The pinned Feldera connector parses the URI authority and ignores URI query
+    options. Host names are case-insensitive and normalized to lower case.
+    User information and passwords are deliberately excluded.
+    """
+
+    normalized_host, port_value, _database_path = _postgres_uri_pipeline_components(uri)
+    payload = json.dumps(
+        {"host": normalized_host, "port": port_value},
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _validate_postgres_uri(uri: str) -> None:
@@ -250,11 +301,10 @@ def _validate_postgres_uri(uri: str) -> None:
         port = parsed.port
     except ValueError:
         raise PostgresConfigurationError("Invalid PostgreSQL URI (credentials redacted)") from None
-    if parsed.scheme not in {"postgres", "postgresql"}:
+    raw_scheme, separator, _remainder = uri.partition("://")
+    if separator != "://" or raw_scheme not in {"postgres", "postgresql"}:
         raise PostgresConfigurationError("PostgreSQL URI scheme must be postgres or postgresql")
-    query = parse_qs(parsed.query, keep_blank_values=True)
-    query_host = query.get("host", [""])[0]
-    if not parsed.hostname and not query_host:
+    if not parsed.hostname:
         raise PostgresConfigurationError("PostgreSQL URI must include a host")
     if not parsed.username:
         raise PostgresConfigurationError("PostgreSQL URI must include a username")
@@ -262,36 +312,70 @@ def _validate_postgres_uri(uri: str) -> None:
         raise PostgresConfigurationError("PostgreSQL URI must include a database name")
     if parsed.fragment:
         raise PostgresConfigurationError("PostgreSQL URI must not contain a fragment")
+    if parsed.query:
+        raise PostgresConfigurationError(
+            "PostgreSQL URI query parameters are unsupported by the pinned Feldera "
+            "connector; use explicit connector fields such as ssl_ca_pem"
+        )
     if port is not None and not 1 <= port <= 65535:
         raise PostgresConfigurationError("PostgreSQL URI port must be in the range 1..65535")
-    for query_key in ("host", "dbname", "user"):
-        values = query.get(query_key)
-        if values is not None and (len(values) != 1 or not values[0]):
-            raise PostgresConfigurationError(
-                f"PostgreSQL URI query parameter {query_key!r} must have one non-empty value"
-            )
-    authority_user = unquote(parsed.username or "")
-    path_database = unquote(parsed.path[1:])
-    if "user" in query and query["user"][0] != authority_user:
+    raw_userinfo = parsed.netloc.rsplit("@", 1)[0]
+    raw_username, password_separator, raw_password = raw_userinfo.partition(":")
+    if _CANONICAL_CDC_USERNAME_RE.fullmatch(raw_username) is None or (
+        password_separator and _CANONICAL_CDC_PASSWORD_RE.fullmatch(raw_password) is None
+    ):
         raise PostgresConfigurationError(
-            "PostgreSQL URI user query parameter conflicts with authority username"
+            "PostgreSQL CDC userinfo must use canonical unescaped ASCII syntax "
+            "supported identically by the pinned connector and preflight driver"
         )
-    if "dbname" in query and query["dbname"][0] != path_database:
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    if any(character in authority for character in "[]%"):
         raise PostgresConfigurationError(
-            "PostgreSQL URI dbname query parameter conflicts with path database"
+            "PostgreSQL CDC host must use canonical lowercase ASCII DNS or IPv4 syntax; "
+            "IPv6 and encoded hosts are unsupported"
         )
-    query_port = query.get("port", [None])[0]
-    if query_port is not None:
-        try:
-            parsed_query_port = int(query_port)
-        except ValueError:
-            raise PostgresConfigurationError(
-                "PostgreSQL URI query port must be an integer"
-            ) from None
-        if not 1 <= parsed_query_port <= 65535:
-            raise PostgresConfigurationError(
-                "PostgreSQL URI query port must be in the range 1..65535"
-            )
+    raw_host = authority.rsplit(":", 1)[0] if ":" in authority else authority
+    if (
+        _CANONICAL_CDC_HOST_RE.fullmatch(raw_host) is None
+        or ".." in raw_host
+        or any(
+            not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+            for label in raw_host.split(".")
+        )
+        or parsed.hostname != raw_host
+    ):
+        raise PostgresConfigurationError(
+            "PostgreSQL CDC host must use canonical lowercase ASCII DNS or IPv4 syntax"
+        )
+    host_labels = raw_host.split(".")
+    if host_labels[-1].isdigit() and (
+        len(host_labels) != 4
+        or any(
+            not label.isdigit() or str(int(label)) != label or int(label) > 255
+            for label in host_labels
+        )
+    ):
+        raise PostgresConfigurationError(
+            "numeric PostgreSQL CDC hosts must use canonical four-part decimal IPv4 syntax"
+        )
+    raw_port = authority[len(raw_host) :]
+    if raw_port and (
+        not raw_port.startswith(":")
+        or not raw_port[1:].isdigit()
+        or (len(raw_port[1:]) > 1 and raw_port[1:].startswith("0"))
+    ):
+        raise PostgresConfigurationError(
+            "PostgreSQL CDC port must use canonical unsigned decimal syntax"
+        )
+    database_path = parsed.path[1:]
+    if (
+        database_path in {".", ".."}
+        or "/" in database_path
+        or _CANONICAL_CDC_DATABASE_RE.fullmatch(database_path) is None
+    ):
+        raise PostgresConfigurationError(
+            "PostgreSQL CDC database must use one canonical unescaped URL path segment"
+        )
 
 
 def redact_postgres_uri(uri: str) -> str:
@@ -477,6 +561,12 @@ class PostgresCDCConfig:
 
         return _postgres_uri_identity(self.uri)[1]
 
+    @property
+    def endpoint_fingerprint(self) -> str:
+        """Secret-free digest of the effective PostgreSQL host and port."""
+
+        return _postgres_uri_endpoint_fingerprint(self.uri)
+
     def transport_config(self) -> dict[str, Any]:
         """Return the exact Feldera transport configuration (contains secrets)."""
 
@@ -520,6 +610,7 @@ class PostgresCDCSourceIdentity:
 
     source_name: str
     connector_name: str | None
+    endpoint_fingerprint: str
     role: str
     database: str
     schema: str
@@ -532,12 +623,287 @@ class PostgresCDCSourceIdentity:
         return {
             "source_name": self.source_name,
             "connector_name": self.connector_name,
+            "endpoint_fingerprint": self.endpoint_fingerprint,
             "role": self.role,
             "database": self.database,
             "schema": self.schema,
             "table": self.table,
             "publication": self.publication,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class PostgresCDCObservedIdentity:
+    """Physical PostgreSQL objects observed by a strict CDC preflight."""
+
+    system_identifier: int
+    timeline_id: int
+    database_oid: int
+    table_oid: int
+    publication_oid: int
+
+    def __post_init__(self) -> None:
+        limits = {
+            "system_identifier": (self.system_identifier, 1 << 64),
+            "timeline_id": (self.timeline_id, 1 << 32),
+            "database_oid": (self.database_oid, 1 << 32),
+            "table_oid": (self.table_oid, 1 << 32),
+            "publication_oid": (self.publication_oid, 1 << 32),
+        }
+        for name, (value, upper_bound) in limits.items():
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < upper_bound:
+                raise PostgresConfigurationError(
+                    f"observed PostgreSQL {name} must be a positive integer"
+                )
+
+    def as_dict(self) -> dict[str, int]:
+        """Return the canonical JSON-compatible physical identity payload."""
+
+        return {
+            "system_identifier": self.system_identifier,
+            "timeline_id": self.timeline_id,
+            "database_oid": self.database_oid,
+            "table_oid": self.table_oid,
+            "publication_oid": self.publication_oid,
+        }
+
+
+def postgres_cdc_pipeline_id(config: PostgresCDCConfig) -> int:
+    """Reproduce Feldera 0.324's unsigned ETL pipeline identifier exactly."""
+
+    try:
+        from xxhash import xxh3_64_intdigest
+    except ImportError as exc:  # pragma: no cover - declared dependency
+        raise RuntimeError("xxhash is required for PostgreSQL CDC state identity") from exc
+
+    host, port, database_path = _postgres_uri_pipeline_components(config.uri)
+    stable_identity = (
+        f"{host}:{port}/{database_path}\0{config.publication}\0{config.normalized_source_table}"
+    )
+    return xxh3_64_intdigest(stable_identity.encode("utf-8"))
+
+
+def _signed_pipeline_id(pipeline_id: int) -> int:
+    return pipeline_id if pipeline_id < (1 << 63) else pipeline_id - (1 << 64)
+
+
+def _table_sync_slot_pattern(pipeline_id: int) -> str:
+    prefix = f"supabase_etl_table_sync_{pipeline_id}_"
+    return prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "%"
+
+
+def _state_store_group(configs: Sequence[PostgresCDCConfig]) -> tuple[int, ...]:
+    if not configs:
+        raise ValueError("at least one PostgreSQL CDC configuration is required")
+    identities = {
+        (
+            config.endpoint_fingerprint,
+            config.expected_database,
+            config.expected_user,
+        )
+        for config in configs
+    }
+    if len(identities) != 1:
+        raise ValueError(
+            "one connector-state transaction must target one endpoint, database, and role"
+        )
+    pipeline_ids = tuple(postgres_cdc_pipeline_id(config) for config in configs)
+    if len(set(pipeline_ids)) != len(pipeline_ids):
+        raise ValueError(
+            "PostgreSQL CDC configurations must not share a Feldera ETL pipeline identity"
+        )
+    return tuple(sorted(pipeline_ids))
+
+
+def _connectable_context(connectable: Any) -> Any:
+    connect = getattr(connectable, "connect", None)
+    return connect() if callable(connect) else nullcontext(connectable)
+
+
+_ETL_STATE_RELATIONS = (
+    "etl.replication_state",
+    "etl.table_schemas",
+    "etl.destination_tables_metadata",
+    "etl.replication_progress",
+)
+
+
+def postgres_cdc_state_is_reset(
+    connectable: Any,
+    configs: Sequence[PostgresCDCConfig],
+) -> bool:
+    """Verify that no pinned ETL state rows or slots remain for the connectors."""
+
+    try:
+        from sqlalchemy import text
+    except ImportError as exc:  # pragma: no cover - project dependency
+        raise RuntimeError("SQLAlchemy is required for PostgreSQL CDC state checks") from exc
+
+    pipeline_ids = _state_store_group(configs)
+    with _connectable_context(connectable) as connection:
+        relation_presence = {
+            relation: connection.execute(
+                text("SELECT pg_catalog.to_regclass(:relation) IS NOT NULL"),
+                {"relation": relation},
+            ).scalar_one()
+            for relation in _ETL_STATE_RELATIONS
+        }
+        for pipeline_id in pipeline_ids:
+            signed_id = _signed_pipeline_id(pipeline_id)
+            apply_slot = f"supabase_etl_apply_{pipeline_id}"
+            table_sync_pattern = _table_sync_slot_pattern(pipeline_id)
+            slot_count = connection.execute(
+                text(
+                    "SELECT count(*) FROM pg_catalog.pg_replication_slots "
+                    "WHERE slot_name = :apply_slot "
+                    "OR slot_name LIKE :table_sync_pattern ESCAPE '\\'"
+                ),
+                {
+                    "apply_slot": apply_slot,
+                    "table_sync_pattern": table_sync_pattern,
+                },
+            ).scalar_one()
+            if int(slot_count) != 0:
+                return False
+            for relation, present in relation_presence.items():
+                if not present:
+                    continue
+                row_count = connection.execute(
+                    text(f"SELECT count(*) FROM {relation} WHERE pipeline_id = :pipeline_id"),
+                    {"pipeline_id": signed_id},
+                ).scalar_one()
+                if int(row_count) != 0:
+                    return False
+    return True
+
+
+def reset_postgres_cdc_state(
+    connectable: Any,
+    configs: Sequence[PostgresCDCConfig],
+    *,
+    destructive_acknowledged: Literal[True],
+) -> tuple[int, ...]:
+    """Delete exact Feldera 0.324 ETL state and slots to force full snapshots.
+
+    The caller must first stop the matching Feldera pipeline. This function
+    refuses active slots and verifies the final result before returning.
+    PostgreSQL replication-slot deletion is not rolled back with the
+    surrounding SQL transaction, so an interrupted reset can be partial; a
+    stopped pipeline may safely retry the exact same reset.
+    """
+
+    if destructive_acknowledged is not True:
+        raise PostgresConfigurationError(
+            "connector state reset requires destructive_acknowledged=True"
+        )
+    try:
+        from sqlalchemy import text
+    except ImportError as exc:  # pragma: no cover - project dependency
+        raise RuntimeError("SQLAlchemy is required for PostgreSQL CDC state reset") from exc
+
+    pipeline_ids = _state_store_group(configs)
+    try:
+        with _connectable_context(connectable) as connection:
+            transaction = connection.begin()
+            try:
+                missing = tuple(
+                    relation
+                    for relation in _ETL_STATE_RELATIONS
+                    if not connection.execute(
+                        text("SELECT pg_catalog.to_regclass(:relation) IS NOT NULL"),
+                        {"relation": relation},
+                    ).scalar_one()
+                )
+                if missing:
+                    raise PostgresConfigurationError(
+                        "Feldera connector state store is incomplete; reset refused"
+                    )
+                for pipeline_id in pipeline_ids:
+                    signed_id = _signed_pipeline_id(pipeline_id)
+                    connection.execute(
+                        text("SELECT pg_catalog.pg_advisory_xact_lock(:pipeline_id)"),
+                        {"pipeline_id": signed_id},
+                    )
+                    apply_slot = f"supabase_etl_apply_{pipeline_id}"
+                    table_sync_pattern = _table_sync_slot_pattern(pipeline_id)
+                    active_count = connection.execute(
+                        text(
+                            "SELECT count(*) FROM pg_catalog.pg_replication_slots "
+                            "WHERE (slot_name = :apply_slot "
+                            "OR slot_name LIKE :table_sync_pattern ESCAPE '\\') "
+                            "AND active"
+                        ),
+                        {
+                            "apply_slot": apply_slot,
+                            "table_sync_pattern": table_sync_pattern,
+                        },
+                    ).scalar_one()
+                    if int(active_count) != 0:
+                        raise PostgresConfigurationError(
+                            "Feldera connector state reset refused while "
+                            "replication slots are active"
+                        )
+                    connection.execute(
+                        text(
+                            "SELECT pg_catalog.pg_drop_replication_slot(slot_name) "
+                            "FROM pg_catalog.pg_replication_slots "
+                            "WHERE slot_name = :apply_slot "
+                            "OR slot_name LIKE :table_sync_pattern ESCAPE '\\'"
+                        ),
+                        {
+                            "apply_slot": apply_slot,
+                            "table_sync_pattern": table_sync_pattern,
+                        },
+                    )
+                    for relation in (
+                        "etl.destination_tables_metadata",
+                        "etl.table_schemas",
+                        "etl.replication_progress",
+                        "etl.replication_state",
+                    ):
+                        connection.execute(
+                            text(f"DELETE FROM {relation} WHERE pipeline_id = :pipeline_id"),
+                            {"pipeline_id": signed_id},
+                        )
+                transaction.commit()
+            except PostgresConfigurationError as exc:
+                with suppress(BaseException):
+                    transaction.rollback()
+                _raise_detached_postgres_error(exc)
+            except Exception:
+                with suppress(BaseException):
+                    transaction.rollback()
+                _raise_detached_postgres_error(
+                    PostgresConfigurationError(
+                        "Feldera connector state reset failed and may be partial; "
+                        "keep the pipeline stopped and retry the exact reset"
+                    )
+                )
+            except BaseException:
+                with suppress(BaseException):
+                    transaction.rollback()
+                raise
+    except PostgresConfigurationError:
+        raise
+    except Exception:
+        _raise_detached_postgres_error(
+            PostgresConfigurationError(
+                "Feldera connector state reset failed and may be partial; "
+                "keep the pipeline stopped and retry the exact reset"
+            )
+        )
+
+    try:
+        reset_verified = postgres_cdc_state_is_reset(connectable, configs)
+    except Exception:
+        _raise_detached_postgres_error(
+            PostgresConfigurationError(
+                "Feldera connector state reset could not be verified (details redacted)"
+            )
+        )
+    if not reset_verified:
+        raise PostgresConfigurationError("Feldera connector state reset could not be verified")
+    return pipeline_ids
 
 
 def postgres_cdc_source_identity(
@@ -562,6 +928,7 @@ def postgres_cdc_source_identity(
     return PostgresCDCSourceIdentity(
         source_name=source_name,
         connector_name=connector_name,
+        endpoint_fingerprint=config.endpoint_fingerprint,
         role=config.expected_user,
         database=config.expected_database,
         schema=schema,
@@ -603,6 +970,7 @@ class ReplicationValidationReport:
     publication: str
     server_version_num: int
     wal_level: str
+    observed_identity: PostgresCDCObservedIdentity | None
     checks: tuple[ReplicationCheck, ...]
 
     @property
@@ -626,13 +994,46 @@ class ReplicationValidationReport:
             raise ReplicationPreconditionError(self)
 
 
-def _validation_query(config: PostgresCDCConfig) -> str:
+def _control_function_access_query() -> str:
+    return """
+SELECT
+    has_function_privilege(
+        current_user,
+        'pg_catalog.pg_control_system()',
+        'EXECUTE'
+    ) AS can_read_control_system,
+    has_function_privilege(
+        current_user,
+        'pg_catalog.pg_control_checkpoint()',
+        'EXECUTE'
+    ) AS can_read_control_checkpoint
+""".strip()
+
+
+def _validation_query(
+    config: PostgresCDCConfig,
+    *,
+    can_read_control_system: bool,
+    can_read_control_checkpoint: bool,
+) -> str:
     schema, table = normalize_postgres_relation(config.source_table)
     schema_literal = _quote_postgres_literal(schema)
     table_literal = _quote_postgres_literal(table)
     publication_literal = _quote_postgres_literal(config.publication)
     expected_user_literal = _quote_postgres_literal(config.expected_user)
     expected_database_literal = _quote_postgres_literal(config.expected_database)
+    control_system_access_sql = "TRUE" if can_read_control_system else "FALSE"
+    control_checkpoint_access_sql = "TRUE" if can_read_control_checkpoint else "FALSE"
+    system_identifier_sql = (
+        "(pg_catalog.pg_control_system()).system_identifier"
+        if can_read_control_system
+        else "NULL::bigint"
+    )
+    timeline_id_sql = (
+        "(pg_catalog.pg_control_checkpoint()).timeline_id"
+        if can_read_control_checkpoint
+        else "NULL::integer"
+    )
     return f"""
 WITH source_relation AS (
     SELECT
@@ -668,6 +1069,7 @@ etl_schema AS (
 ),
 publication_info AS (
     SELECT
+        p.oid,
         p.puballtables,
         p.pubinsert,
         p.pubupdate,
@@ -687,6 +1089,17 @@ publication_relation AS (
 SELECT
     current_user = {expected_user_literal} AS session_user_matches,
     current_database() = {expected_database_literal} AS session_database_matches,
+    {control_system_access_sql} AS can_read_control_system,
+    {control_checkpoint_access_sql} AS can_read_control_checkpoint,
+    {system_identifier_sql} AS system_identifier,
+    {timeline_id_sql} AS timeline_id,
+    (
+        SELECT d.oid
+        FROM pg_catalog.pg_database d
+        WHERE d.datname = current_database()
+    ) AS database_oid,
+    (SELECT oid FROM source_relation) AS source_table_oid,
+    (SELECT oid FROM publication_info) AS publication_oid,
     current_setting('server_version_num')::integer AS server_version_num,
     current_setting('wal_level') AS wal_level,
     current_setting('max_replication_slots')::integer AS max_replication_slots,
@@ -805,6 +1218,18 @@ SELECT
         FROM pg_catalog.pg_publication_tables pt
         WHERE pt.pubname = {publication_literal}
     ) AS publication_table_count,
+    (
+        SELECT count(*)::integer
+        FROM pg_catalog.pg_depend dependency
+        JOIN publication_info p ON p.oid = dependency.refobjid
+        WHERE dependency.classid = COALESCE(
+                pg_catalog.to_regclass('pg_catalog.pg_publication_namespace')::oid,
+                0::oid
+            )
+          AND dependency.refclassid =
+                'pg_catalog.pg_publication'::pg_catalog.regclass
+          AND dependency.deptype = 'a'
+    ) AS publication_schema_count,
     COALESCE((SELECT pubinsert FROM publication_info), FALSE) AS publishes_insert,
     COALESCE((SELECT pubupdate FROM publication_info), FALSE) AS publishes_update,
     COALESCE((SELECT pubdelete FROM publication_info), FALSE) AS publishes_delete
@@ -835,14 +1260,7 @@ def _mapping_from_result(result: Any) -> Mapping[str, Any]:
 def _raise_detached_validation_error(error: ReplicationValidationError) -> NoReturn:
     """Raise a public validation error without retaining a driver exception."""
 
-    error = error.with_traceback(None)
-    try:
-        raise error from None
-    except ReplicationValidationError as public_error:
-        public_error.__cause__ = None
-        public_error.__context__ = None
-        public_error.__suppress_context__ = True
-        raise
+    _raise_detached_postgres_error(error)
 
 
 def _execute_dbapi_readonly(connection: Any, sql: str) -> Mapping[str, Any]:
@@ -941,6 +1359,24 @@ def _bool(row: Mapping[str, Any], key: str) -> bool:
     return bool(row.get(key, False))
 
 
+def _positive_int(
+    row: Mapping[str, Any],
+    key: str,
+    *,
+    upper_bound: int,
+) -> int | None:
+    value = row.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 < normalized < upper_bound:
+        return None
+    return normalized
+
+
 def _report_from_row(
     config: PostgresCDCConfig,
     row: Mapping[str, Any],
@@ -967,6 +1403,15 @@ def _report_from_row(
 
     server_version_num = int(row.get("server_version_num", 0))
     wal_level = str(row.get("wal_level", "unknown"))
+    system_identifier = _positive_int(
+        row,
+        "system_identifier",
+        upper_bound=1 << 64,
+    )
+    timeline_id = _positive_int(row, "timeline_id", upper_bound=1 << 32)
+    database_oid = _positive_int(row, "database_oid", upper_bound=1 << 32)
+    table_oid = _positive_int(row, "source_table_oid", upper_bound=1 << 32)
+    publication_oid = _positive_int(row, "publication_oid", upper_bound=1 << 32)
     add(
         "session_user_matches_uri",
         _bool(row, "session_user_matches"),
@@ -978,6 +1423,42 @@ def _report_from_row(
         _bool(row, "session_database_matches"),
         "Validation session database matches the connector URI database",
         hint="Run preflight against the same database configured for the connector.",
+    )
+    add(
+        "control_system_identity",
+        _bool(row, "can_read_control_system") and system_identifier is not None,
+        "PostgreSQL cluster system identifier is observable",
+        hint=(
+            "Grant EXECUTE ON FUNCTION pg_catalog.pg_control_system() to the "
+            "dedicated Feldera login role."
+        ),
+    )
+    add(
+        "control_checkpoint_identity",
+        _bool(row, "can_read_control_checkpoint") and timeline_id is not None,
+        "PostgreSQL WAL timeline identifier is observable",
+        hint=(
+            "Grant EXECUTE ON FUNCTION pg_catalog.pg_control_checkpoint() to the "
+            "dedicated Feldera login role."
+        ),
+    )
+    add(
+        "database_oid_identity",
+        database_oid is not None,
+        "Current PostgreSQL database OID is observable",
+        hint="Ensure the connector database exists and is visible to the login role.",
+    )
+    add(
+        "source_table_oid_identity",
+        table_oid is not None,
+        "CDC source table OID is observable",
+        hint="Create the source table or correct source_table.",
+    )
+    add(
+        "publication_oid_identity",
+        publication_oid is not None,
+        "Configured publication OID is observable",
+        hint="Review and run SQL from generate_postgres_setup().",
     )
     add(
         "postgres_version",
@@ -1128,11 +1609,13 @@ def _report_from_row(
     add(
         "publication_is_dedicated",
         not _bool(row, "publication_all_tables")
-        and int(row.get("publication_table_count", 0)) == 1,
+        and int(row.get("publication_table_count", 0)) == 1
+        and int(row.get("publication_schema_count", 0)) == 0,
         "Configured publication is dedicated to exactly this source table",
         hint=(
-            "Use one publication per source table. Shared/all-table publications "
-            "expand WAL work and connector data exposure beyond the declared source."
+            "Use one explicit FOR TABLE publication per source table. Shared, "
+            "all-table, and FOR TABLES IN SCHEMA publications can dynamically "
+            "expand WAL work and data exposure beyond the declared source."
         ),
     )
     add(
@@ -1153,11 +1636,29 @@ def _report_from_row(
         "Publication emits DELETE operations",
         hint="Include delete in the publication publish option.",
     )
+    observed_identity = (
+        PostgresCDCObservedIdentity(
+            system_identifier=system_identifier,
+            timeline_id=timeline_id,
+            database_oid=database_oid,
+            table_oid=table_oid,
+            publication_oid=publication_oid,
+        )
+        if (
+            system_identifier is not None
+            and timeline_id is not None
+            and database_oid is not None
+            and table_oid is not None
+            and publication_oid is not None
+        )
+        else None
+    )
     return ReplicationValidationReport(
         source_table=config.normalized_source_table,
         publication=config.publication,
         server_version_num=server_version_num,
         wal_level=wal_level,
+        observed_identity=observed_identity,
         checks=tuple(checks),
     )
 
@@ -1168,15 +1669,28 @@ def validate_logical_replication(
     *,
     raise_on_error: bool = False,
 ) -> ReplicationValidationReport:
-    """Run one read-only catalog query validating CDC preconditions.
+    """Run read-only catalog queries validating CDC preconditions.
 
     ``connection`` may be a SQLAlchemy sync Engine/Connection or a PostgreSQL
     DB-API connection.  No DDL, grants, slot creation, or session mutation is
-    performed.
+    performed.  A privilege probe keeps inaccessible control functions out of
+    the physical-identity query; privilege changes between the two queries
+    still fail closed.
     """
 
     try:
-        row = _execute_readonly(connection, _validation_query(config))
+        access = _execute_readonly(connection, _control_function_access_query())
+        row = _execute_readonly(
+            connection,
+            _validation_query(
+                config,
+                can_read_control_system=_bool(access, "can_read_control_system"),
+                can_read_control_checkpoint=_bool(
+                    access,
+                    "can_read_control_checkpoint",
+                ),
+            ),
+        )
     except (TypeError, ReplicationValidationError):
         raise
     except Exception:
@@ -1202,7 +1716,21 @@ async def validate_logical_replication_async(
     """Async counterpart for SQLAlchemy async and asyncpg connections."""
 
     try:
-        row = await _execute_readonly_async(connection, _validation_query(config))
+        access = await _execute_readonly_async(
+            connection,
+            _control_function_access_query(),
+        )
+        row = await _execute_readonly_async(
+            connection,
+            _validation_query(
+                config,
+                can_read_control_system=_bool(access, "can_read_control_system"),
+                can_read_control_checkpoint=_bool(
+                    access,
+                    "can_read_control_checkpoint",
+                ),
+            ),
+        )
     except (TypeError, ReplicationValidationError):
         raise
     except Exception:
@@ -1490,6 +2018,7 @@ def generate_postgres_setup(
 
 __all__ = [
     "PostgresCDCConfig",
+    "PostgresCDCObservedIdentity",
     "PostgresCDCSourceIdentity",
     "PostgresConfigurationError",
     "PostgresSetupPlan",
@@ -1504,10 +2033,13 @@ __all__ = [
     "generate_postgres_state_store_setup",
     "generate_postgres_truncate_guard",
     "normalize_postgres_relation",
+    "postgres_cdc_pipeline_id",
     "postgres_cdc_source_identity",
+    "postgres_cdc_state_is_reset",
     "quote_postgres_identifier",
     "redact_connector_secrets",
     "redact_postgres_uri",
+    "reset_postgres_cdc_state",
     "validate_logical_replication",
     "validate_logical_replication_async",
 ]

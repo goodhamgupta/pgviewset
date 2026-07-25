@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, NoReturn
 
+import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from .controller import (
+    ControllerCompatibilityError,
+    ControllerDriftError,
+    ControllerOwnershipError,
+    DeploymentLedgerError,
+)
 from .errors import (
     BackendAuthenticationError,
     BackendError,
@@ -20,6 +27,7 @@ from .errors import (
     PipelineNotFoundError,
     QueryExecutionError,
 )
+from .inspection import DeploymentInspection
 from .models import PipelineState, PipelineStatus, QueryResult, SubscriptionBatch
 from .service import PGViewService, _PaginationInvariantError
 
@@ -30,7 +38,6 @@ class HealthResponse(BaseModel):
     ok: bool
     ready: bool
     pipeline: PipelineStatus
-    program_hash: str
 
 
 class ViewsResponse(BaseModel):
@@ -57,6 +64,22 @@ def _service_error(exc: Exception) -> HTTPException:
             detail={
                 "code": "PGVK_PIPELINE_UNAVAILABLE",
                 "message": "pgviewkit pipeline is unavailable",
+            },
+        )
+    if isinstance(
+        exc,
+        (
+            ControllerCompatibilityError,
+            ControllerDriftError,
+            ControllerOwnershipError,
+            DeploymentLedgerError,
+        ),
+    ):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "PGVK_DEPLOYMENT_UNAVAILABLE",
+                "message": "the exact pgviewkit deployment is unavailable",
             },
         )
     if isinstance(exc, BackendUnavailableError):
@@ -122,6 +145,19 @@ def _service_error(exc: Exception) -> HTTPException:
     )
 
 
+def _raise_service_error(exc: Exception) -> NoReturn:
+    """Raise a public HTTP error without retaining a secret-bearing cause."""
+
+    error = _service_error(exc).with_traceback(None)
+    try:
+        raise error from None
+    except HTTPException as public_error:
+        public_error.__cause__ = None
+        public_error.__context__ = None
+        public_error.__suppress_context__ = True
+        raise
+
+
 def _health(status: PipelineStatus, service: PGViewService) -> HealthResponse:
     ready = status.state in {PipelineState.RUNNING, PipelineState.PAUSED}
     ok = status.state not in {
@@ -134,7 +170,6 @@ def _health(status: PipelineStatus, service: PGViewService) -> HealthResponse:
         ok=ok,
         ready=ready,
         pipeline=status,
-        program_hash=service.program.program_hash,
     )
 
 
@@ -147,17 +182,30 @@ def create_router(
     service: PGViewService,
     *,
     prefix: str = "/pgviewkit",
+    inspection_provider: Callable[[], DeploymentInspection] | None = None,
 ) -> APIRouter:
-    """Create stateless routes. No route deploys or mutates a pipeline."""
+    """Create stateless routes. No route deploys or mutates a pipeline.
+
+    When supplied, ``inspection_provider`` adds a read-only, non-authoritative
+    deployment observation. It is executed in a bounded worker thread because
+    PostgreSQL and Feldera SDK inspection calls are synchronous.
+    """
+
+    unsafe_view_names = sorted(
+        name for name in service.view_names if name in {".", ".."} or "/" in name or "\\" in name
+    )
+    if unsafe_view_names:
+        raise ValueError("FastAPI-exposed view names must be unambiguous single path segments")
 
     router = APIRouter(prefix=prefix, tags=["pgviewkit"])
+    inspection_limiter = anyio.CapacityLimiter(4)
 
     @router.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse | JSONResponse:
         try:
             result = _health(await service.status(), service)
         except Exception as exc:
-            raise _service_error(exc) from exc
+            _raise_service_error(exc)
         if result.ok:
             return result
         return JSONResponse(status_code=503, content=result.model_dump(mode="json"))
@@ -167,7 +215,7 @@ def create_router(
         try:
             result = _health(await service.status(), service)
         except Exception as exc:
-            raise _service_error(exc) from exc
+            _raise_service_error(exc)
         if result.ready:
             return result
         return JSONResponse(status_code=503, content=result.model_dump(mode="json"))
@@ -178,6 +226,19 @@ def create_router(
             pipeline_name=service.program.name,
             views=tuple(sorted(service.view_names)),
         )
+
+    if inspection_provider is not None:
+
+        @router.get("/deployment", response_model=DeploymentInspection)
+        async def deployment() -> DeploymentInspection:
+            try:
+                return await anyio.to_thread.run_sync(
+                    inspection_provider,
+                    limiter=inspection_limiter,
+                    abandon_on_cancel=False,
+                )
+            except Exception as exc:
+                _raise_service_error(exc)
 
     @router.get("/views/{view_name}", response_model=QueryResult)
     async def snapshot(
@@ -194,7 +255,7 @@ def create_router(
         try:
             return await service.snapshot(view_name, limit=limit, cursor=cursor)
         except Exception as exc:
-            raise _service_error(exc) from exc
+            _raise_service_error(exc)
 
     @router.get("/views/{view_name}/events")
     async def events(
@@ -205,6 +266,10 @@ def create_router(
     ) -> StreamingResponse:
         if view_name not in service.view_names:
             raise HTTPException(status_code=404, detail=f"unknown view {view_name!r}")
+        try:
+            await service.preflight_subscription()
+        except Exception as exc:
+            _raise_service_error(exc)
 
         async def body() -> AsyncIterator[bytes]:
             try:

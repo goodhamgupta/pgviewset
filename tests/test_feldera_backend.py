@@ -13,7 +13,7 @@ import pytest
 
 import pgviewkit
 import pgviewkit.feldera_backend as adapter
-from pgviewkit.backend import Backend
+from pgviewkit.backend import Backend, BackendPipelineIdentity
 from pgviewkit.capabilities import (
     NATIVE_POSTGRES_CDC_PROBE_SQL,
     NativePostgresCdcCapability,
@@ -79,6 +79,14 @@ class _TimeoutError(Exception):
     pass
 
 
+class _RequestError(Exception):
+    pass
+
+
+class _RequestTimeoutError(_RequestError):
+    pass
+
+
 class _RuntimeConfig:
     @staticmethod
     def default() -> dict[str, object]:
@@ -86,7 +94,7 @@ class _RuntimeConfig:
 
     @staticmethod
     def from_dict(value: dict[str, object]) -> dict[str, object]:
-        return {"configured": value}
+        return dict(value)
 
 
 class _CompilationProfile:
@@ -123,12 +131,20 @@ class _Stream:
 
 @dataclass
 class _Pipeline:
+    id: str = "11111111-1111-4111-8111-111111111111"
+    version: int = 1
+    program_version: int = 1
     state: str = "STOPPED"
     program_state: str = "SUCCESS"
     error_details: Any = None
     rows: list[Any] = field(default_factory=lambda: [{"id": 1}, {"name": "second"}])
     query_error: Exception | None = None
     pipeline_tags: list[str] = field(default_factory=list)
+    program_code: str = ""
+    udf_rust: str = ""
+    udf_toml: str = ""
+    program_config: dict[str, Any] = field(default_factory=dict)
+    runtime_config: dict[str, Any] = field(default_factory=dict)
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     @classmethod
@@ -203,6 +219,7 @@ class _Client:
     get_config_calls: int = 0
     last_stream: _Stream | None = None
     last_builder: _Builder | None = None
+    put_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     stream_iteration_error: Exception | None = None
     stream_close_error: Exception | None = None
 
@@ -211,6 +228,36 @@ class _Client:
         if isinstance(self.config_response, Exception):
             raise self.config_response
         return self.config_response
+
+    @property
+    def http(self) -> _Client:
+        return self
+
+    def put(self, *, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        self.put_calls.append((path, body))
+        pipeline_name = path.removeprefix("/pipelines/")
+        pipeline = self.pipelines[pipeline_name]
+        pipeline.program_code = body["program_code"]
+        pipeline.udf_rust = body["udf_rust"]
+        pipeline.udf_toml = body["udf_toml"]
+        pipeline.program_config = dict(body["program_config"])
+        pipeline.runtime_config = dict(body["runtime_config"])
+        pipeline.pipeline_tags = list(body["tags"])
+        return {
+            "id": pipeline.id,
+            "version": pipeline.version,
+            "program_version": pipeline.program_version,
+        }
+
+    def _wait_for_compilation(
+        self,
+        name: str,
+        *,
+        expected_program_version: int,
+    ) -> _Pipeline:
+        pipeline = self.pipelines[name]
+        assert pipeline.program_version == expected_program_version
+        return pipeline
 
     def validate_program(self, sql: str) -> object:
         self.validation_calls.append(sql)
@@ -271,6 +318,8 @@ class _Builder:
         self.client = client
         self.name = name
         self.tags = list(tags)
+        self.compilation_profile = compilation_profile
+        self.runtime_config = runtime_config
         self.kwargs = {
             "sql": sql,
             "udf_rust": udf_rust,
@@ -282,19 +331,42 @@ class _Builder:
         }
         client.last_builder = self
 
-    def create_or_replace(self, *, wait: bool) -> None:
+    def _deployed_pipeline(self) -> _Pipeline:
+        runtime = self.kwargs["runtime_config"]
+        runtime_payload = dict(runtime) if isinstance(runtime, dict) else runtime.to_dict()
+        previous = self.client.pipelines.get(self.name)
+        return _Pipeline(
+            id=("11111111-1111-4111-8111-111111111111" if previous is None else previous.id),
+            version=1 if previous is None else previous.version + 1,
+            program_version=1 if previous is None else previous.program_version + 1,
+            pipeline_tags=self.tags,
+            program_code=str(self.kwargs["sql"]).strip(),
+            udf_rust=str(self.kwargs["udf_rust"]),
+            udf_toml=str(self.kwargs["udf_toml"]),
+            program_config={
+                "cache": True,
+                "profile": self.kwargs["compilation_profile"],
+                "runtime_version": None,
+                "use_platform_compiler": False,
+            },
+            runtime_config=runtime_payload,
+        )
+
+    def create_or_replace(self, *, wait: bool) -> _Pipeline:
         if self.create_error is not None:
             raise self.create_error
-        self.client.pipelines[self.name] = _Pipeline(pipeline_tags=self.tags)
+        self.client.pipelines[self.name] = self._deployed_pipeline()
         self.kwargs["wait"] = wait
+        return self.client.pipelines[self.name]
 
-    def create(self, *, wait: bool) -> None:
+    def create(self, *, wait: bool) -> _Pipeline:
         if self.create_error is not None:
             raise self.create_error
         if self.name in self.client.pipelines:
             raise _APIError("already exists", status_code=409)
-        self.client.pipelines[self.name] = _Pipeline(pipeline_tags=self.tags)
+        self.client.pipelines[self.name] = self._deployed_pipeline()
         self.kwargs["wait"] = wait
+        return self.client.pipelines[self.name]
 
 
 def _bindings(*, client_type: type[Any] = _Client) -> adapter._SDKBindings:
@@ -307,6 +379,8 @@ def _bindings(*, client_type: type[Any] = _Client) -> adapter._SDKBindings:
         api_error_type=_APIError,
         communication_error_type=_CommunicationError,
         timeout_error_type=_TimeoutError,
+        request_error_type=_RequestError,
+        request_timeout_error_type=_RequestTimeoutError,
         version="0.324.0",
     )
 
@@ -498,12 +572,18 @@ def test_deploy_passes_typed_configuration_and_reports_create_or_replace() -> No
     client = _Client()
     backend = _backend(client=client)
     program = _program(runtime_config={"workers": 2})
+    deployment_identity = "d" * 64
 
-    created = backend.deploy(program, replace=True, wait=False)
+    created = backend.deploy(
+        program,
+        deployment_identity=deployment_identity,
+        replace=True,
+        wait=False,
+    )
 
     assert created.replaced is False
     assert created.status.state is PipelineState.STOPPED
-    assert created.program_hash == program.program_hash
+    assert created.deployment_identity == deployment_identity
     assert client.last_builder is not None
     assert client.last_builder.kwargs == {
         "sql": program.sql,
@@ -511,45 +591,243 @@ def test_deploy_passes_typed_configuration_and_reports_create_or_replace() -> No
         "udf_toml": "",
         "description": "order totals",
         "tags": [
-            f"pgviewkit.ph1.{program.program_hash[:32]}",
-            f"pgviewkit.ph2.{program.program_hash[32:]}",
+            f"pgviewkit.di1.{deployment_identity[:32]}",
+            f"pgviewkit.di2.{deployment_identity[32:]}",
         ],
         "compilation_profile": "optimized",
-        "runtime_config": {"configured": {"workers": 2}},
+        "runtime_config": adapter._normalized_runtime_config_0_324({"workers": 2}),
         "wait": False,
     }
 
-    replaced = backend.deploy(program, replace=True)
+    replaced = backend.deploy(
+        program,
+        deployment_identity=deployment_identity,
+        replace=True,
+    )
     assert replaced.replaced is True
-    assert backend.deployed_program_hash("orders") == program.program_hash
+    assert backend.deployed_program_identity("orders") == deployment_identity
+    assert backend.deployed_program_matches("orders", program) is True
+
+    # Tags are replayable metadata.  An out-of-band SQL patch that preserves
+    # both identity tags must not pass live executable-content verification.
+    client.pipelines["orders"].program_code = "CREATE MATERIALIZED VIEW totals AS SELECT 2"
+    assert backend.deployed_program_identity("orders") == deployment_identity
+    assert backend.deployed_program_matches("orders", program) is False
 
 
-def test_deployed_program_hash_requires_one_exact_valid_tag() -> None:
+def test_causal_put_retains_explicit_runtime_nulls_dropped_by_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DroppingSDKRuntimeConfig:
+        def __init__(self, value: dict[str, object]) -> None:
+            self.value = value
+
+        def to_dict(self) -> dict[str, object]:
+            return {key: item for key, item in self.value.items() if item is not None}
+
+    monkeypatch.setattr(
+        _RuntimeConfig,
+        "from_dict",
+        staticmethod(lambda value: DroppingSDKRuntimeConfig(dict(value))),
+    )
+    client = _Client()
+    backend = _backend(client=client)
+    program = _program(
+        runtime_config={
+            "storage": False,
+            "clock_resolution_usecs": None,
+        }
+    )
+
+    backend.deploy(
+        program,
+        deployment_identity="d" * 64,
+        wait=False,
+    )
+
+    causal_runtime = client.put_calls[-1][1]["runtime_config"]
+    assert "storage" in causal_runtime
+    assert causal_runtime["storage"] is None
+    assert "clock_resolution_usecs" in causal_runtime
+    assert causal_runtime["clock_resolution_usecs"] is None
+    assert backend.deployed_program_matches(program.name, program) is True
+
+
+def test_deployed_program_identity_requires_one_exact_valid_tag() -> None:
     digest = "a" * 64
     pipeline = _Pipeline(
         pipeline_tags=[
             "unrelated",
-            f"pgviewkit.ph1.{digest[:32]}|00ff00",
-            f"pgviewkit.ph2.{digest[32:]}|0000ff",
+            f"pgviewkit.di1.{digest[:32]}|00ff00",
+            f"pgviewkit.di2.{digest[32:]}|0000ff",
         ]
     )
     backend = _backend(client=_Client(pipelines={"orders": pipeline}))
 
-    assert backend.deployed_program_hash("orders") == digest
+    assert backend.deployed_program_identity("orders") == digest
     pipeline.pipeline_tags = []
-    assert backend.deployed_program_hash("orders") is None
+    assert backend.deployed_program_identity("orders") is None
+    pipeline.pipeline_tags = [
+        f"pgviewkit.di1.{digest[:32]}",
+        f"pgviewkit.di1.{'b' * 32}",
+        f"pgviewkit.di2.{digest[32:]}",
+    ]
+    assert backend.deployed_program_identity("orders") is None
+    pipeline.pipeline_tags = [
+        f"pgviewkit.di1.{digest[:32]}",
+        "pgviewkit.di2.not-a-digest",
+    ]
+    assert backend.deployed_program_identity("orders") is None
     pipeline.pipeline_tags = [
         f"pgviewkit.ph1.{digest[:32]}",
-        f"pgviewkit.ph1.{'b' * 32}",
         f"pgviewkit.ph2.{digest[32:]}",
     ]
-    assert backend.deployed_program_hash("orders") is None
-    pipeline.pipeline_tags = [
-        f"pgviewkit.ph1.{digest[:32]}",
-        "pgviewkit.ph2.not-a-digest",
-    ]
-    assert backend.deployed_program_hash("orders") is None
-    assert backend.deployed_program_hash("missing") is None
+    assert backend.deployed_program_identity("orders") is None
+    assert backend.deployed_program_identity("missing") is None
+
+
+def test_deployed_pipeline_identity_is_one_raw_physical_version_read() -> None:
+    pipeline = _Pipeline(
+        id="01983f1e-7b2a-7c4d-8e9f-0123456789ab",
+        version=17,
+    )
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+
+    assert backend.deployed_pipeline_identity("orders") == BackendPipelineIdentity(
+        "01983f1e-7b2a-7c4d-8e9f-0123456789ab",
+        17,
+    )
+    assert backend.deployed_pipeline_identity("missing") is None
+
+
+def test_deployed_program_content_verification_covers_every_executable_input() -> None:
+    client = _Client()
+    backend = _backend(client=client)
+    program = _program(runtime_config={"workers": 2})
+    backend.deploy(program, deployment_identity="a" * 64)
+    pipeline = client.pipelines["orders"]
+
+    mutations = (
+        ("program_code", "SELECT 2"),
+        ("udf_rust", "fn changed() {}"),
+        ("udf_toml", "[dependencies]\nchanged = '1'"),
+        ("program_config", {"profile": "dev"}),
+        ("runtime_config", {"workers": 3}),
+    )
+    for attribute, value in mutations:
+        original = getattr(pipeline, attribute)
+        setattr(pipeline, attribute, value)
+        assert backend.deployed_program_matches("orders", program) is False
+        setattr(pipeline, attribute, original)
+
+    pipeline.runtime_config = {
+        **pipeline.runtime_config,
+        "server_expanded_default": True,
+    }
+    assert backend.deployed_program_matches("orders", program) is False
+    pipeline.runtime_config = adapter._normalized_runtime_config_0_324({"workers": 2})
+    pipeline.runtime_config["dev_tweaks"] = {"now_http_driven": True}
+    assert backend.deployed_program_matches("orders", program) is False
+    pipeline.runtime_config["dev_tweaks"] = {}
+    pipeline.program_config["cache"] = False
+    assert backend.deployed_program_matches("orders", program) is False
+    pipeline.program_config["cache"] = True
+    assert backend.deployed_program_matches("different", program) is False
+
+
+@pytest.mark.parametrize(
+    ("authored", "expected"),
+    [
+        (
+            {"fault_tolerance": None},
+            {"model": "none", "checkpoint_interval_secs": 60},
+        ),
+        (
+            {"fault_tolerance": "initial_state"},
+            {"model": "exactly_once", "checkpoint_interval_secs": 60},
+        ),
+        (
+            {"fault_tolerance": "latest_checkpoint"},
+            {"model": "exactly_once", "checkpoint_interval_secs": 60},
+        ),
+        (
+            {"fault_tolerance": {"model": None}},
+            {"model": "none", "checkpoint_interval_secs": 60},
+        ),
+        (
+            {"fault_tolerance": {"model": "NoNe"}},
+            {"model": "none", "checkpoint_interval_secs": 60},
+        ),
+    ],
+)
+def test_pinned_runtime_normalization_matches_fault_tolerance_serde(
+    authored: dict[str, object],
+    expected: dict[str, object],
+) -> None:
+    normalized = adapter._normalized_runtime_config_0_324(authored)
+
+    assert normalized["fault_tolerance"] == expected
+
+
+def test_pinned_runtime_normalization_matches_dev_tweak_option_serde() -> None:
+    normalized = adapter._normalized_runtime_config_0_324(
+        {
+            "dev_tweaks": {
+                "fetch_join": None,
+                "now_http_driven": True,
+                "now_offset": "2026-07-25T23:30:00.123456789+08:00",
+                "future_custom_tweak": None,
+            }
+        }
+    )
+
+    assert normalized["dev_tweaks"] == {
+        "now_http_driven": True,
+        "now_offset": "2026-07-25T15:30:00.123456789Z",
+        "future_custom_tweak": None,
+    }
+
+
+def test_pinned_runtime_normalization_canonicalizes_checkpoint_uuid() -> None:
+    normalized = adapter._normalized_runtime_config_0_324(
+        {
+            "storage": {
+                "backend": {
+                    "name": "file",
+                    "config": {
+                        "sync": {
+                            "bucket": "checkpoints",
+                            "start_from_checkpoint": ("01983F1E-7B2A-7C4D-8E9F-0123456789AB"),
+                        }
+                    },
+                }
+            }
+        }
+    )
+
+    assert (
+        normalized["storage"]["backend"]["config"]["sync"]["start_from_checkpoint"]
+        == "01983f1e-7b2a-7c4d-8e9f-0123456789ab"
+    )
+
+
+@pytest.mark.parametrize(
+    "deployment_identity",
+    ["", "A" * 64, "a" * 63, "g" * 64],
+)
+def test_deploy_rejects_noncanonical_deployment_identity(
+    deployment_identity: str,
+) -> None:
+    client = _Client()
+    backend = _backend(client=client)
+
+    with pytest.raises(ValueError, match="lowercase 64-hex"):
+        backend.deploy(
+            _program(),
+            deployment_identity=deployment_identity,
+        )
+
+    assert client.last_builder is None
 
 
 def test_deploy_translates_compiler_diagnostics_and_conflicts() -> None:
@@ -562,14 +840,18 @@ def test_deploy_translates_compiler_diagnostics_and_conflicts() -> None:
     )
 
     with pytest.raises(CompilationError) as raised:
-        backend.deploy(_program())
+        backend.deploy(_program(), deployment_identity="d" * 64)
     assert raised.value.pipeline_name == "orders"
     assert raised.value.diagnostics == ({"line": 1, "message": "syntax"},)
 
     _Builder.create_error = None
     client.pipelines["orders"] = _Pipeline()
     with pytest.raises(PipelineConflictError) as conflict:
-        backend.deploy(_program(), replace=False)
+        backend.deploy(
+            _program(),
+            deployment_identity="d" * 64,
+            replace=False,
+        )
     assert conflict.value.status_code == 409
 
 
@@ -600,6 +882,57 @@ def test_lifecycle_delete_and_missing_pipeline_contract() -> None:
     assert backend.delete("missing", missing_ok=True).existed is False
     with pytest.raises(PipelineNotFoundError):
         backend.start("missing")
+
+
+@pytest.mark.parametrize(
+    ("operation", "initial_state", "target_state", "method_name"),
+    [
+        ("start", "STOPPED", "RUNNING", "start"),
+        ("start_paused", "STOPPED", "PAUSED", "start_paused"),
+        ("resume", "PAUSED", "RUNNING", "resume"),
+        ("pause", "RUNNING", "PAUSED", "pause"),
+        ("shutdown", "RUNNING", "STOPPED", "stop"),
+    ],
+)
+def test_lifecycle_retry_reconciles_server_success_after_client_failure(
+    operation: str,
+    initial_state: str,
+    target_state: str,
+    method_name: str,
+) -> None:
+    pipeline = _Pipeline(state=initial_state)
+    client = _Client(pipelines={"orders": pipeline})
+    backend = _backend(client=client)
+    method_calls = 0
+
+    def uncertain_method(**kwargs: Any) -> None:
+        nonlocal method_calls
+        method_calls += 1
+        pipeline.calls.append((method_name, kwargs))
+        pipeline.state = target_state
+        raise _CommunicationError("response lost after server mutation")
+
+    setattr(pipeline, method_name, uncertain_method)
+
+    def invoke() -> Any:
+        if operation == "start":
+            return backend.start("orders")
+        if operation == "start_paused":
+            return backend.start("orders", paused=True)
+        if operation == "resume":
+            return backend.resume("orders")
+        if operation == "pause":
+            return backend.pause("orders")
+        return backend.shutdown("orders", force=True)
+
+    with pytest.raises(BackendUnavailableError):
+        invoke()
+
+    retried = invoke()
+    assert retried.previous_state is PipelineState(target_state.casefold())
+    assert retried.state is PipelineState(target_state.casefold())
+    assert retried.changed is False
+    assert method_calls == 1
 
 
 def test_lifecycle_translates_enterprise_only_operation_as_unsupported_capability() -> None:
@@ -750,11 +1083,12 @@ def test_v1_backend_surface_does_not_expose_direct_ingress() -> None:
 
 def test_subscription_forwards_backpressure_and_marks_unknown_snapshot_boundary() -> None:
     client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
         chunks=[
             [],
             [{"insert": {"id": 1}}, {"delete": {"id": 2}}],
             {"update": {"id": 3}},
-        ]
+        ],
     )
     backend = _backend(client=client)
 
@@ -808,7 +1142,12 @@ def test_subscription_forwards_backpressure_and_marks_unknown_snapshot_boundary(
     ],
 )
 def test_subscription_rejects_malformed_change_envelopes(chunk: Any) -> None:
-    backend = _backend(client=_Client(chunks=[chunk]))
+    backend = _backend(
+        client=_Client(
+            pipelines={"orders": _Pipeline(state="RUNNING")},
+            chunks=[chunk],
+        )
+    )
     with pytest.raises(SubscriptionError) as raised:
         list(backend.subscribe("orders", "totals"))
     assert "'id'" not in repr(raised.value.details)
@@ -840,7 +1179,12 @@ def test_malformed_subscription_errors_only_contain_structural_summaries() -> No
     )
 
     for chunk, expected_details in malformed_chunks:
-        backend = _backend(client=_Client(chunks=[chunk]))
+        backend = _backend(
+            client=_Client(
+                pipelines={"orders": _Pipeline(state="RUNNING")},
+                chunks=[chunk],
+            )
+        )
         with pytest.raises(SubscriptionError) as raised:
             list(backend.subscribe("orders", "totals"))
         assert raised.value.details == expected_details
@@ -857,6 +1201,7 @@ def test_malformed_subscription_errors_only_contain_structural_summaries() -> No
 
 def test_subscription_close_failure_never_masks_an_earlier_stream_error() -> None:
     client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
         stream_iteration_error=_APIError("stream failed", status_code=422),
         stream_close_error=_CommunicationError("close also failed"),
     )
@@ -865,6 +1210,54 @@ def test_subscription_close_failure_never_masks_an_earlier_stream_error() -> Non
     with pytest.raises(SubscriptionError) as raised:
         list(backend.subscribe("orders", "totals"))
     assert raised.value.status_code == 422
+    assert client.last_stream is not None
+    assert client.last_stream.closed is True
+
+
+def test_unexpected_subscription_eof_requires_resynchronization() -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[{"insert": {"id": 1}}],
+    )
+    backend = _backend(client=client)
+
+    batches = list(backend.subscribe("orders", "totals", backpressure=True))
+
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.DATA,
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+    ]
+    assert batches[-1].sequence == 1
+    assert batches[-1].lossless is False
+
+
+@pytest.mark.parametrize(
+    "transport_error",
+    [
+        _CommunicationError("connection reset"),
+        _TimeoutError("read timeout"),
+        _RequestError("chunked response truncated"),
+        _RequestTimeoutError("socket read timeout"),
+    ],
+)
+def test_subscription_transport_failure_requires_resynchronization(
+    transport_error: Exception,
+) -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[{"insert": {"id": 1}}],
+        stream_iteration_error=transport_error,
+    )
+    backend = _backend(client=client)
+
+    batches = list(backend.subscribe("orders", "totals", backpressure=True))
+
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.DATA,
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+    ]
+    assert batches[-1].sequence == 1
+    assert batches[-1].lossless is False
     assert client.last_stream is not None
     assert client.last_stream.closed is True
 
@@ -897,11 +1290,26 @@ def test_subscription_validates_bounds_and_sdk_capabilities() -> None:
 
 
 def test_listener_failures_become_subscription_errors() -> None:
-    client = _Client(listen_error=_APIError("bad relation", status_code=422))
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        listen_error=_APIError("bad relation", status_code=422),
+    )
     backend = _backend(client=client)
     with pytest.raises(SubscriptionError) as raised:
         backend.subscribe("orders", "missing")
     assert raised.value.operation == "subscribe"
+
+
+@pytest.mark.parametrize("state", ["STOPPED", "PAUSED", "INITIALIZING"])
+def test_subscription_requires_running_pipeline_before_opening_listener(state: str) -> None:
+    client = _Client(pipelines={"orders": _Pipeline(state=state)})
+    backend = _backend(client=client)
+
+    with pytest.raises(InvalidPipelineStateError, match="must be running") as raised:
+        backend.subscribe("orders", "totals")
+
+    assert raised.value.details == {"state": state.casefold()}
+    assert client.listener_calls == []
 
 
 def test_client_constructor_uses_tested_0324_requests_verify_spelling(
@@ -949,6 +1357,63 @@ def test_client_constructor_uses_tested_0324_requests_verify_spelling(
         "timeout": 10,
         "connection_timeout": 2,
         "requests_verify": "/certs/ca.pem",
+    }
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value"),
+    [
+        ("timeout", None),
+        ("timeout", 0),
+        ("timeout", float("inf")),
+        ("connection_timeout", None),
+        ("connection_timeout", -1),
+        ("connection_timeout", float("nan")),
+    ],
+)
+def test_client_constructor_rejects_unbounded_network_timeouts(
+    keyword: str,
+    value: Any,
+) -> None:
+    with pytest.raises(ValueError, match="positive finite"):
+        _backend(**{keyword: value})
+
+
+def test_client_constructor_has_finite_network_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ConstructedClient(_Client):
+        last_kwargs: dict[str, Any] | None = None
+
+        def __init__(
+            self,
+            *,
+            url: str,
+            api_key: str | None = None,
+            timeout: float | None = None,
+            connection_timeout: float | None = None,
+        ) -> None:
+            super().__init__()
+            type(self).last_kwargs = {
+                "url": url,
+                "api_key": api_key,
+                "timeout": timeout,
+                "connection_timeout": connection_timeout,
+            }
+
+    monkeypatch.setattr(
+        adapter,
+        "_load_sdk_bindings",
+        lambda: _bindings(client_type=_ConstructedClient),
+    )
+
+    _backend("https://feldera.example")
+
+    assert _ConstructedClient.last_kwargs == {
+        "url": "https://feldera.example",
+        "api_key": None,
+        "timeout": 30.0,
+        "connection_timeout": 10.0,
     }
 
 

@@ -17,14 +17,17 @@ from pgviewkit.postgres import (
     generate_postgres_state_store_setup,
     generate_postgres_truncate_guard,
     normalize_postgres_relation,
+    postgres_cdc_pipeline_id,
+    postgres_cdc_state_is_reset,
     quote_postgres_identifier,
     redact_connector_secrets,
     redact_postgres_uri,
+    reset_postgres_cdc_state,
     validate_logical_replication,
     validate_logical_replication_async,
 )
 
-URI = "postgresql://cdc:supersëcret@db.internal:5433/chinook?sslmode=require"
+URI = "postgresql://cdc:supersecret@db.internal:5433/chinook"
 
 
 def _config(**overrides: object) -> PostgresCDCConfig:
@@ -41,6 +44,13 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
     values: dict[str, object] = {
         "session_user_matches": True,
         "session_database_matches": True,
+        "can_read_control_system": True,
+        "can_read_control_checkpoint": True,
+        "system_identifier": 7_203_817_239_100_000_001,
+        "timeline_id": 1,
+        "database_oid": 16_384,
+        "source_table_oid": 16_385,
+        "publication_oid": 16_386,
         "server_version_num": 170005,
         "wal_level": "logical",
         "max_replication_slots": 10,
@@ -62,6 +72,7 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
         "publication_includes_all_columns": True,
         "publication_all_tables": False,
         "publication_table_count": 1,
+        "publication_schema_count": 0,
         "publishes_insert": True,
         "publishes_update": True,
         "publishes_delete": True,
@@ -315,7 +326,7 @@ def test_secret_redaction_is_bounded_and_cycle_safe_on_exception_payloads() -> N
     assert redact_connector_secrets(_BrokenDeepCopy()) == ("<redacted-unrepresentable-value>")
 
 
-def test_preflight_runs_one_read_only_catalog_query_and_returns_secret_free_report() -> None:
+def test_preflight_runs_read_only_catalog_queries_and_returns_secret_free_report() -> None:
     connection = _Connection(_healthy_row())
     config = _config()
 
@@ -326,7 +337,15 @@ def test_preflight_runs_one_read_only_catalog_query_and_returns_secret_free_repo
     assert report.warnings == ()
     assert report.source_table == 'public."Invoice"'
     assert report.publication == "chinook_publication"
-    assert tuple(check.code for check in report.checks[17:]) == (
+    assert report.observed_identity is not None
+    assert report.observed_identity.as_dict() == {
+        "system_identifier": 7_203_817_239_100_000_001,
+        "timeline_id": 1,
+        "database_oid": 16_384,
+        "table_oid": 16_385,
+        "publication_oid": 16_386,
+    }
+    assert tuple(check.code for check in report.checks[-8:]) == (
         "publication_exists",
         "publication_has_table",
         "publication_no_row_filter",
@@ -336,9 +355,13 @@ def test_preflight_runs_one_read_only_catalog_query_and_returns_secret_free_repo
         "publication_update",
         "publication_delete",
     )
-    assert len(connection.statements) == 1
-    sql = connection.statements[0]
+    assert len(connection.statements) == 2
+    sql = "\n".join(connection.statements)
     assert "pg_catalog.pg_replication_slots" in sql
+    assert "pg_catalog.pg_control_system()" in sql
+    assert "pg_catalog.pg_control_checkpoint()" in sql
+    assert "pg_catalog.pg_publication_namespace" in sql
+    assert "pg_catalog.pg_depend" in sql
     assert "state_store_ddl_ready" in sql
     assert "pg_has_role" in sql
     assert "'USAGE, CREATE'" not in sql
@@ -391,6 +414,39 @@ def test_preflight_distinguishes_hard_failures_from_capacity_warnings() -> None:
     assert raised.value.report is failed
 
 
+@pytest.mark.parametrize(
+    ("row_override", "expected_code"),
+    [
+        (
+            {"can_read_control_system": False, "system_identifier": None},
+            "control_system_identity",
+        ),
+        (
+            {"can_read_control_checkpoint": False, "timeline_id": None},
+            "control_checkpoint_identity",
+        ),
+        ({"database_oid": None}, "database_oid_identity"),
+        ({"source_table_oid": None}, "source_table_oid_identity"),
+        ({"publication_oid": None}, "publication_oid_identity"),
+    ],
+)
+def test_preflight_fails_closed_when_physical_identity_is_not_observable(
+    row_override: dict[str, object],
+    expected_code: str,
+) -> None:
+    report = validate_logical_replication(
+        _Connection(_healthy_row(**row_override)),
+        _config(),
+    )
+
+    assert report.ok is False
+    assert report.observed_identity is None
+    check = next(item for item in report.errors if item.code == expected_code)
+    assert check.hint is not None
+    if expected_code.startswith("control_"):
+        assert "grant execute on function pg_catalog.pg_control_" in check.hint.casefold()
+
+
 def test_preflight_fails_when_connector_state_store_cannot_be_created_or_migrated() -> None:
     report = validate_logical_replication(
         _Connection(_healthy_row(state_store_ddl_ready=False)),
@@ -413,6 +469,10 @@ def test_preflight_fails_when_connector_state_store_cannot_be_created_or_migrate
         (
             {"publication_includes_all_columns": False},
             "publication_all_columns",
+        ),
+        (
+            {"publication_schema_count": 1},
+            "publication_is_dedicated",
         ),
     ],
 )
@@ -462,6 +522,15 @@ def test_preflight_redacts_driver_failures_and_can_raise_automatically() -> None
     with pytest.raises(ReplicationPreconditionError):
         validate_logical_replication(connection, _config(), raise_on_error=True)
 
+    inaccessible = _Connection(
+        error=RuntimeError(f"permission denied for function pg_control_system while using {URI}")
+    )
+    with pytest.raises(ReplicationValidationError, match="details redacted") as denied:
+        validate_logical_replication(inaccessible, _config())
+    assert URI not in str(denied.value)
+    assert denied.value.__cause__ is None
+    assert denied.value.__context__ is None
+
 
 @pytest.mark.asyncio
 async def test_async_preflight_has_the_same_contract() -> None:
@@ -474,8 +543,8 @@ async def test_async_preflight_has_the_same_contract() -> None:
     )
 
     assert report.ok is True
-    assert len(connection.statements) == 1
-    assert URI not in connection.statements[0]
+    assert len(connection.statements) == 2
+    assert all(URI not in statement for statement in connection.statements)
 
 
 def test_setup_generation_is_reviewable_idempotent_sql_and_never_contains_credentials() -> None:
@@ -543,43 +612,474 @@ def test_optional_truncate_guard_uses_a_table_trigger_and_is_secret_free() -> No
 @pytest.mark.parametrize(
     "uri",
     [
+        "postgresql://cdc@db/app?sslmode=require",
         "postgresql://cdc@db/app?host=",
         "postgresql://cdc@db/app?host=a&host=b",
         "postgresql://cdc@db/app?dbname=",
         "postgresql://cdc@db/app?port=abc",
         "postgresql://cdc@db/app?port=0",
         "postgresql://cdc@db/app?port=65536",
+        "postgresql://cdc@db/app?application_name=pgviewkit",
     ],
 )
-def test_uri_query_parameters_are_unambiguous_and_bounded(uri: str) -> None:
-    with pytest.raises(PostgresConfigurationError):
+def test_uri_query_parameters_are_rejected_because_the_pinned_connector_ignores_them(
+    uri: str,
+) -> None:
+    with pytest.raises(PostgresConfigurationError, match="query parameters are unsupported"):
         _config(uri=uri)
 
 
-def test_uri_identity_is_percent_decoded_and_conflicting_overrides_are_rejected() -> None:
-    config = _config(
-        uri=("postgresql://cdc%2Breader@db/chinook%20test?user=cdc%2Breader&dbname=chinook%20test")
-    )
-    assert config.expected_user == "cdc+reader"
-    assert config.expected_database == "chinook test"
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "postgresql://cdc%2Breader@db/chinook",
+        "postgresql://cdc:pass%40word@db/chinook",
+        "postgresql://cdc@db/chinook%20test",
+        "postgresql://cdc@DB/chinook",
+        "postgresql://cdc@[::1]/chinook",
+        "postgresql://cdc@db:05432/chinook",
+        "postgresql://cdc@db/.",
+        "postgresql://cdc@db/..",
+        "postgresql://cdc@127.1/chinook",
+        "postgresql://cdc@0177.0.0.1/chinook",
+        "postgresql://cdc@2130706433/chinook",
+        "postgresql://cdc@db.1/chinook",
+    ],
+)
+def test_uri_rejects_forms_without_cross_language_canonical_identity(uri: str) -> None:
+    with pytest.raises(PostgresConfigurationError, match=r"canonical|unescaped"):
+        _config(uri=uri)
 
-    with pytest.raises(PostgresConfigurationError, match=r"user.*conflicts"):
-        _config(uri="postgresql://cdc@db/chinook?user=admin")
-    with pytest.raises(PostgresConfigurationError, match=r"dbname.*conflicts"):
-        _config(uri="postgresql://cdc@db/chinook?dbname=other")
 
-
-def test_unix_socket_uri_and_optional_tls_fields_are_validated() -> None:
-    socket_config = _config(uri="postgresql://cdc@/chinook?host=/var/run/postgresql")
-    assert "host=/var/run/postgresql" in socket_config.transport_config()["uri"]
-    assert "name" not in build_postgres_cdc_connector(socket_config)
-
+def test_network_host_and_optional_tls_fields_are_validated() -> None:
+    with pytest.raises(PostgresConfigurationError, match="include a host"):
+        _config(uri="postgresql://cdc@/chinook")
     with pytest.raises(PostgresConfigurationError, match="ssl_ca_pem"):
         _config(ssl_ca_pem=" ")
     with pytest.raises(PostgresConfigurationError, match="ssl_ca_location"):
         _config(ssl_ca_location="")
     with pytest.raises(PostgresConfigurationError, match="63-byte"):
         _config(publication="p" * 64)
+
+    config = _config(ssl_ca_pem="certificate", ssl_ca_location="/certs/root.pem")
+    assert config.transport_config()["ssl_ca_pem"] == "certificate"
+    assert config.transport_config()["ssl_ca_location"] == "/certs/root.pem"
+    assert "name" not in build_postgres_cdc_connector(config)
+
+
+class _ScalarResult:
+    def __init__(self, value: object = None):
+        self.value = value
+
+    def scalar_one(self) -> object:
+        return self.value
+
+
+class _StateTransaction:
+    def __init__(self, connection: _StateConnection):
+        self.connection = connection
+        self.rows_before = {relation: dict(rows) for relation, rows in connection.rows.items()}
+        self.slots_before = dict(connection.slots)
+        self.committed = False
+        self.rolled_back = False
+
+    def commit(self) -> None:
+        self.committed = True
+
+    def rollback(self) -> None:
+        self.connection.rows = {relation: dict(rows) for relation, rows in self.rows_before.items()}
+        # PostgreSQL replication-slot deletion is non-transactional: ROLLBACK
+        # restores ETL rows but not slots already dropped in this transaction.
+        self.rolled_back = True
+
+
+class _StateConnection:
+    def __init__(
+        self,
+        *,
+        present_relations: set[str] | None = None,
+        rows: dict[str, dict[int, int]] | None = None,
+        slots: dict[str, bool] | None = None,
+        fail_on_sql: str | None = None,
+        ignore_delete_for: str | None = None,
+    ) -> None:
+        self.present_relations = (
+            set(postgres_module._ETL_STATE_RELATIONS)
+            if present_relations is None
+            else set(present_relations)
+        )
+        self.rows = {
+            relation: dict(relation_rows) for relation, relation_rows in (rows or {}).items()
+        }
+        self.slots = dict(slots or {})
+        self.fail_on_sql = fail_on_sql
+        self.ignore_delete_for = ignore_delete_for
+        self.executions: list[tuple[str, dict[str, object]]] = []
+        self.transactions: list[_StateTransaction] = []
+
+    def begin(self) -> _StateTransaction:
+        transaction = _StateTransaction(self)
+        self.transactions.append(transaction)
+        return transaction
+
+    @staticmethod
+    def _slot_prefix(escaped_pattern: object) -> str:
+        pattern = str(escaped_pattern)
+        assert pattern.endswith("%")
+        return (
+            pattern[:-1]
+            .replace("\\\\", "\x00")
+            .replace("\\_", "_")
+            .replace("\\%", "%")
+            .replace("\x00", "\\")
+        )
+
+    def _matching_slots(self, parameters: dict[str, object]) -> set[str]:
+        apply_slot = str(parameters["apply_slot"])
+        table_sync_prefix = self._slot_prefix(parameters["table_sync_pattern"])
+        return {
+            slot_name
+            for slot_name in self.slots
+            if slot_name == apply_slot or slot_name.startswith(table_sync_prefix)
+        }
+
+    def execute(
+        self,
+        statement: object,
+        parameters: dict[str, object] | None = None,
+    ) -> _ScalarResult:
+        sql = str(statement)
+        bound = dict(parameters or {})
+        self.executions.append((sql, bound))
+        if self.fail_on_sql is not None and self.fail_on_sql in sql:
+            raise RuntimeError("synthetic database failure with password=not-leaked")
+
+        if "to_regclass" in sql:
+            return _ScalarResult(str(bound["relation"]) in self.present_relations)
+        if "pg_advisory_xact_lock" in sql:
+            return _ScalarResult(None)
+        if "pg_drop_replication_slot" in sql:
+            for slot_name in self._matching_slots(bound):
+                self.slots.pop(slot_name)
+            return _ScalarResult(None)
+        if "pg_catalog.pg_replication_slots" in sql:
+            matching = self._matching_slots(bound)
+            if "AND active" in sql:
+                matching = {slot_name for slot_name in matching if self.slots[slot_name]}
+            return _ScalarResult(len(matching))
+
+        for relation in postgres_module._ETL_STATE_RELATIONS:
+            if f"FROM {relation}" not in sql:
+                continue
+            pipeline_id = int(bound["pipeline_id"])
+            if sql.startswith("DELETE"):
+                if relation != self.ignore_delete_for:
+                    self.rows.setdefault(relation, {}).pop(pipeline_id, None)
+                return _ScalarResult(None)
+            return _ScalarResult(self.rows.get(relation, {}).get(pipeline_id, 0))
+        raise AssertionError(f"unexpected state-store SQL: {sql}")
+
+
+class _StateConnectionContext:
+    def __init__(self, connection: _StateConnection):
+        self.connection = connection
+
+    def __enter__(self) -> _StateConnection:
+        return self.connection
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+class _StateEngine:
+    def __init__(self, connection: _StateConnection):
+        self.connection = connection
+        self.connect_count = 0
+
+    def connect(self) -> _StateConnectionContext:
+        self.connect_count += 1
+        return _StateConnectionContext(self.connection)
+
+
+def _signed_test_pipeline_id(config: PostgresCDCConfig) -> int:
+    pipeline_id = postgres_cdc_pipeline_id(config)
+    return pipeline_id if pipeline_id < 1 << 63 else pipeline_id - (1 << 64)
+
+
+def _state_rows(
+    pipeline_ids: list[int],
+    *,
+    count: int = 1,
+) -> dict[str, dict[int, int]]:
+    return {
+        relation: dict.fromkeys(pipeline_ids, count)
+        for relation in postgres_module._ETL_STATE_RELATIONS
+    }
+
+
+def test_postgres_cdc_pipeline_id_matches_the_pinned_feldera_identity() -> None:
+    config = _config()
+
+    assert postgres_cdc_pipeline_id(config) == 13_406_054_229_111_921_695
+    assert _signed_test_pipeline_id(config) == -5_040_689_844_597_629_921
+    assert postgres_cdc_pipeline_id(
+        _config(uri="postgresql://other:new-password@db.internal:5433/chinook")
+    ) == postgres_cdc_pipeline_id(config)
+    assert postgres_cdc_pipeline_id(
+        _config(uri="postgresql://cdc@db.internal/chinook")
+    ) == postgres_cdc_pipeline_id(_config(uri="postgresql://cdc@db.internal:5432/chinook"))
+
+    changed_configs = (
+        _config(uri="postgresql://cdc@other.internal:5433/chinook"),
+        _config(uri="postgresql://cdc@db.internal:5432/chinook"),
+        _config(uri="postgresql://cdc@db.internal:5433/other"),
+        _config(publication="other_publication"),
+        _config(source_table="public.other_table"),
+    )
+    assert all(
+        postgres_cdc_pipeline_id(changed) != postgres_cdc_pipeline_id(config)
+        for changed in changed_configs
+    )
+
+
+@pytest.mark.parametrize("relation", postgres_module._ETL_STATE_RELATIONS)
+def test_postgres_cdc_state_check_detects_every_state_relation(relation: str) -> None:
+    config = _config()
+    signed_id = _signed_test_pipeline_id(config)
+    connection = _StateConnection(rows={relation: {signed_id: 1}})
+
+    assert postgres_cdc_state_is_reset(connection, [config]) is False
+    assert any(
+        f"FROM {relation}" in sql and parameters["pipeline_id"] == signed_id
+        for sql, parameters in connection.executions
+    )
+
+
+@pytest.mark.parametrize(
+    "slot_name",
+    [
+        "supabase_etl_apply_13406054229111921695",
+        "supabase_etl_table_sync_13406054229111921695_12345",
+    ],
+)
+def test_postgres_cdc_state_check_detects_exact_connector_slots(slot_name: str) -> None:
+    connection = _StateConnection(slots={slot_name: False})
+
+    assert postgres_cdc_state_is_reset(connection, [_config()]) is False
+
+
+def test_postgres_cdc_state_check_allows_absent_tables_and_unrelated_state() -> None:
+    config = _config()
+    pipeline_id = postgres_cdc_pipeline_id(config)
+    unrelated_id = 42
+    connection = _StateConnection(
+        present_relations=set(),
+        rows=_state_rows([unrelated_id]),
+        slots={
+            f"supabase_etl_apply_{unrelated_id}": True,
+            f"supabase_etl_table_sync_{unrelated_id}_9": True,
+            f"supabase_etl_table_sync_{pipeline_id}x_9": True,
+        },
+    )
+    engine = _StateEngine(connection)
+
+    assert postgres_cdc_state_is_reset(engine, [config]) is True
+    assert engine.connect_count == 1
+    assert connection.slots
+    assert connection.rows
+
+
+@pytest.mark.parametrize(
+    "configs",
+    [
+        [],
+        [_config(), _config(uri="postgresql://cdc@other.internal:5433/chinook")],
+        [_config(), _config(uri="postgresql://other@db.internal:5433/chinook")],
+        [_config(), _config(uri="postgresql://cdc@db.internal:5433/other")],
+    ],
+)
+def test_postgres_cdc_state_operations_reject_empty_or_cross_database_groups(
+    configs: list[PostgresCDCConfig],
+) -> None:
+    connection = _StateConnection()
+
+    with pytest.raises(ValueError, match=r"at least one|one endpoint"):
+        postgres_cdc_state_is_reset(connection, configs)
+    assert connection.executions == []
+
+
+def test_reset_postgres_cdc_state_requires_literal_ack_before_database_access() -> None:
+    connection = _StateConnection()
+
+    with pytest.raises(
+        PostgresConfigurationError,
+        match="destructive_acknowledged=True",
+    ):
+        reset_postgres_cdc_state(
+            connection,
+            [_config()],
+            destructive_acknowledged=False,  # type: ignore[arg-type]
+        )
+    assert connection.executions == []
+    assert connection.transactions == []
+
+
+def test_reset_postgres_cdc_state_refuses_incomplete_store_and_rolls_back() -> None:
+    config = _config()
+    signed_id = _signed_test_pipeline_id(config)
+    present = set(postgres_module._ETL_STATE_RELATIONS)
+    present.remove("etl.replication_progress")
+    connection = _StateConnection(
+        present_relations=present,
+        rows=_state_rows([signed_id]),
+    )
+
+    with pytest.raises(PostgresConfigurationError, match="state store is incomplete"):
+        reset_postgres_cdc_state(
+            connection,
+            [config],
+            destructive_acknowledged=True,
+        )
+
+    assert connection.transactions[0].rolled_back is True
+    assert connection.transactions[0].committed is False
+    assert connection.rows == _state_rows([signed_id])
+
+
+@pytest.mark.parametrize(
+    "slot_name",
+    [
+        "supabase_etl_apply_13406054229111921695",
+        "supabase_etl_table_sync_13406054229111921695_54321",
+    ],
+)
+def test_reset_postgres_cdc_state_refuses_active_slots_and_rolls_back(
+    slot_name: str,
+) -> None:
+    config = _config()
+    signed_id = _signed_test_pipeline_id(config)
+    connection = _StateConnection(
+        rows=_state_rows([signed_id]),
+        slots={slot_name: True},
+    )
+
+    with pytest.raises(PostgresConfigurationError, match="slots are active"):
+        reset_postgres_cdc_state(
+            connection,
+            [config],
+            destructive_acknowledged=True,
+        )
+
+    assert connection.transactions[0].rolled_back is True
+    assert connection.rows == _state_rows([signed_id])
+    assert connection.slots == {slot_name: True}
+
+
+def test_reset_postgres_cdc_state_is_exact_transactional_and_preserves_unrelated_state() -> None:
+    invoice = _config()
+    customer = _config(
+        publication="customer_publication",
+        source_table='"public"."Customer"',
+    )
+    target_unsigned_ids = {
+        postgres_cdc_pipeline_id(invoice),
+        postgres_cdc_pipeline_id(customer),
+    }
+    target_signed_ids = {
+        _signed_test_pipeline_id(invoice),
+        _signed_test_pipeline_id(customer),
+    }
+    unrelated_unsigned_id = 77
+    unrelated_signed_id = 77
+    rows = _state_rows([*target_signed_ids, unrelated_signed_id])
+    slots = {
+        **{f"supabase_etl_apply_{pipeline_id}": False for pipeline_id in target_unsigned_ids},
+        **{
+            f"supabase_etl_table_sync_{pipeline_id}_{index}": False
+            for index, pipeline_id in enumerate(target_unsigned_ids, start=10)
+        },
+        f"supabase_etl_apply_{unrelated_unsigned_id}": False,
+        f"supabase_etl_table_sync_{unrelated_unsigned_id}_88": False,
+    }
+    connection = _StateConnection(rows=rows, slots=slots)
+    engine = _StateEngine(connection)
+
+    reset_ids = reset_postgres_cdc_state(
+        engine,
+        [customer, invoice],
+        destructive_acknowledged=True,
+    )
+
+    assert reset_ids == tuple(sorted(target_unsigned_ids))
+    assert engine.connect_count == 2
+    assert connection.transactions[0].committed is True
+    assert connection.transactions[0].rolled_back is False
+    assert all(
+        target_id not in relation_rows
+        for relation_rows in connection.rows.values()
+        for target_id in target_signed_ids
+    )
+    assert all(
+        relation_rows == {unrelated_signed_id: 1} for relation_rows in connection.rows.values()
+    )
+    assert connection.slots == {
+        f"supabase_etl_apply_{unrelated_unsigned_id}": False,
+        f"supabase_etl_table_sync_{unrelated_unsigned_id}_88": False,
+    }
+    assert postgres_cdc_state_is_reset(engine, [invoice, customer]) is True
+    assert any("pg_advisory_xact_lock" in sql for sql, _ in connection.executions)
+    assert any("pg_drop_replication_slot" in sql for sql, _ in connection.executions)
+
+
+def test_reset_postgres_cdc_state_normalizes_partial_failure_and_restores_sql_rows() -> None:
+    config = _config()
+    unsigned_id = postgres_cdc_pipeline_id(config)
+    signed_id = _signed_test_pipeline_id(config)
+    rows = _state_rows([signed_id])
+    slots = {
+        f"supabase_etl_apply_{unsigned_id}": False,
+        f"supabase_etl_table_sync_{unsigned_id}_17": False,
+    }
+    connection = _StateConnection(
+        rows=rows,
+        slots=slots,
+        fail_on_sql="DELETE FROM etl.table_schemas",
+    )
+
+    with pytest.raises(PostgresConfigurationError, match="may be partial") as raised:
+        reset_postgres_cdc_state(
+            connection,
+            [config],
+            destructive_acknowledged=True,
+        )
+
+    assert connection.transactions[0].rolled_back is True
+    assert connection.transactions[0].committed is False
+    assert connection.rows == rows
+    assert connection.slots == {}
+    assert "password" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert raised.value.__suppress_context__ is True
+
+
+def test_reset_postgres_cdc_state_fails_closed_when_commit_cannot_be_verified() -> None:
+    config = _config()
+    signed_id = _signed_test_pipeline_id(config)
+    connection = _StateConnection(
+        rows=_state_rows([signed_id]),
+        ignore_delete_for="etl.replication_state",
+    )
+
+    with pytest.raises(PostgresConfigurationError, match="could not be verified"):
+        reset_postgres_cdc_state(
+            connection,
+            [config],
+            destructive_acknowledged=True,
+        )
+
+    assert connection.transactions[0].committed is True
+    assert connection.rows["etl.replication_state"] == {signed_id: 1}
 
 
 def test_identifier_and_redaction_edge_cases_do_not_expose_input() -> None:
