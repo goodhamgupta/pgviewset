@@ -14,7 +14,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal, NoReturn
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -70,6 +70,14 @@ from .source_contract import (
     source_contract_fingerprint,
 )
 from .sqlalchemy import SQLAlchemyTableRegistration, reflect_table, register_table
+
+if TYPE_CHECKING:
+    from .async_controller import AsyncControllerLock, AsyncDeploymentLedger
+    from .async_inspection import AsyncReadableDeploymentLedger
+    from .async_pipeline import (
+        AsyncPostgresConnectionResolver,
+        AsyncPreparedNativePostgresPipeline,
+    )
 
 PostgresConnectionResolver = Callable[[PostgresCDCConfig], Any]
 _PIPELINE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
@@ -855,6 +863,41 @@ class NativePostgresPipeline:
                 report=safe_report,
             )
 
+    async def plan_async(
+        self,
+        backend: Backend,
+        *,
+        generation: int,
+        runtime_identity: RuntimeIdentity,
+        sdk_version: str,
+        alpha_accepted: bool,
+        resnapshot_acknowledged: bool = False,
+        postgres_connection_resolver: AsyncPostgresConnectionResolver,
+        observer: ObserverCallback | None = None,
+        max_backend_concurrency: int = 4,
+    ) -> NativePostgresPlan:
+        """Native-async counterpart to :meth:`plan`.
+
+        PostgreSQL reflection and preflight validation stay on SQLAlchemy's
+        async connection. Only calls into the synchronous Feldera SDK use
+        bounded worker threads.
+        """
+
+        from .async_pipeline import plan_native_postgres_pipeline_async
+
+        return await plan_native_postgres_pipeline_async(
+            self,
+            backend,
+            generation=generation,
+            runtime_identity=runtime_identity,
+            sdk_version=sdk_version,
+            alpha_accepted=alpha_accepted,
+            resnapshot_acknowledged=resnapshot_acknowledged,
+            postgres_connection_resolver=postgres_connection_resolver,
+            observer=observer,
+            max_backend_concurrency=max_backend_concurrency,
+        )
+
     def prepare(
         self,
         backend: Backend,
@@ -953,6 +996,48 @@ class NativePostgresPipeline:
             inspector=inspector,
             service=service,
             observer=observer,
+        )
+
+    async def prepare_async(
+        self,
+        backend: Backend,
+        lock: AsyncControllerLock,
+        ledger: AsyncDeploymentLedger,
+        *,
+        generation: int,
+        runtime_identity: RuntimeIdentity,
+        sdk_version: str,
+        alpha_accepted: Literal[True],
+        resnapshot_acknowledged: bool = False,
+        postgres_connection_resolver: AsyncPostgresConnectionResolver,
+        readable_ledger: AsyncReadableDeploymentLedger | None = None,
+        exposed_views: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+        cursor_signing_key: bytes,
+        deployment_identity_key: bytes,
+        observer: ObserverCallback | None = None,
+        max_backend_concurrency: int = 4,
+    ) -> AsyncPreparedNativePostgresPipeline:
+        """Create mode-pure async controller, inspector, and service wiring."""
+
+        from .async_pipeline import prepare_native_postgres_pipeline_async
+
+        return await prepare_native_postgres_pipeline_async(
+            self,
+            backend,
+            lock,
+            ledger,
+            generation=generation,
+            runtime_identity=runtime_identity,
+            sdk_version=sdk_version,
+            alpha_accepted=alpha_accepted,
+            resnapshot_acknowledged=resnapshot_acknowledged,
+            postgres_connection_resolver=postgres_connection_resolver,
+            readable_ledger=readable_ledger,
+            exposed_views=exposed_views,
+            cursor_signing_key=cursor_signing_key,
+            deployment_identity_key=deployment_identity_key,
+            observer=observer,
+            max_backend_concurrency=max_backend_concurrency,
         )
 
 
