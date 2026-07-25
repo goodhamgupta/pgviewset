@@ -117,11 +117,21 @@ class _Stream:
         self.iteration_error = iteration_error
         self.close_error = close_error
         self.closed = False
+        self._index = 0
+        self._iteration_error_raised = False
 
     def __iter__(self) -> Iterator[Any]:
-        yield from self.chunks
-        if self.iteration_error is not None:
+        return self
+
+    def __next__(self) -> Any:
+        if self._index < len(self.chunks):
+            chunk = self.chunks[self._index]
+            self._index += 1
+            return chunk
+        if self.iteration_error is not None and not self._iteration_error_raised:
+            self._iteration_error_raised = True
             raise self.iteration_error
+        raise StopIteration
 
     def close(self) -> None:
         self.closed = True
@@ -276,7 +286,7 @@ class _Client:
         timeout: float | None = None,
         send_snapshot: bool = False,
         case_sensitive: bool = False,
-    ) -> _Stream:
+    ) -> Any:
         self.listener_calls.append(
             (
                 (pipeline_name, relation_name, format_name),
@@ -296,7 +306,12 @@ class _Client:
             iteration_error=self.stream_iteration_error,
             close_error=self.stream_close_error,
         )
-        return self.last_stream
+
+        def generator_factory() -> Iterator[Any]:
+            assert self.last_stream is not None
+            return self.last_stream
+
+        return generator_factory
 
 
 class _Builder:
@@ -1130,6 +1145,215 @@ def test_subscription_forwards_backpressure_and_marks_unknown_snapshot_boundary(
     ]
     assert client.last_stream is not None
     assert client.last_stream.closed is True
+
+
+def test_subscription_consumes_the_pinned_sdk_generator_factory_contract() -> None:
+    feldera = pytest.importorskip("feldera")
+    assert feldera.__version__ == "0.324.0"
+
+    class _PinnedResponse:
+        def __init__(self) -> None:
+            self.iter_lines_calls: list[int] = []
+
+        def iter_lines(self, *, chunk_size: int) -> Iterator[bytes]:
+            self.iter_lines_calls.append(chunk_size)
+            yield b'[{"insert":{"id":1}}]'
+
+    class _PinnedContractClient(_Client):
+        def __init__(self) -> None:
+            super().__init__(pipelines={"orders": _Pipeline(state="RUNNING")})
+            self.response = _PinnedResponse()
+            self.post_calls: list[tuple[str, dict[str, str], bool]] = []
+
+        def post(
+            self,
+            *,
+            path: str,
+            params: dict[str, str],
+            stream: bool,
+        ) -> _PinnedResponse:
+            self.post_calls.append((path, dict(params), stream))
+            return self.response
+
+        def listen_to_pipeline(self, *args: Any, **kwargs: Any) -> Any:
+            pinned_listener = feldera.FelderaClient.listen_to_pipeline
+            return pinned_listener(self, *args, **kwargs)
+
+    client = _PinnedContractClient()
+    batches = list(
+        _backend(client=client).subscribe(
+            "orders",
+            "totals",
+            backpressure=False,
+        )
+    )
+
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+        SubscriptionMessageKind.DATA,
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+    ]
+    assert batches[1].events[0].row == {"id": 1}
+    assert client.response.iter_lines_calls == [50_000_000]
+    assert client.post_calls == [
+        (
+            "/pipelines/orders/egress/%22totals%22",
+            {
+                "format": "json",
+                "backpressure": "false",
+                "array": "true",
+            },
+            True,
+        )
+    ]
+
+
+def test_subscription_deliberately_accepts_a_direct_iterator() -> None:
+    class _DirectIteratorClient(_Client):
+        def listen_to_pipeline(self, *args: Any, **kwargs: Any) -> Iterator[Any]:
+            factory = super().listen_to_pipeline(*args, **kwargs)
+            return factory()
+
+    client = _DirectIteratorClient(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[{"insert": {"id": 1}}],
+    )
+
+    batches = list(_backend(client=client).subscribe("orders", "totals"))
+
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.DATA,
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+    ]
+    assert client.last_stream is not None
+    assert client.last_stream.closed is True
+
+
+def test_subscription_rejects_bad_listener_results_without_leaking_details() -> None:
+    secret = "postgresql://reader:top-secret@db.internal/app"
+
+    class _InvalidResult:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            raise _CommunicationError(secret)
+
+    invalid_result = _InvalidResult()
+
+    class _InvalidResultClient(_Client):
+        def listen_to_pipeline(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            return lambda: invalid_result
+
+    backend = _backend(
+        client=_InvalidResultClient(
+            pipelines={"orders": _Pipeline(state="RUNNING")},
+        )
+    )
+
+    with pytest.raises(UnsupportedSDKVersionError) as raised:
+        backend.subscribe("orders", "totals")
+
+    assert invalid_result.closed is True
+    assert "top-secret" not in str(raised.value)
+    assert "reader" not in str(raised.value)
+    assert "db.internal" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_subscription_rejects_a_factory_that_requires_arguments_without_calling_it() -> None:
+    called = False
+
+    def invalid_factory(required: object) -> Iterator[Any]:
+        nonlocal called
+        del required
+        called = True
+        return iter(())
+
+    class _RequiredArgumentFactoryClient(_Client):
+        def listen_to_pipeline(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            return invalid_factory
+
+    backend = _backend(
+        client=_RequiredArgumentFactoryClient(
+            pipelines={"orders": _Pipeline(state="RUNNING")},
+        )
+    )
+
+    with pytest.raises(UnsupportedSDKVersionError, match="zero-argument"):
+        backend.subscribe("orders", "totals")
+
+    assert called is False
+
+
+def test_subscription_factory_open_failure_is_translated_and_redacted() -> None:
+    secret = "Bearer factory-secret"
+
+    def failing_factory() -> Iterator[Any]:
+        raise _CommunicationError(secret)
+
+    class _FailingFactoryClient(_Client):
+        def listen_to_pipeline(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            return failing_factory
+
+    backend = _backend(
+        client=_FailingFactoryClient(
+            pipelines={"orders": _Pipeline(state="RUNNING")},
+        )
+    )
+
+    with pytest.raises(BackendUnavailableError) as raised:
+        backend.subscribe("orders", "totals")
+
+    assert "factory-secret" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_subscription_closes_factory_owner_after_iterator_close_failure() -> None:
+    stream = _Stream(
+        [{"insert": {"id": 1}}],
+        close_error=_CommunicationError("password=stream-secret"),
+    )
+
+    class _ClosableFactory:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __call__(self) -> Iterator[Any]:
+            return stream
+
+        def close(self) -> None:
+            self.closed = True
+            raise _APIError("password=factory-secret", status_code=422)
+
+    factory = _ClosableFactory()
+
+    class _ClosableFactoryClient(_Client):
+        def listen_to_pipeline(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            return factory
+
+    backend = _backend(
+        client=_ClosableFactoryClient(
+            pipelines={"orders": _Pipeline(state="RUNNING")},
+        )
+    )
+
+    with pytest.raises(BackendUnavailableError) as raised:
+        list(backend.subscribe("orders", "totals"))
+
+    assert stream.closed is True
+    assert factory.closed is True
+    assert "stream-secret" not in str(raised.value)
+    assert "factory-secret" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
 
 
 @pytest.mark.parametrize(

@@ -20,6 +20,7 @@ import math
 import re
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata
@@ -564,6 +565,38 @@ def _accepts_keyword(callable_object: Any, keyword: str) -> bool:
         parameter.name == keyword or parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in parameters
     )
+
+
+def _accepts_no_arguments(callable_object: Any) -> bool:
+    try:
+        signature = inspect.signature(callable_object)
+        signature.bind()
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _close_subscription_resources(resources: Sequence[Any]) -> None:
+    """Close each distinct public subscription resource, preserving the first error."""
+
+    first_error: Exception | None = None
+    closed_ids: set[int] = set()
+    for resource in resources:
+        resource_id = id(resource)
+        if resource_id in closed_ids:
+            continue
+        closed_ids.add(resource_id)
+        try:
+            close = getattr(resource, "close", None)
+            if callable(close):
+                close()
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        error = first_error
+        first_error = None
+        raise error
 
 
 _PIPELINE_STATES: dict[str, PipelineState] = {
@@ -2134,12 +2167,41 @@ class FelderaBackend(Backend):
 
         try:
             with self._sdk_call_lock:
-                stream = listener(
+                listener_result = listener(
                     pipeline_name,
                     relation_name,
                     "json",
                     **kwargs,
                 )
+                stream_resources: tuple[Any, ...]
+                if isinstance(listener_result, Iterator):
+                    stream = listener_result
+                    stream_resources = (stream,)
+                elif callable(listener_result) and _accepts_no_arguments(listener_result):
+                    stream = listener_result()
+                    # Feldera 0.324 exposes only the factory and returned
+                    # generator.  Close those public owners; inspecting the
+                    # factory closure for its private requests.Response would
+                    # couple cleanup to an undocumented SDK implementation.
+                    stream_resources = (stream, listener_result)
+                    if not isinstance(stream, Iterator):
+                        with suppress(Exception):
+                            _close_subscription_resources(stream_resources)
+                        raise UnsupportedSDKVersionError(
+                            f"Unsupported Feldera SDK {self._sdk.version}: "
+                            "listen_to_pipeline's zero-argument factory did not "
+                            "return an iterator.",
+                            operation="subscribe",
+                        )
+                else:
+                    with suppress(Exception):
+                        _close_subscription_resources((listener_result,))
+                    raise UnsupportedSDKVersionError(
+                        f"Unsupported Feldera SDK {self._sdk.version}: "
+                        "listen_to_pipeline must return a zero-argument "
+                        "generator factory or an iterator.",
+                        operation="subscribe",
+                    )
         except Exception as exc:
             self._raise_translated(exc, operation="subscribe", pipeline_name=pipeline_name)
 
@@ -2227,16 +2289,14 @@ class FelderaBackend(Backend):
                     _raise_detached(translated)
                 raise
             finally:
-                close = getattr(stream, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception as exc:
-                        if not body_failed:
-                            self._raise_translated(
-                                exc,
-                                operation="subscribe",
-                                pipeline_name=pipeline_name,
-                            )
+                try:
+                    _close_subscription_resources(stream_resources)
+                except Exception as exc:
+                    if not body_failed:
+                        self._raise_translated(
+                            exc,
+                            operation="subscribe",
+                            pipeline_name=pipeline_name,
+                        )
 
         return iterator()
