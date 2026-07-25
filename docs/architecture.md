@@ -266,6 +266,133 @@ has no structured schema metadata or connector identity to inspect independently
 Controller deployments are synchronous create-or-replace operations
 (`replace=True`, `wait=True`) only.
 
+### Native async execution boundary
+
+The declarative path has a mode-pure async counterpart rather than a wrapper
+that submits synchronous SQLAlchemy work to a thread:
+
+```text
+operator task / FastAPI task
+    |
+    +-- direct await --> AsyncEngine / AsyncConnection
+    |                    reflection, preflight, lock, ledger,
+    |                    inspection, reset, transaction cleanup
+    |
+    `-- bounded worker island --> synchronous Feldera SDK / data callback
+                                 and explicitly isolated CPU-only work
+```
+
+`NativePostgresPipeline.plan_async()` and `prepare_async()` require a native
+async resolver, async lock, async ledger, and, when supplied, async readable
+ledger. The resolver must be an `async def` callable whose awaited result is a
+SQLAlchemy `AsyncEngine` or `AsyncConnection`. Mixed shapes are rejected before
+backend or database reads: a synchronous resolver cannot return an async
+connectable on the caller's behalf, and an async resolver cannot return a
+synchronous engine. `AsyncPreparedNativePostgresPipeline` then exposes
+awaitable inspection, apply, resnapshot reset, status, lifecycle, and
+decommission operations while retaining the same manifest, ownership, and
+reconciliation semantics as the synchronous facade.
+
+All SQLAlchemy async operations remain native awaits. No reflection, preflight,
+query, transaction, advisory lock, ledger operation, state reset, close, or
+rollback is executed through `AsyncEngine.sync_engine` or inside a worker.
+Identifier validation and SQL rendering may reuse pure synchronous shapes that
+never touch the connectable. The only other synchronous-engine observation is
+best-effort engine/pool **object identity**, used without connecting to reject
+aliases that cannot preserve lock-session affinity.
+
+Connection ownership is explicit:
+
+- An application-supplied `AsyncEngine` remains application-owned and is never
+  disposed. PgViewKit owns only child checkouts it opens and closes those
+  checkouts after cleanup completes.
+- An application-supplied `AsyncConnection` remains open. Planning/reflection
+  and the read-only ledger reader preserve a pre-existing caller transaction.
+  When they create only an implicit read transaction, they roll it back before
+  returning an otherwise-idle borrowed connection.
+- Advisory-lock, ledger-mutation, and connector-reset operations require a
+  borrowed connection to be idle. They reject a caller-owned active
+  transaction, own only the transactions they begin, and return the connection
+  open and idle. A protocol/cleanup failure that makes session state uncertain
+  invalidates the connection before pool reuse.
+- Reflection and strict preflight for each source run on one connection.
+  During a fenced prepared operation, returning the exact control connectable
+  from the source resolver permits schema/preflight work to reuse the
+  lock-owning connection.
+
+The built-in async lock, ledger, default ledger reader, and source resolver
+should therefore receive the **same object** when they share a database pool.
+The controller can then hold the session-level advisory lock and execute
+connection-bound ledger/schema/preflight work without another checkout. The
+live PostgreSQL integration suite exercises the complete serial async facade
+with both a shared `AsyncEngine` and a borrowed `AsyncConnection` backed by
+`pool_size=1, max_overflow=0`; neither path attempts a nested checkout. A
+different source `AsyncConnection` from the control engine, two source/control
+async-engine facade objects over the same pool, or nonidentical lock/ledger
+connectables sharing an engine/pool are rejected before I/O because they cannot
+be fused safely.
+Genuinely independent engines remain independent sessions and must have pools
+sized for their separate lock, ledger, inspection, and source work.
+Pool-size-one support does not make concurrent reads consume one connection:
+each independent operation still needs a checkout and will serialize or meet
+its configured pool timeout.
+
+The bounded worker island has a truthful cancellation contract. Waiting to
+acquire worker capacity or the controller lock remains cancellable. After a
+synchronous SDK/data callback is dispatched, cancellation is remembered but
+not delivered until the worker returns; capacity is never released while a
+thread still touches caller resources. Once a mutating operation crosses its
+acquisition marker, backend mutation, async durable reconciliation,
+commit/rollback, connection cleanup, and advisory unlock complete under a
+shield before direct `asyncio.Task.cancel()` or AnyIO cancellation is reraised.
+Repeated cancellation cannot orphan the child task. Native async close,
+rollback, commit, and unlock operations use the same complete-before-cancel
+rule. Consequently `CancelledError` does **not** prove that a deployment
+mutation did not occur; the recovery action is an exact idempotent retry that
+observes and reconciles durable/backend state.
+
+`PGViewService` supplies the FastAPI-facing lifecycle independently of pipeline
+lifecycle:
+
+```text
+OPEN -- drain() ----------------------> DRAINING
+  |                                      |
+  `-- aclose() --------------------------+
+                                         |
+                        all admitted work and iterator cleanup complete
+                                         |
+                                         v
+                                       CLOSED
+```
+
+Only `OPEN` admits unary calls or subscriptions. `drain()` monotonically enters
+`DRAINING`, rejects new work, waits for already-admitted work, and remains
+draining. `aclose()` enters (or continues) `DRAINING`, signals every active
+subscription, waits for dispatched unary/subscription workers and iterator
+cleanup, and enters `CLOSED` only when the active count reaches zero. A timeout
+leaves the service in `DRAINING`; a later `aclose()` can finish it. Concurrent
+close calls are idempotent, and neither service method disposes a caller engine,
+closes a borrowed connection, nor closes the caller-owned backend.
+
+An async subscription owns its service admission and subscription semaphore
+for its complete lifetime, including synchronous SDK iterator construction,
+every `next()`, and SDK `close()`. When the generator yields a batch, its frame
+is suspended in consumer-owned code. Service shutdown can set the stream's stop
+signal but cannot run that suspended frame; the consumer must resume the
+iterator or call its `aclose()` (normally from `finally`) before service close
+can finish. A semaphore, rather than a task-owned capacity token, deliberately
+allows a different task to resume or close the iterator. Cancellation of a
+blocking SDK `next()` or `close()` waits for that bounded worker, which is why
+finite transport and listener timeouts are part of the service contract.
+
+Awaitability does not move deployment authority into FastAPI. An operator job
+or other controlled task performs `prepare_async()`, `apply()`, reset, and
+pipeline lifecycle work. Public request handlers receive only the prepared
+read service and optional async inspection provider. The FastAPI lifespan may
+check readiness and call `service.aclose()`; it never creates, replaces, starts,
+resets, or decommissions a pipeline. The async path remains native PostgreSQL
+CDC end to end and has no Kafka, Debezium, polling, or dual-transport fallback.
+
 ### Physical PostgreSQL CDC identity and global ownership
 
 Feldera `0.324.0` embeds Supabase ETL and identifies a connector with unsigned

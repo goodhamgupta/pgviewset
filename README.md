@@ -364,6 +364,136 @@ app = FastAPI()
 app.include_router(create_router(service, inspection_provider=prepared.inspect))
 ```
 
+### Native async SQLAlchemy path
+
+The declarative facade also has a strict async surface:
+`await definition.plan_async(...)` and
+`await definition.prepare_async(...)` return the same plan/report contract and
+an `AsyncPreparedNativePostgresPipeline`, respectively. The prepared facade's
+`inspect()`, `apply()`, `reset_for_resnapshot()`, `status()`, `start()`,
+`pause()`, `resume()`, `shutdown()`, and `decommission()` methods are all
+awaitable. Its `service` is the same async `PGViewService` used by FastAPI.
+
+```python
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from pgviewkit import (
+    AsyncPostgresAdvisoryLock,
+    AsyncPostgresDeploymentLedger,
+    create_lifespan,
+    create_router,
+)
+
+async_engine = create_async_engine(
+    os.environ["PGVIEWKIT_ASYNC_DATABASE_URL"],  # for example postgresql+psycopg://...
+    pool_pre_ping=True,
+)
+
+
+async def resolve_source(_config: PostgresCDCConfig) -> AsyncEngine:
+    return async_engine
+
+
+# Run this orchestration in an operator command or other controlled task, never
+# in a public request handler. The reviewed lock/ledger setup migration has
+# already been applied.
+async_lock = AsyncPostgresAdvisoryLock(async_engine)
+async_ledger = AsyncPostgresDeploymentLedger(async_engine)
+prepared_async = await definition.prepare_async(
+    backend,
+    async_lock,
+    async_ledger,
+    generation=1,
+    runtime_identity=expected_runtime,
+    sdk_version=expected_sdk_version,
+    alpha_accepted=True,
+    postgres_connection_resolver=resolve_source,
+    cursor_signing_key=os.environ["PGVIEWKIT_CURSOR_SIGNING_KEY"].encode(),
+    deployment_identity_key=os.environ["PGVIEWKIT_DEPLOYMENT_IDENTITY_KEY"].encode(),
+)
+if (await prepared_async.inspect()).disposition is DeploymentDisposition.APPLY:
+    await prepared_async.apply()
+    await prepared_async.start(resnapshot_acknowledged=True)
+
+# FastAPI gets only the already-prepared read surface. Its lifespan performs
+# readiness and deterministic service shutdown; it does not deploy a pipeline.
+app = FastAPI(
+    lifespan=create_lifespan(prepared_async.service, require_ready=True),
+)
+app.include_router(
+    create_router(
+        prepared_async.service,
+        async_inspection_provider=prepared_async.inspect,
+    )
+)
+```
+
+The resolver must itself be an `async def` callable and must resolve every
+source to a SQLAlchemy `AsyncEngine` or `AsyncConnection`. A synchronous
+resolver, synchronous engine/connection, sync lock or ledger, or async resolver
+that returns a synchronous connectable is rejected before external reads or
+mutation. Reflection and strict preflight for one source are awaited on the
+same async connection. PostgreSQL lock, ledger, inspection, state-reset, and
+cleanup calls are likewise awaited directly on the event-loop task; they are
+never hidden behind `AsyncEngine.sync_engine` or a worker thread. The
+implementation only inspects engine/pool object identity exposed by
+`sync_engine` to detect an unsafe alias; it never executes database work
+through that synchronous facade.
+
+Only synchronous Feldera SDK/data callbacks and explicitly isolated CPU-only
+work may enter the bounded worker island. Waiting for worker capacity is
+cancellable. Once a synchronous call has been dispatched, cancellation waits
+for that worker to stop before releasing capacity. Once a controller mutation
+has acquired its lock, direct `asyncio.Task.cancel()` or AnyIO cancellation is
+deferred until backend work, durable reconciliation, transaction cleanup, and
+unlock have finished. The caller still receives cancellation, but the mutation
+may already have committed; retry the exact idempotent operation to observe and
+reconcile the result. Repeated cancellation never abandons a live worker or a
+database session with uncertain ownership.
+
+Async connectables retain exact ownership and session-affinity rules:
+
+| Supplied connectable | PgViewKit ownership and transaction behavior |
+|---|---|
+| `AsyncEngine` | The application owns the engine and must dispose it. PgViewKit owns only its temporary checkouts and closes them after shielded cleanup. |
+| `AsyncConnection` used for planning or read-only inspection | The application owns and closes it. PgViewKit preserves a pre-existing caller transaction; if it created only an implicit read transaction, it rolls that transaction back and returns the connection open. |
+| `AsyncConnection` used for lock, ledger, or reset mutation | It must be open and idle. A caller-owned active transaction is rejected. PgViewKit may commit or roll back only the transaction it starts and returns the borrowed connection open and idle. |
+| Exact same object supplied to lock, ledger, and resolver | The controller fuses ledger, schema, and preflight work onto the advisory-lock session. With serial use, `pool_size=1, max_overflow=0` is supported and no nested second checkout occurs. |
+| Different lock/ledger objects, or source/control objects, sharing one `AsyncEngine` or pool | Rejected before I/O: these aliases cannot safely prove that work will fuse onto the lock-owning session. Use the exact shared `AsyncEngine`/`AsyncConnection`, or genuinely independent connectables and size their pools for separate sessions. |
+
+A size-one pool is a deadlock-safety result for one fused operation, not extra
+throughput: independent concurrent operations still need their own checkout and
+therefore serialize or meet the configured pool timeout. PgViewKit never
+disposes a caller's engine, closes a borrowed connection, or closes the
+caller-owned Feldera backend.
+
+`PGViewService` has a monotonic `OPEN -> DRAINING -> CLOSED` lifecycle. `OPEN`
+admits work. `drain()` moves to `DRAINING`, rejects every new unary call and
+subscription, and waits for already-admitted work, but deliberately remains
+`DRAINING`. `aclose()` also moves to `DRAINING`, signals active subscriptions,
+waits for unary workers, blocking subscription workers, iterator cleanup, and
+observer completion, then enters `CLOSED`. A timeout leaves the service in
+`DRAINING`; release the blocked resource and call `aclose()` again. Calls are
+idempotent and never reopen the service or close caller-owned backend/database
+resources.
+
+A yielded async subscription is suspended in consumer-owned code while still
+holding its lifetime admission and concurrency permit. Service shutdown can set
+its stop signal, but cannot execute that suspended generator frame on the
+consumer's behalf. The consumer must resume it or call the iterator's
+`aclose()`—normally in `finally`—before `service.aclose()` can finish. The
+semaphore-backed lifetime permit intentionally allows a different task to
+resume or close the iterator. A blocked synchronous SDK `next()`/`close()` is
+not abandoned on cancellation, so finite Feldera transport and subscription
+timeouts remain required.
+
+The async facade does not introduce Kafka, Debezium, or a polling bridge. Its
+only data-ingress path remains the declared native PostgreSQL
+`postgres_cdc_input` connector. Awaitable deployment APIs are operator
+orchestration primitives; FastAPI continues to expose read-only status,
+inspection, snapshot, SSE, and WebSocket routes, never apply, lifecycle, reset,
+or decommission endpoints.
+
 `inspect()` returns point-in-time reconciliation advice with disposition
 `APPLY`, `NOOP`, `BLOCKED`, `DRIFT`, `STALE`, or `CONFLICT` and stable reason
 codes. It deliberately reports connector cursor, lag, and snapshot progress as
@@ -1024,6 +1154,20 @@ the name tombstone. It does not prove checkpointed stop/restart, upstream
 support, production security or operability, other architectures,
 cursor-barrier quiescence, exactly-once recovery, cross-table atomic visibility,
 arbitrary SQL/datasets, or long-running scale.
+
+The current micro-Chinook E2E definition drives the application control plane
+through `plan_async()`, `prepare_async()`, the async PostgreSQL lock/ledger and
+reader, every awaited lifecycle/reset/decommission operation, and FastAPI's
+async inspection provider. Its synchronous SQLAlchemy connection is retained
+only for destructive fixture provisioning, source mutations, and the
+independent batch oracle. A separate live PostgreSQL integration lane repeats
+the serial plan/apply/lifecycle/decommission surface with a size-one pool, once
+through the exact shared `AsyncEngine` and once through a borrowed
+`AsyncConnection`, and checks that no nested second checkout occurs. These
+tests use native PostgreSQL CDC
+directly; no Kafka or Debezium service is part of the workload. The retained
+dated overlay evidence above describes the recorded run and is not silently
+relabelled as evidence for test changes made afterward.
 
 The committed Chinook fixture is derived deterministically from the MIT-licensed
 Chinook v1.4.5 dataset. Tests compare incremental results with fresh PostgreSQL

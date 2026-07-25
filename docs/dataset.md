@@ -39,6 +39,9 @@ Money is encoded as decimal strings in the JSON fixture and loaded as `Decimal`.
 Tests never depend on a network connection. `tests/data/SOURCE.json` records the
 upstream URL, source hash, row counts, selected IDs, and output hash; the complete
 upstream license is stored in `tests/data/LICENSE.chinook`.
+The live workload feeds these tables through Feldera's native
+`postgres_cdc_input` connector. It never stages the fixture in Kafka, never
+starts Debezium, and has no alternate polling/dual-transport success path.
 
 ## Full 0.2 differential catalogue
 
@@ -78,10 +81,14 @@ not portable enough for the oracle.
 
 The E2E acceptance contract is:
 
-1. reflect all eleven live tables and verify their secret-free compiled source
-   contracts before deployment;
-2. require an exact dedicated publication and successful strict preflight for
-   every source connector;
+1. use a SQLAlchemy `AsyncEngine`, `plan_async()`, and one native-async source
+   resolver to reflect all eleven live tables and verify their secret-free
+   compiled source contracts before deployment;
+2. use `prepare_async()` with `AsyncPostgresAdvisoryLock`,
+   `AsyncPostgresDeploymentLedger`, and
+   `AsyncPostgresDeploymentLedgerReader`; require an exact dedicated
+   publication and successful same-session strict preflight for every source
+   connector;
 3. snapshot all 198 rows and require every materialized view to equal its fresh
    PostgreSQL oracle for several consecutive polls;
 4. perform committed insert/update/delete mutations spanning catalog,
@@ -92,9 +99,11 @@ The E2E acceptance contract is:
 5. prove rollback invisibility;
 6. pause, write, resume, and require all ten generation-one views to converge
    again;
-7. exercise FastAPI deployment inspection, view discovery, and deterministic
-   keyset snapshot pages, then exercise the initial best-effort
-   resynchronization envelope directly through `PGViewService.subscribe()`;
+7. exercise the async inspection provider, FastAPI view discovery and
+   deterministic keyset snapshot pages through an in-process async ASGI client,
+   then exercise the initial best-effort resynchronization envelope directly
+   through `PGViewService.subscribe()` and explicitly close the yielded async
+   iterator;
 8. force-stop generation one, prove that
    `start(resnapshot_acknowledged=True)` alone is refused while ETL state
    remains, and keep the backend stopped;
@@ -112,6 +121,17 @@ The E2E acceptance contract is:
 12. force-stop generation two, explicitly decommission it, verify ledger
     generation two is tombstoned, verify physical ownership is empty, and prove
     the same pipeline name cannot be recreated.
+
+Every prepared control operation in that lane is awaited: inspection, apply and
+idempotent retry, status/start/pause/resume/shutdown, generation-two prepare,
+reset, second apply/start, and decommission. Dataset provisioning, source
+mutations, and the independent PostgreSQL batch oracle retain the existing
+synchronous SQLAlchemy helpers; this makes the comparison independent of the
+new control-plane implementation rather than pretending the entire test process
+has only one I/O mode. The application path under test—reflection, preflight,
+advisory lock, durable ledger, inspection, lifecycle fencing, connector reset,
+and FastAPI deployment checks—uses the native async implementation and never
+routes its `AsyncEngine` through `sync_engine` database calls or worker threads.
 
 The committed fixture and its published row counts are unchanged. Only the
 disposable live E2E copy widens `track.composer` from `VARCHAR(220)` to `TEXT`
@@ -151,10 +171,11 @@ against stale PostgreSQL table OIDs. It requires a unique run-specific pipeline
 name, refuses to replace a pipeline that already has that name, and deletes only
 the name owned by the current test run during cleanup. After the reset and
 before any of its eleven connectors starts, the suite executes the reviewed
-`generate_postgres_state_store_setup()` plan once as the exact connector login.
-That advisory-locked, idempotent plan creates only an empty `etl` schema and
-checks `USAGE, CREATE`; Feldera still runs all state-store migrations and still
-requires database `CREATE`.
+`generate_postgres_state_store_setup()` plan once as the exact connector login,
+then creates the async deployment-ledger tables from their separately reviewed
+setup statements. The state-store plan is advisory-locked and idempotent,
+creates only an empty `etl` schema, and checks `USAGE, CREATE`; Feldera still
+runs all state-store migrations and still requires database `CREATE`.
 
 The stock and positive paths are deliberately separate. `make test-e2e-stock`
 checks the exact pinned `0.324.0` negative target. `make test-e2e-verified`
@@ -209,7 +230,7 @@ the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
 This is local test-only evidence, not production admission.
 
-The `0.2.0a1` admitted positive workload expands the former
+The admitted positive workload expands the former
 three-source/two-view smoke case to the complete source and query catalogue
 above. Generation one exercises ten views; generation two adds the real
 `album_track_summary` view. Its live mutation sequence covers initial equality,
@@ -223,6 +244,18 @@ explicit decommission. The
 mutation adds dimension, fact, and playlist-edge rows and performs group-moving
 updates, so the catalogue exercises incremental joins and aggregate
 retractions rather than baseline snapshots alone.
+
+A separate live PostgreSQL integration test isolates async resource behavior
+without Feldera or the large oracle loop. It executes plan, preparation,
+inspection, cancellation-after-dispatch with exact retry, every lifecycle
+method, and idempotent decommission using a pool configured with
+`pool_size=1, max_overflow=0`. It runs once with the exact shared `AsyncEngine`
+and once with a borrowed `AsyncConnection`, proves the maximum active checkout
+is one, proves the borrowed connection returns open and idle, and verifies that
+independent PostgreSQL sessions still contend on the advisory lock. Unit tests
+then cover mixed-mode rejection, nonidentical aliases of one pool, worker
+capacity, direct and repeated cancellation, connection invalidation, and the
+`OPEN -> DRAINING -> CLOSED` service/iterator ownership contract.
 
 That direct subscription requests `max_batches=1` but closes after its initial
 best-effort `resync_required` marker, so it does not exercise normal
