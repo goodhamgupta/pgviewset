@@ -675,7 +675,7 @@ async def test_source_connection_restores_idle_borrowed_connection() -> None:
     connection.invalidate.assert_not_awaited()
 
 
-async def test_source_connection_finishes_cleanup_before_delivering_cancellation() -> None:
+async def test_source_connection_finishes_successful_rollback_before_cancellation() -> None:
     rollback_started = asyncio.Event()
     allow_rollback = asyncio.Event()
     rollback_finished = False
@@ -706,7 +706,7 @@ async def test_source_connection_finishes_cleanup_before_delivering_cancellation
         await task
 
     assert rollback_finished is True
-    connection.invalidate.assert_awaited_once_with()
+    connection.invalidate.assert_not_awaited()
 
 
 async def test_async_prepared_facade_awaits_every_control_operation(

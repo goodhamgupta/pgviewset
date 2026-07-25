@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+import anyio
 import pytest
 import sqlalchemy as sa
 
@@ -322,28 +323,14 @@ class _FakeResult:
         return self.rows
 
 
-class _FakeEngineContext:
-    def __init__(self, engine: _FakeAsyncEngine) -> None:
-        self.engine = engine
-
-    async def __aenter__(self) -> _FakeAsyncConnection:
-        self.engine.enters += 1
-        return self.engine.connection
-
-    async def __aexit__(self, *_args: object) -> None:
-        self.engine.exits += 1
-
-
 class _FakeAsyncEngine:
     def __init__(self, connection: _FakeAsyncConnection) -> None:
         self.connection = connection
         self.connects = 0
-        self.enters = 0
-        self.exits = 0
 
-    def connect(self) -> _FakeEngineContext:
+    async def connect(self) -> _FakeAsyncConnection:
         self.connects += 1
-        return _FakeEngineContext(self)
+        return self.connection
 
 
 @pytest.fixture
@@ -654,8 +641,66 @@ async def test_async_ledger_reader_preserves_caller_transaction_and_engine_check
     assert (
         await AsyncPostgresDeploymentLedgerReader(engine).read("orders_pipeline")
     ).state is LedgerObservationState.ABSENT
-    assert engine.connects == engine.enters == engine.exits == 1
-    assert owned.rollbacks == owned.closes == 0
+    assert engine.connects == 1
+    assert owned.rollbacks == 0
+    assert owned.closes == 1
+
+
+async def test_async_ledger_reader_repeated_cancel_completes_borrowed_rollback(
+    fake_async_sqlalchemy: None,
+) -> None:
+    class BlockingRollbackConnection(_FakeAsyncConnection):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rollback_entered = anyio.Event()
+            self.rollback_release = anyio.Event()
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self.rollback_entered.set()
+            await self.rollback_release.wait()
+            self._in_transaction = False
+
+    connection = BlockingRollbackConnection()
+    read_task = asyncio.create_task(
+        AsyncPostgresDeploymentLedgerReader(connection).read("orders_pipeline")
+    )
+    await connection.rollback_entered.wait()
+
+    read_task.cancel()
+    await anyio.lowlevel.checkpoint()
+    read_task.cancel()
+    await anyio.sleep(0.02)
+
+    assert read_task.done() is False
+    assert connection.in_transaction() is True
+    connection.rollback_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await read_task
+
+    assert connection.in_transaction() is False
+    assert connection.rollbacks == 1
+    assert connection.invalidations == 0
+    assert connection.closes == 0
+
+
+async def test_async_ledger_reader_invalidates_owned_connection_when_close_fails(
+    fake_async_sqlalchemy: None,
+) -> None:
+    class CloseFailingConnection(_FakeAsyncConnection):
+        async def close(self) -> None:
+            self.closes += 1
+            raise RuntimeError("synthetic close failure")
+
+    owned = CloseFailingConnection()
+    observed = await AsyncPostgresDeploymentLedgerReader(_FakeAsyncEngine(owned)).read(
+        "orders_pipeline"
+    )
+
+    assert observed.state is LedgerObservationState.UNAVAILABLE
+    assert observed.reason_code == "LEDGER_READ_FAILED"
+    assert owned.closes == 1
+    assert owned.invalidations == 1
 
 
 def test_async_inspection_rejects_mixed_mode_before_io(

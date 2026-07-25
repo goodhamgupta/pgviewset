@@ -1281,7 +1281,7 @@ class _AsyncDBAPI:
     def __init__(self, cursor: _AsyncCursor):
         self.value = cursor
 
-    def cursor(self) -> _AsyncCursor:
+    async def cursor(self) -> _AsyncCursor:
         return self.value
 
 
@@ -1335,7 +1335,7 @@ class _AsyncConnect:
         self.child = child
         self.connect_calls = 0
 
-    def connect(self) -> _AsyncContext:
+    async def connect(self) -> _AsyncContext:
         self.connect_calls += 1
         return _AsyncContext(self.child)
 
@@ -1361,6 +1361,112 @@ async def test_async_validator_supports_driver_sql_execute_engine_and_dbapi_shap
     engine = inputs[2]
     assert isinstance(engine, _AsyncConnect)
     assert engine.connect_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_async_validator_rejects_sync_cursor_protocol_before_sql() -> None:
+    class SyncCursor:
+        execute_calls = 0
+        fetch_calls = 0
+
+        async def __aenter__(self) -> SyncCursor:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, _sql: str) -> None:
+            self.execute_calls += 1
+
+        def fetchone(self) -> None:
+            self.fetch_calls += 1
+
+    class NativeCursorFactory:
+        def __init__(self) -> None:
+            self.value = SyncCursor()
+
+        async def cursor(self) -> SyncCursor:
+            return self.value
+
+    connection = NativeCursorFactory()
+    with pytest.raises(TypeError, match=r"cursor execute.*native async"):
+        await validate_logical_replication_async(connection, _config())
+    assert connection.value.execute_calls == 0
+    assert connection.value.fetch_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_async_validator_requires_and_owns_native_async_checkout_close() -> None:
+    class Connection:
+        def __init__(
+            self,
+            *,
+            close_mode: str,
+        ) -> None:
+            self.close_mode = close_mode
+            self.query_calls = 0
+            self.close_calls = 0
+            self.invalidations = 0
+
+        async def exec_driver_sql(self, sql: str) -> _MappingsResult:
+            self.query_calls += 1
+            if "has_function_privilege" in sql:
+                return _MappingsResult(
+                    {
+                        "can_read_control_system": True,
+                        "can_read_control_checkpoint": True,
+                    }
+                )
+            return _MappingsResult(_healthy_row())
+
+        async def invalidate(self) -> None:
+            self.invalidations += 1
+
+    class NativeCloseConnection(Connection):
+        async def close(self) -> None:
+            self.close_calls += 1
+            if self.close_mode == "fail":
+                raise RuntimeError("synthetic close failure")
+
+    class SyncCloseConnection(Connection):
+        def close(self) -> None:
+            self.close_calls += 1
+
+    class NoCloseConnection(Connection):
+        pass
+
+    class Engine:
+        def __init__(self, connection: Connection):
+            self.connection = connection
+
+        async def connect(self) -> Connection:
+            return self.connection
+
+    successful = NativeCloseConnection(close_mode="ok")
+    report = await validate_logical_replication_async(
+        Engine(successful),
+        _config(),
+        raise_on_error=True,
+    )
+    assert report.ok
+    assert successful.query_calls == 2
+    assert successful.close_calls == 1
+
+    for invalid in (
+        SyncCloseConnection(close_mode="sync"),
+        NoCloseConnection(close_mode="missing"),
+    ):
+        with pytest.raises(TypeError, match="native async close"):
+            await validate_logical_replication_async(Engine(invalid), _config())
+        assert invalid.query_calls == 0
+        assert invalid.close_calls == 0
+
+    failing = NativeCloseConnection(close_mode="fail")
+    with pytest.raises(ReplicationValidationError, match="details redacted"):
+        await validate_logical_replication_async(Engine(failing), _config())
+    assert failing.query_calls == 2
+    assert failing.close_calls == 1
+    assert failing.invalidations == 1
 
 
 @pytest.mark.asyncio

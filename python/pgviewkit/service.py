@@ -22,7 +22,7 @@ from uuid import UUID
 
 import anyio
 
-from ._async import BoundedSyncRunner
+from ._async import BoundedSyncRunner, complete_async_call
 from .backend import Backend
 from .compiler import quote_identifier, quote_sql_string
 from .errors import InvalidPipelineStateError, ServiceLifecycleError
@@ -468,7 +468,8 @@ class PGViewService:
         try:
             yield
         finally:
-            with anyio.CancelScope(shield=True):
+
+            async def release_admission() -> None:
                 async with self._lifecycle_condition:
                     if subscription_stop_signal is None:
                         self._active_unary -= 1
@@ -477,13 +478,28 @@ class PGViewService:
                         self._subscription_stop_signals.discard(subscription_stop_signal)
                     self._lifecycle_condition.notify_all()
 
+            await complete_async_call(release_admission)
+
+    @asynccontextmanager
+    async def unary_operation(self) -> AsyncIterator[None]:
+        """Admit router-owned unary work into the service lifecycle.
+
+        Service methods already hold this admission around their complete
+        operation. Integrations use this context for unary work implemented
+        outside those methods, such as static route metadata or an optional
+        deployment-inspection provider.
+        """
+
+        async with self._admit():
+            yield
+
     async def _wait_until_idle(self) -> None:
         async with self._lifecycle_condition:
             while self.active_operations:
                 await self._lifecycle_condition.wait()
 
     async def drain(self, *, timeout_s: float | None = None) -> None:
-        """Reject new work and wait for every already-admitted operation."""
+        """Reject new work, signal streams, and await admitted operations."""
 
         if timeout_s is not None and timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
@@ -491,7 +507,10 @@ class PGViewService:
             if self._lifecycle is PGViewServiceState.CLOSED:
                 return
             self._lifecycle = PGViewServiceState.DRAINING
+            stop_signals = tuple(self._subscription_stop_signals)
             self._lifecycle_condition.notify_all()
+        for stop_signal in stop_signals:
+            stop_signal.set()
         if timeout_s is None:
             await self._wait_until_idle()
         else:
@@ -520,12 +539,15 @@ class PGViewService:
         else:
             with anyio.fail_after(timeout_s):
                 await self._wait_until_idle()
-        with anyio.CancelScope(shield=True):
+
+        async def finish_close() -> None:
             async with self._lifecycle_condition:
                 if self.active_operations:
                     raise RuntimeError("service close lost its drain invariant")
                 self._lifecycle = PGViewServiceState.CLOSED
                 self._lifecycle_condition.notify_all()
+
+        await complete_async_call(finish_close)
 
     async def _call(self, function: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         operation = partial(_invoke_sync, function, args, kwargs)
@@ -601,7 +623,7 @@ class PGViewService:
         return view_name
 
     async def status(self) -> PipelineStatus:
-        async with self._admit():
+        async with self.unary_operation():
             with observe_operation(
                 self._observer,
                 pipeline_name=self.program.name,
@@ -631,7 +653,7 @@ class PGViewService:
         network read itself is deliberately outside the PostgreSQL lease.
         """
 
-        async with self._admit():
+        async with self.unary_operation():
             await self._guarded_subscription_probe()
 
     async def snapshot(
@@ -648,7 +670,7 @@ class PGViewService:
         and deletes can appear, disappear, or move between pages.
         """
 
-        async with self._admit():
+        async with self.unary_operation():
             with observe_operation(
                 self._observer,
                 pipeline_name=self.program.name,

@@ -15,6 +15,7 @@ from typing import Any
 from uuid import UUID
 
 import anyio
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -291,6 +292,22 @@ class _CallerOwnedBackend(_Backend):
         raise AssertionError("the service must not close a caller-owned backend")
 
 
+@dataclass
+class _FailingWebSocket:
+    send_failure: Exception
+    accepted: bool = False
+    close_calls: list[tuple[int, str]] = field(default_factory=list)
+
+    async def accept(self) -> None:
+        self.accepted = True
+
+    async def send_json(self, _message: Any) -> None:
+        raise self.send_failure
+
+    async def close(self, *, code: int, reason: str) -> None:
+        self.close_calls.append((code, reason))
+
+
 def _service(
     backend: _Backend | None = None,
     *,
@@ -316,12 +333,12 @@ def _service(
     )
 
 
-def _client(
+def _app(
     service: PGViewService,
     *,
     inspection_provider: Callable[[], DeploymentInspection] | None = None,
     async_inspection_provider: (Callable[[], Awaitable[DeploymentInspection]] | None) = None,
-) -> TestClient:
+) -> FastAPI:
     app = FastAPI()
     app.include_router(
         create_router(
@@ -330,7 +347,33 @@ def _client(
             async_inspection_provider=async_inspection_provider,
         )
     )
+    return app
+
+
+def _client(
+    service: PGViewService,
+    *,
+    inspection_provider: Callable[[], DeploymentInspection] | None = None,
+    async_inspection_provider: (Callable[[], Awaitable[DeploymentInspection]] | None) = None,
+) -> TestClient:
+    app = _app(
+        service,
+        inspection_provider=inspection_provider,
+        async_inspection_provider=async_inspection_provider,
+    )
     return TestClient(app)
+
+
+def _route_endpoint(app: FastAPI, path: str) -> Callable[..., Any]:
+    candidates = list(app.routes)
+    while candidates:
+        route = candidates.pop()
+        if getattr(route, "path", None) == path:
+            return route.endpoint
+        nested_router = getattr(route, "original_router", None)
+        if nested_router is not None:
+            candidates.extend(nested_router.routes)
+    raise AssertionError(f"route {path!r} was not registered")
 
 
 def _inspection() -> DeploymentInspection:
@@ -386,6 +429,110 @@ def test_async_deployment_route_awaits_provider_directly() -> None:
     assert response.status_code == 200
     assert response.json()["disposition"] == "apply"
     assert provider_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_mode", ["sync", "async"])
+@pytest.mark.parametrize("terminal_state", ["draining", "closed"])
+async def test_router_only_unary_routes_reject_after_open_without_provider_invocation(
+    provider_mode: str,
+    terminal_state: str,
+) -> None:
+    service = _service()
+    provider_calls = 0
+
+    def sync_provider() -> DeploymentInspection:
+        nonlocal provider_calls
+        provider_calls += 1
+        return _inspection()
+
+    async def async_provider() -> DeploymentInspection:
+        nonlocal provider_calls
+        provider_calls += 1
+        return _inspection()
+
+    app = (
+        _app(service, inspection_provider=sync_provider)
+        if provider_mode == "sync"
+        else _app(service, async_inspection_provider=async_provider)
+    )
+    if terminal_state == "closed":
+        await service.aclose()
+    else:
+        await service.drain()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        views_response = await client.get("/pgviewkit/views")
+        deployment_response = await client.get("/pgviewkit/deployment")
+
+    expected = {
+        "detail": {
+            "code": "PGVK_SERVICE_DRAINING",
+            "message": "pgviewkit service is shutting down",
+        }
+    }
+    assert views_response.status_code == 503
+    assert views_response.json() == expected
+    assert deployment_response.status_code == 503
+    assert deployment_response.json() == expected
+    assert provider_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_mode", ["sync", "async"])
+async def test_drain_waits_for_admitted_inspection_provider(provider_mode: str) -> None:
+    service = _service()
+    sync_entered = threading.Event()
+    sync_release = threading.Event()
+    async_entered = anyio.Event()
+    async_release = anyio.Event()
+
+    def sync_provider() -> DeploymentInspection:
+        sync_entered.set()
+        if not sync_release.wait(timeout=2):
+            raise RuntimeError("test inspection provider was not released")
+        return _inspection()
+
+    async def async_provider() -> DeploymentInspection:
+        async_entered.set()
+        await async_release.wait()
+        return _inspection()
+
+    app = (
+        _app(service, inspection_provider=sync_provider)
+        if provider_mode == "sync"
+        else _app(service, async_inspection_provider=async_provider)
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with anyio.fail_after(3):
+            request_task = asyncio.create_task(client.get("/pgviewkit/deployment"))
+            if provider_mode == "sync":
+                assert await anyio.to_thread.run_sync(sync_entered.wait, 2)
+            else:
+                await async_entered.wait()
+
+            drain_task = asyncio.create_task(service.drain())
+            while service.state is PGViewServiceState.OPEN:
+                await anyio.lowlevel.checkpoint()
+
+            assert service.state is PGViewServiceState.DRAINING
+            assert service.active_operations == 1
+            assert drain_task.done() is False
+
+            if provider_mode == "sync":
+                sync_release.set()
+            else:
+                async_release.set()
+
+            response = await request_task
+            await drain_task
+
+    assert response.status_code == 200
+    assert service.state is PGViewServiceState.DRAINING
+    assert service.active_operations == 0
+    await service.aclose()
 
 
 def test_deployment_provider_modes_are_exclusive_and_explicit() -> None:
@@ -1312,6 +1459,8 @@ async def test_direct_task_cancellation_waits_for_unary_worker_and_drain() -> No
     assert entered is True
     status_task.cancel()
     await anyio.sleep(0.02)
+    status_task.cancel()
+    await anyio.sleep(0.02)
 
     assert status_task.done() is False
     assert service.active_operations == 1
@@ -1327,6 +1476,42 @@ async def test_direct_task_cancellation_waits_for_unary_worker_and_drain() -> No
 
     assert backend.active_status_calls == 0
     assert service.active_operations == 0
+    assert service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_repeated_direct_cancellation_cannot_leak_unary_admission() -> None:
+    backend = _BlockingStatusBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_concurrency=1,
+    )
+    status_task = asyncio.create_task(service.status())
+
+    assert await anyio.to_thread.run_sync(backend.status_entered.wait, 2)
+    status_task.cancel()
+    await anyio.lowlevel.checkpoint()
+
+    # Keep the lifecycle condition unavailable after the worker returns. This
+    # forces admission cleanup to wait, where a second raw Task.cancel() used
+    # to abort the finally block and leak _active_unary permanently.
+    async with service._lifecycle_condition:
+        backend.status_release.set()
+        with anyio.fail_after(1):
+            while backend.active_status_calls:
+                await anyio.lowlevel.checkpoint()
+        await anyio.sleep(0.02)
+        status_task.cancel()
+        await anyio.lowlevel.checkpoint()
+        assert service.active_operations == 1
+        assert status_task.done() is False
+
+    with pytest.raises(asyncio.CancelledError):
+        await status_task
+    assert service.active_operations == 0
+    await service.aclose(timeout_s=1)
     assert service.state is PGViewServiceState.CLOSED
 
 
@@ -1464,6 +1649,46 @@ async def test_aclose_signals_blocked_stream_discards_batch_and_retains_permit()
     assert service.state is PGViewServiceState.CLOSED
     service._subscription_limiter.acquire_nowait()
     service._subscription_limiter.release()
+
+
+@pytest.mark.asyncio
+async def test_drain_signals_blocked_stream_and_remains_draining() -> None:
+    backend = _BlockingSubscriptionBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_subscription_concurrency=1,
+    )
+    received: list[SubscriptionBatch] = []
+    drain_finished = anyio.Event()
+
+    async def consume() -> None:
+        received.extend([batch async for batch in service.subscribe("artist_sales")])
+
+    async def drain() -> None:
+        await service.drain()
+        drain_finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume)
+        assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+        task_group.start_soon(drain)
+        with anyio.fail_after(1):
+            while service.state is PGViewServiceState.OPEN:
+                await anyio.lowlevel.checkpoint()
+
+        assert service.active_operations == 1
+        assert drain_finished.is_set() is False
+        backend.next_release.set()
+        with anyio.fail_after(1):
+            await drain_finished.wait()
+
+    assert received == []
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+    assert service.state is PGViewServiceState.DRAINING
+    await service.aclose()
 
 
 @pytest.mark.asyncio
@@ -2026,6 +2251,35 @@ def test_sse_encodes_batches_and_surfaces_terminal_stream_errors() -> None:
     assert "reliable" not in {parameter["name"] for parameter in parameters}
 
 
+@pytest.mark.asyncio
+async def test_early_sse_body_close_closes_subscription_before_body_completion() -> None:
+    backend = _Backend(batches=(_batch(sequence=1), _batch(sequence=2)))
+    service = _service(backend)
+    endpoint = _route_endpoint(
+        _app(service),
+        "/pgviewkit/views/{view_name}/events",
+    )
+
+    response = await endpoint(
+        view_name="artist_sales",
+        include_snapshot=True,
+        timeout_s=30.0,
+        max_batches=None,
+    )
+    body = response.body_iterator
+    first = await anext(body)
+
+    assert first.startswith(b"id: 1\n")
+    assert service.active_operations == 1
+    assert backend.stream_closed is False
+
+    await body.aclose()
+
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+    await service.aclose()
+
+
 def test_sse_rejects_unknown_view_before_sending_stream_headers() -> None:
     response = _client(_service()).get("/pgviewkit/views/private/events")
     assert response.status_code == 404
@@ -2105,6 +2359,36 @@ def test_websocket_streams_best_effort_snapshot_batches() -> None:
             },
         )
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["send", "disconnect"])
+async def test_websocket_send_exit_closes_subscription_before_handler_completion(
+    failure_kind: str,
+) -> None:
+    backend = _Backend(batches=(_batch(sequence=1), _batch(sequence=2)))
+    service = _service(backend)
+    endpoint = _route_endpoint(
+        _app(service),
+        "/pgviewkit/views/{view_name}/ws",
+    )
+    failure: Exception = (
+        RuntimeError("socket send failed")
+        if failure_kind == "send"
+        else WebSocketDisconnect(code=1001, reason="client disconnected")
+    )
+    websocket = _FailingWebSocket(failure)
+
+    await endpoint(websocket=websocket, view_name="artist_sales")
+
+    assert websocket.accepted is True
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+    if failure_kind == "send":
+        assert websocket.close_calls == [(1011, "subscription failed")]
+    else:
+        assert websocket.close_calls == []
+    await service.aclose()
 
 
 def test_websocket_rejects_unknown_views_with_application_close_code() -> None:

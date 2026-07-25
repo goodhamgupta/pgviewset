@@ -229,6 +229,22 @@ class _AsyncLock:
             self.shared_active -= 1
             self.cleanup_count += 1
 
+    @asynccontextmanager
+    async def acquire_connection(
+        self,
+        pipeline_name: str,
+    ) -> AsyncIterator[object]:
+        async with self.acquire(pipeline_name):
+            yield self
+
+    @asynccontextmanager
+    async def acquire_shared_connection(
+        self,
+        pipeline_name: str,
+    ) -> AsyncIterator[object]:
+        async with self.acquire_shared(pipeline_name):
+            yield self
+
 
 @dataclass
 class _AsyncLedger:
@@ -354,6 +370,42 @@ class _AsyncLedger:
                 self.owners.pop(pipeline_id, None)
             self.decommissioned.add(pipeline_name)
             self.releases += 1
+
+    @asynccontextmanager
+    async def admit_on_connection(
+        self,
+        _connection: object,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AsyncIterator[DeploymentAdmission]:
+        async with self.admit(*args, **kwargs) as admission:
+            yield admission
+
+    async def verify_on_connection(
+        self,
+        _connection: object,
+        *args: Any,
+        **kwargs: Any,
+    ) -> BackendPipelineIdentity:
+        return await self.verify(*args, **kwargs)
+
+    async def is_decommissioned_on_connection(
+        self,
+        _connection: object,
+        *args: Any,
+        **kwargs: Any,
+    ) -> bool:
+        return await self.is_decommissioned(*args, **kwargs)
+
+    @asynccontextmanager
+    async def release_on_connection(
+        self,
+        _connection: object,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AsyncIterator[None]:
+        async with self.release(*args, **kwargs):
+            yield
 
 
 @dataclass
@@ -806,6 +858,26 @@ async def test_direct_asyncio_cancel_waits_for_dispatched_backend_and_commit() -
 
 
 @pytest.mark.asyncio
+async def test_direct_cancel_remains_primary_over_late_dispatched_failure() -> None:
+    acquired = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail_after_acquire(mark_acquired: Callable[[], None]) -> None:
+        mark_acquired()
+        acquired.set()
+        await release.wait()
+        raise RuntimeError("late reconciliation failure")
+
+    task = asyncio.create_task(async_controller_module._run_dispatched(fail_after_acquire))
+    await acquired.wait()
+    task.cancel()
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
 async def test_direct_asyncio_cancel_during_ledger_cleanup_waits_for_unlock() -> None:
     cleanup_started = anyio.Event()
     cleanup_release = anyio.Event()
@@ -1194,7 +1266,7 @@ async def test_fused_shared_connection_keeps_lock_and_ledger_on_one_session() ->
     class ConnectionLedger(_AsyncLedger):
         connection_verifications = 0
 
-        def verify_on_connection(
+        async def verify_on_connection(
             self,
             observed_connection: object,
             pipeline_name: str,
@@ -1276,12 +1348,14 @@ async def test_fused_exclusive_control_plane_never_borrows_a_second_connection(
     class ConnectionLedger(_AsyncLedger):
         connectable = shared_connectable
 
-        def admit(
+        @asynccontextmanager
+        async def admit(
             self,
             *_args: Any,
             **_kwargs: Any,
-        ) -> Any:
+        ) -> AsyncIterator[DeploymentAdmission]:
             raise AssertionError("generic ledger admission must not be used")
+            yield  # pragma: no cover
 
         async def verify(self, *_args: Any, **_kwargs: Any) -> Any:
             raise AssertionError("generic ledger verification must not be used")
@@ -1293,8 +1367,14 @@ async def test_fused_exclusive_control_plane_never_borrows_a_second_connection(
         ) -> bool:
             raise AssertionError("generic tombstone read must not be used")
 
-        def release(self, *_args: Any, **_kwargs: Any) -> Any:
+        @asynccontextmanager
+        async def release(
+            self,
+            *_args: Any,
+            **_kwargs: Any,
+        ) -> AsyncIterator[None]:
             raise AssertionError("generic ledger release must not be used")
+            yield  # pragma: no cover
 
         @asynccontextmanager
         async def admit_on_connection(
@@ -1652,6 +1732,95 @@ def test_constructor_rejects_one_argument_schema_inspector_before_io() -> None:
     assert not backend.worker_threads
 
 
+@pytest.mark.parametrize(
+    ("component", "method_name"),
+    (
+        ("lock", "acquire"),
+        ("lock", "acquire_shared"),
+        ("ledger", "admit"),
+        ("ledger", "release"),
+        ("ledger", "verify"),
+        ("ledger", "is_decommissioned"),
+    ),
+)
+def test_constructor_rejects_sync_control_protocol_before_invocation(
+    component: str,
+    method_name: str,
+) -> None:
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    calls = 0
+
+    def sync_method(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("synchronous control protocol was invoked")
+
+    target = lock if component == "lock" else ledger
+    setattr(target, method_name, sync_method)
+
+    with pytest.raises(TypeError, match=rf"{method_name}.*native async"):
+        AsyncDeploymentController(
+            backend,  # type: ignore[arg-type]
+            lock,
+            ledger,
+            expected_sdk_version="0.324.0",
+            deployment_identity_key=_IDENTITY_KEY,
+            source_schema_inspector=_source_schema,
+        )
+
+    assert calls == 0
+    assert not lock.acquired
+    assert not backend.worker_threads
+
+
+@pytest.mark.parametrize(
+    ("component", "method_name"),
+    (
+        ("lock", "acquire_connection"),
+        ("lock", "acquire_shared_connection"),
+        ("ledger", "admit_on_connection"),
+        ("ledger", "release_on_connection"),
+        ("ledger", "verify_on_connection"),
+        ("ledger", "is_decommissioned_on_connection"),
+    ),
+)
+def test_constructor_rejects_sync_connection_bound_protocol_before_invocation(
+    component: str,
+    method_name: str,
+) -> None:
+    shared_connectable = object()
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    lock.connectable = shared_connectable
+    ledger.connectable = shared_connectable
+    backend = _Backend(lock)
+    calls = 0
+
+    def sync_method(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("synchronous connection-bound protocol was invoked")
+
+    target = lock if component == "lock" else ledger
+    setattr(target, method_name, sync_method)
+
+    with pytest.raises(TypeError, match=rf"{method_name}.*native async"):
+        AsyncDeploymentController(
+            backend,  # type: ignore[arg-type]
+            lock,
+            ledger,
+            expected_sdk_version="0.324.0",
+            deployment_identity_key=_IDENTITY_KEY,
+            source_schema_inspector=_source_schema,
+        )
+
+    assert calls == 0
+    assert not lock.acquired
+    assert not backend.worker_threads
+
+
 def test_constructor_rejects_nonidentical_connectables_on_same_pool_before_io() -> None:
     class SyncEngine:
         def __init__(self, pool: object) -> None:
@@ -1709,6 +1878,54 @@ def test_constructor_rejects_nonidentical_connectables_on_same_pool_before_io() 
 
     assert engine.connect_calls == 0
     assert other_engine_same_pool.connect_calls == 0
+    assert not backend.worker_threads
+
+
+@pytest.mark.asyncio
+async def test_direct_controller_rejects_source_alias_of_locked_pool_before_io() -> None:
+    class SyncEngine:
+        def __init__(self, pool: object) -> None:
+            self.pool = pool
+
+    class Engine:
+        def __init__(self, pool: object) -> None:
+            self.sync_engine = SyncEngine(pool)
+            self.connect_calls = 0
+
+        def connect(self) -> None:
+            self.connect_calls += 1
+            raise AssertionError("alias rejection performed a second checkout")
+
+    class Connection:
+        def __init__(self, engine: Engine) -> None:
+            self.engine = engine
+
+    pool = object()
+    control_engine = Engine(pool)
+    locked_connection = Connection(control_engine)
+    aliased_source_connection = Connection(control_engine)
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    lock.connectable = control_engine
+    ledger.connectable = control_engine
+    backend = _Backend(lock)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        resolver=lambda _config: aliased_source_connection,
+    )
+
+    with pytest.raises(
+        ControllerCompatibilityError,
+        match="connection resolution failed",
+    ):
+        await controller._postgres_state_groups_for_configs(
+            (_CDC_CONFIG,),
+            control_connection=locked_connection,
+        )
+
+    assert control_engine.connect_calls == 0
     assert not backend.worker_threads
 
 
@@ -1918,7 +2135,7 @@ async def test_fused_read_rejects_invalid_connection_bound_identity() -> None:
                 self.shared_active -= 1
 
     class ConnectionLedger(_AsyncLedger):
-        def verify_on_connection(self, *_args: Any, **_kwargs: Any) -> None:
+        async def verify_on_connection(self, *_args: Any, **_kwargs: Any) -> None:
             return None
 
     lock = ConnectionLock()

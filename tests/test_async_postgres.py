@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 
+import psycopg
 import pytest
+import sqlalchemy as sa
 
 import pgviewkit.postgres as postgres_module
 from pgviewkit.postgres import (
@@ -12,6 +14,7 @@ from pgviewkit.postgres import (
     postgres_cdc_pipeline_id,
     postgres_cdc_state_is_reset_async,
     reset_postgres_cdc_state_async,
+    validate_logical_replication_async,
 )
 
 URI = "postgresql://cdc:supersecret@db.internal:5433/chinook"
@@ -37,6 +40,14 @@ def _state_rows(pipeline_ids: Sequence[int]) -> dict[str, dict[int, int]]:
         relation: dict.fromkeys(pipeline_ids, 1)
         for relation in postgres_module._ETL_STATE_RELATIONS
     }
+
+
+def test_asyncpg_guarded_transaction_methods_are_recognized_as_native_async() -> None:
+    asyncpg = pytest.importorskip("asyncpg")
+
+    for method_name in ("start", "commit", "rollback"):
+        method = getattr(asyncpg.transaction.Transaction, method_name)
+        assert postgres_module._is_native_async_method(method)
 
 
 class _AsyncScalarResult:
@@ -183,6 +194,9 @@ class _SQLAlchemyAsyncConnection:
         self.store.transactions.append(transaction)
         return transaction
 
+    def in_transaction(self) -> bool:
+        return False
+
     async def execute(
         self,
         statement: object,
@@ -223,28 +237,14 @@ class _TrackingReadConnection:
         self.active = False
 
 
-class _AsyncEngineContext:
-    def __init__(self, engine: _SQLAlchemyAsyncEngine):
-        self.engine = engine
-
-    async def __aenter__(self) -> _SQLAlchemyAsyncConnection:
-        self.engine.enter_count += 1
-        return self.engine.connection
-
-    async def __aexit__(self, *_args: object) -> None:
-        self.engine.exit_count += 1
-
-
 class _SQLAlchemyAsyncEngine:
     def __init__(self, store: _AsyncStateStore):
         self.connection = _SQLAlchemyAsyncConnection(store)
         self.connect_count = 0
-        self.enter_count = 0
-        self.exit_count = 0
 
-    def connect(self) -> _AsyncEngineContext:
+    async def connect(self) -> _SQLAlchemyAsyncConnection:
         self.connect_count += 1
-        return _AsyncEngineContext(self)
+        return self.connection
 
 
 class _AsyncpgConnection:
@@ -270,6 +270,9 @@ class _AsyncpgConnection:
         self.store.transactions.append(transaction)
         return transaction
 
+    def is_in_transaction(self) -> bool:
+        return False
+
     async def fetchval(self, sql: str, *arguments: object) -> object:
         result = await self.store.run(sql, self._parameters(sql, arguments))
         return result.scalar_one()
@@ -291,7 +294,7 @@ async def test_async_state_check_detects_each_relation_and_releases_engine_conne
     engine = _SQLAlchemyAsyncEngine(store)
 
     assert await postgres_cdc_state_is_reset_async(engine, [config]) is False
-    assert engine.connect_count == engine.enter_count == engine.exit_count == 1
+    assert engine.connect_count == engine.connection.close_count == 1
 
 
 @pytest.mark.parametrize(
@@ -358,6 +361,97 @@ async def test_async_state_operations_reject_invalid_groups_before_database_acce
     assert engine.connect_count == 0
 
 
+async def test_public_async_postgres_helpers_reject_sync_sqlalchemy_before_io() -> None:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    checkouts = 0
+
+    @sa.event.listens_for(engine, "checkout")
+    def checkout(*_args: object) -> None:
+        nonlocal checkouts
+        checkouts += 1
+
+    with pytest.raises(TypeError, match="synchronous connectable"):
+        await validate_logical_replication_async(engine, _config())
+    with pytest.raises(TypeError, match="synchronous connectable"):
+        await postgres_cdc_state_is_reset_async(engine, [_config()])
+    with pytest.raises(TypeError, match="synchronous connectable"):
+        await reset_postgres_cdc_state_async(
+            engine,
+            [_config()],
+            destructive_acknowledged=True,
+        )
+    assert checkouts == 0
+
+    with engine.connect() as connection:
+        statements = 0
+
+        @sa.event.listens_for(engine, "before_cursor_execute")
+        def before_cursor_execute(*_args: object) -> None:
+            nonlocal statements
+            statements += 1
+
+        with pytest.raises(TypeError, match="synchronous connectable"):
+            await validate_logical_replication_async(connection, _config())
+        with pytest.raises(TypeError, match="synchronous connectable"):
+            await postgres_cdc_state_is_reset_async(connection, [_config()])
+        with pytest.raises(TypeError, match="synchronous connectable"):
+            await reset_postgres_cdc_state_async(
+                connection,
+                [_config()],
+                destructive_acknowledged=True,
+            )
+
+        assert statements == 0
+        assert connection.in_transaction() is False
+
+    engine.dispose()
+
+
+async def test_bare_psycopg_async_connection_is_borrowed_and_state_rejected_before_sql() -> None:
+    connection = psycopg.AsyncConnection.__new__(psycopg.AsyncConnection)
+
+    async with postgres_module._async_connectable_context(connection) as borrowed:
+        assert borrowed is connection
+
+    with pytest.raises(TypeError, match="bare psycopg AsyncConnection"):
+        await validate_logical_replication_async(connection, _config())
+    with pytest.raises(TypeError, match="bare psycopg AsyncConnection"):
+        await postgres_cdc_state_is_reset_async(connection, [_config()])
+    with pytest.raises(TypeError, match="bare psycopg AsyncConnection"):
+        await reset_postgres_cdc_state_async(
+            connection,
+            [_config()],
+            destructive_acknowledged=True,
+        )
+
+
+@pytest.mark.parametrize("method_name", ["connect", "execute", "cursor"])
+async def test_public_async_postgres_helpers_reject_sync_ducks_before_io(
+    method_name: str,
+) -> None:
+    class SyncDuck:
+        calls = 0
+
+    duck = SyncDuck()
+
+    def synchronous_method(*_args: object, **_kwargs: object) -> None:
+        duck.calls += 1
+        raise AssertionError(f"synchronous {method_name} was called")
+
+    setattr(duck, method_name, synchronous_method)
+    with pytest.raises(TypeError, match="native async"):
+        await validate_logical_replication_async(duck, _config())
+    with pytest.raises(TypeError, match="native async"):
+        await postgres_cdc_state_is_reset_async(duck, [_config()])
+    with pytest.raises(TypeError, match="native async"):
+        await reset_postgres_cdc_state_async(
+            duck,
+            [_config()],
+            destructive_acknowledged=True,
+        )
+    assert duck.calls == 0
+
+
 async def test_async_state_check_redacts_and_detaches_database_failures() -> None:
     connection = _SQLAlchemyAsyncConnection(_AsyncStateStore(fail_on_sql="to_regclass"))
 
@@ -394,6 +488,106 @@ async def test_async_reset_requires_literal_ack_before_database_access() -> None
         )
 
     assert engine.connect_count == 0
+
+
+async def test_async_reset_rejects_caller_transaction_before_mutation_io() -> None:
+    class ActiveSQLAlchemyConnection(_SQLAlchemyAsyncConnection):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.begin_calls = 0
+            self.execute_calls = 0
+
+        def in_transaction(self) -> bool:
+            return True
+
+        def begin(self) -> _AsyncStateTransaction:
+            self.begin_calls += 1
+            return super().begin()
+
+        async def execute(
+            self,
+            statement: object,
+            parameters: Mapping[str, object] | None = None,
+        ) -> _AsyncScalarResult:
+            self.execute_calls += 1
+            return await super().execute(statement, parameters)
+
+    class ActiveAsyncpgConnection(_AsyncpgConnection):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.transaction_calls = 0
+            self.query_calls = 0
+
+        def is_in_transaction(self) -> bool:
+            return True
+
+        def transaction(self) -> _AsyncStateTransaction:
+            self.transaction_calls += 1
+            return super().transaction()
+
+        async def fetchval(self, sql: str, *arguments: object) -> object:
+            self.query_calls += 1
+            return await super().fetchval(sql, *arguments)
+
+        async def execute(self, sql: str, *arguments: object) -> str:
+            self.query_calls += 1
+            return await super().execute(sql, *arguments)
+
+    sqlalchemy_connection = ActiveSQLAlchemyConnection(_AsyncStateStore())
+    asyncpg_connection = ActiveAsyncpgConnection(_AsyncStateStore())
+    for connection in (sqlalchemy_connection, asyncpg_connection):
+        with pytest.raises(PostgresConfigurationError, match="idle async PostgreSQL"):
+            await reset_postgres_cdc_state_async(
+                connection,
+                [_config()],
+                destructive_acknowledged=True,
+            )
+
+    assert sqlalchemy_connection.begin_calls == 0
+    assert sqlalchemy_connection.execute_calls == 0
+    assert sqlalchemy_connection.in_transaction() is True
+    assert asyncpg_connection.transaction_calls == 0
+    assert asyncpg_connection.query_calls == 0
+    assert asyncpg_connection.is_in_transaction() is True
+
+
+async def test_async_reset_rejects_sync_transaction_protocol_before_state_sql() -> None:
+    class SyncTransaction:
+        calls = 0
+
+        def start(self) -> None:
+            self.calls += 1
+
+        def commit(self) -> None:
+            self.calls += 1
+
+        def rollback(self) -> None:
+            self.calls += 1
+
+    class Connection:
+        def __init__(self) -> None:
+            self.transaction = SyncTransaction()
+            self.execute_calls = 0
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def begin(self) -> SyncTransaction:
+            return self.transaction
+
+        async def execute(self, *_args: object, **_kwargs: object) -> object:
+            self.execute_calls += 1
+            raise AssertionError("state SQL executed with a sync transaction")
+
+    connection = Connection()
+    with pytest.raises(TypeError, match="missing required operations"):
+        await reset_postgres_cdc_state_async(
+            connection,
+            [_config()],
+            destructive_acknowledged=True,
+        )
+    assert connection.transaction.calls == 0
+    assert connection.execute_calls == 0
 
 
 async def test_async_reset_refuses_incomplete_store_and_active_slots() -> None:
@@ -465,7 +659,7 @@ async def test_async_reset_is_exact_commits_verifies_and_preserves_unrelated_sta
     )
 
     assert reset_ids == tuple(sorted(target_unsigned_ids))
-    assert engine.connect_count == engine.enter_count == engine.exit_count == 2
+    assert engine.connect_count == engine.connection.close_count == 2
     assert store.transactions[0].started is True
     assert store.transactions[0].committed is True
     assert store.transactions[0].rolled_back is False
@@ -584,4 +778,180 @@ async def test_async_reset_cancellation_rolls_back_rows_releases_owned_connectio
     assert store.transactions[0].committed is False
     assert store.rows == original_rows
     assert store.slots == {}
-    assert engine.connect_count == engine.enter_count == engine.exit_count == 1
+    assert engine.connect_count == engine.connection.close_count == 1
+
+
+async def test_async_reset_repeated_cancel_waits_for_borrowed_commit() -> None:
+    class BlockingCommitTransaction(_AsyncStateTransaction):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.commit_started = asyncio.Event()
+            self.commit_release = asyncio.Event()
+
+        async def commit(self) -> None:
+            self.commit_started.set()
+            await self.commit_release.wait()
+            await super().commit()
+
+    class BorrowedConnection(_SQLAlchemyAsyncConnection):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.transaction = BlockingCommitTransaction(store)
+            self.invalidations = 0
+
+        def in_transaction(self) -> bool:
+            return self.transaction.started and not (
+                self.transaction.committed or self.transaction.rolled_back
+            )
+
+        def begin(self) -> BlockingCommitTransaction:
+            self.store.transactions.append(self.transaction)
+            return self.transaction
+
+        async def invalidate(self) -> None:
+            self.invalidations += 1
+
+    config = _config()
+    connection = BorrowedConnection(
+        _AsyncStateStore(rows=_state_rows([_signed_pipeline_id(config)]))
+    )
+    reset = asyncio.create_task(
+        reset_postgres_cdc_state_async(
+            connection,
+            [config],
+            destructive_acknowledged=True,
+        )
+    )
+    await connection.transaction.commit_started.wait()
+    reset.cancel()
+    await asyncio.sleep(0)
+    reset.cancel()
+    await asyncio.sleep(0)
+    assert reset.done() is False
+    connection.transaction.commit_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await reset
+
+    assert connection.transaction.committed is True
+    assert connection.transaction.rolled_back is False
+    assert connection.invalidations == 0
+    assert connection.close_count == 0
+    assert connection.in_transaction() is False
+
+
+async def test_async_reset_commit_and_rollback_failure_invalidates_before_cancellation() -> None:
+    class FailingTransaction(_AsyncStateTransaction):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.commit_started = asyncio.Event()
+            self.commit_release = asyncio.Event()
+            self.rollback_started = asyncio.Event()
+            self.rollback_release = asyncio.Event()
+
+        async def commit(self) -> None:
+            self.commit_started.set()
+            await self.commit_release.wait()
+            raise RuntimeError("synthetic uncertain commit")
+
+        async def rollback(self) -> None:
+            self.rollback_started.set()
+            await self.rollback_release.wait()
+            raise RuntimeError("synthetic rollback failure")
+
+    class BorrowedConnection(_SQLAlchemyAsyncConnection):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.transaction = FailingTransaction(store)
+            self.invalidations = 0
+
+        def in_transaction(self) -> bool:
+            return self.transaction.started and not self.transaction.committed
+
+        def begin(self) -> FailingTransaction:
+            self.store.transactions.append(self.transaction)
+            return self.transaction
+
+        async def invalidate(self) -> None:
+            self.invalidations += 1
+
+    config = _config()
+    connection = BorrowedConnection(
+        _AsyncStateStore(rows=_state_rows([_signed_pipeline_id(config)]))
+    )
+    reset = asyncio.create_task(
+        reset_postgres_cdc_state_async(
+            connection,
+            [config],
+            destructive_acknowledged=True,
+        )
+    )
+    await connection.transaction.commit_started.wait()
+    reset.cancel()
+    await asyncio.sleep(0)
+    reset.cancel()
+    connection.transaction.commit_release.set()
+    await connection.transaction.rollback_started.wait()
+    reset.cancel()
+    await asyncio.sleep(0)
+    assert reset.done() is False
+    connection.transaction.rollback_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await reset
+
+    assert connection.invalidations == 1
+    assert connection.close_count == 0
+
+
+async def test_asyncpg_shaped_reset_terminates_after_rollback_failure() -> None:
+    class FailingRollbackTransaction(_AsyncStateTransaction):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.rollback_started = asyncio.Event()
+            self.rollback_release = asyncio.Event()
+
+        async def rollback(self) -> None:
+            self.rollback_started.set()
+            await self.rollback_release.wait()
+            raise RuntimeError("synthetic asyncpg rollback failure")
+
+    class AsyncpgShapedConnection(_AsyncpgConnection):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.value = FailingRollbackTransaction(store)
+            self.terminated = False
+
+        def transaction(self) -> FailingRollbackTransaction:
+            self.store.transactions.append(self.value)
+            return self.value
+
+        async def terminate(self) -> None:
+            self.terminated = True
+
+    config = _config()
+    unsigned_id = postgres_cdc_pipeline_id(config)
+    signed_id = _signed_pipeline_id(config)
+    store = _AsyncStateStore(
+        rows=_state_rows([signed_id]),
+        slots={f"supabase_etl_apply_{unsigned_id}": False},
+        block_on_sql="DELETE FROM etl.destination_tables_metadata",
+    )
+    connection = AsyncpgShapedConnection(store)
+    reset = asyncio.create_task(
+        reset_postgres_cdc_state_async(
+            connection,
+            [config],
+            destructive_acknowledged=True,
+        )
+    )
+    await store.block_started.wait()
+    reset.cancel()
+    await connection.value.rollback_started.wait()
+    reset.cancel()
+    await asyncio.sleep(0)
+    assert reset.done() is False
+    connection.value.rollback_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await reset
+
+    assert connection.terminated is True
+    assert connection.close_count == 0

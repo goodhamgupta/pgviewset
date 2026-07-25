@@ -469,13 +469,13 @@ caller-owned Feldera backend.
 
 `PGViewService` has a monotonic `OPEN -> DRAINING -> CLOSED` lifecycle. `OPEN`
 admits work. `drain()` moves to `DRAINING`, rejects every new unary call and
-subscription, and waits for already-admitted work, but deliberately remains
-`DRAINING`. `aclose()` also moves to `DRAINING`, signals active subscriptions,
-waits for unary workers, blocking subscription workers, iterator cleanup, and
-observer completion, then enters `CLOSED`. A timeout leaves the service in
-`DRAINING`; release the blocked resource and call `aclose()` again. Calls are
-idempotent and never reopen the service or close caller-owned backend/database
-resources.
+subscription, signals active subscriptions, and waits for already-admitted
+work, but deliberately remains `DRAINING`. `aclose()` performs the same drain,
+then waits for unary workers, blocking subscription workers, iterator cleanup,
+and observer completion before entering `CLOSED`. A timeout leaves the service
+in `DRAINING`; release the blocked resource and call `aclose()` again. Calls
+are idempotent and never reopen the service or close caller-owned
+backend/database resources.
 
 A yielded async subscription is suspended in consumer-owned code while still
 holding its lifetime admission and concurrency permit. Service shutdown can set

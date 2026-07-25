@@ -14,11 +14,15 @@ pipeline starts.
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
+
+from ._async import complete_async_call
 
 if TYPE_CHECKING:
     from sqlalchemy import MetaData
@@ -193,6 +197,57 @@ def _require_sqlalchemy() -> tuple[Any, Any]:
             "SQLAlchemy 2.x is required for schema reflection and registration"
         ) from exc
     return sqlalchemy, postgresql
+
+
+def _is_native_async_callable(value: Any) -> bool:
+    try:
+        unwrapped = inspect.unwrap(value)
+    except (TypeError, ValueError):
+        unwrapped = value
+    if inspect.iscoroutinefunction(unwrapped):
+        return True
+    return any(
+        inspect.iscoroutinefunction(base.__dict__.get("__call__")) for base in type(value).__mro__
+    )
+
+
+def _require_async_reflection_bind(bind: Any) -> None:
+    sqlalchemy, _ = _require_sqlalchemy()
+    sqlalchemy_asyncio = importlib.import_module("sqlalchemy.ext.asyncio")
+    if isinstance(
+        bind,
+        (
+            sqlalchemy_asyncio.AsyncEngine,
+            sqlalchemy_asyncio.AsyncConnection,
+        ),
+    ):
+        return
+    if isinstance(
+        bind,
+        (
+            sqlalchemy.engine.Engine,
+            sqlalchemy.engine.Connection,
+        ),
+    ):
+        raise SQLAlchemyIntegrationError(
+            "async reflection requires SQLAlchemy AsyncEngine or AsyncConnection; "
+            "a synchronous bind is not executed on the event loop"
+        )
+    run_sync = getattr(bind, "run_sync", None)
+    if callable(run_sync):
+        if _is_native_async_callable(run_sync):
+            return
+        raise SQLAlchemyIntegrationError(
+            "async reflection run_sync must be a native async callable"
+        )
+    connect = getattr(bind, "connect", None)
+    if callable(connect):
+        if _is_native_async_callable(connect):
+            return
+        raise SQLAlchemyIntegrationError("async reflection connect must be a native async callable")
+    raise SQLAlchemyIntegrationError(
+        "async reflection expects SQLAlchemy AsyncConnection or AsyncEngine"
+    )
 
 
 def _postgres_type_sql(type_: Any) -> str:
@@ -695,6 +750,138 @@ def reflect_metadata(
     return register_metadata(metadata, require_primary_key=require_primary_key)
 
 
+@asynccontextmanager
+async def _async_reflection_connection(bind: Any) -> AsyncIterator[Any]:
+    """Own one async-engine checkout through cancellation-safe cleanup."""
+
+    resource = bind.connect()
+    enter = getattr(resource, "__aenter__", None)
+    exit_context = getattr(resource, "__aexit__", None)
+    if callable(enter) and callable(exit_context):
+        if not _is_native_async_callable(enter) or not _is_native_async_callable(exit_context):
+            raise SQLAlchemyIntegrationError(
+                "async engine checkout context methods must be native async callables"
+            )
+        connection = await enter()
+    elif inspect.isawaitable(resource):
+        resolved = await resource
+        enter = getattr(resolved, "__aenter__", None)
+        exit_context = getattr(resolved, "__aexit__", None)
+        if callable(enter) and callable(exit_context):
+            if not _is_native_async_callable(enter) or not _is_native_async_callable(exit_context):
+                raise SQLAlchemyIntegrationError(
+                    "async engine checkout context methods must be native async callables"
+                )
+            connection = await enter()
+        else:
+            connection = resolved
+            exit_context = None
+    else:
+        raise SQLAlchemyIntegrationError(
+            "native async connect must return an awaitable connection or async connection context"
+        )
+    close = getattr(connection, "close", None)
+    close_method = cast(Callable[[], Any] | None, close) if callable(close) else None
+    if exit_context is None and (
+        close_method is None or not _is_native_async_callable(close_method)
+    ):
+        raise SQLAlchemyIntegrationError(
+            "an async engine checkout must expose native async close()"
+        )
+    body_error: BaseException | None = None
+    try:
+        yield connection
+    except BaseException as exc:
+        body_error = exc
+        raise
+    finally:
+
+        async def close_checkout() -> None:
+            try:
+                if exit_context is None:
+                    assert close_method is not None
+                    result = close_method()
+                else:
+                    result = (
+                        exit_context(None, None, None)
+                        if body_error is None
+                        else exit_context(
+                            type(body_error),
+                            body_error,
+                            body_error.__traceback__,
+                        )
+                    )
+                if inspect.isawaitable(result):
+                    await result
+            except BaseException:
+                invalidate = getattr(connection, "invalidate", None)
+                if callable(invalidate) and _is_native_async_callable(invalidate):
+                    with suppress(BaseException):
+                        invalidated = invalidate()
+                        if inspect.isawaitable(invalidated):
+                            await invalidated
+                raise
+
+        try:
+            await complete_async_call(close_checkout)
+        except BaseException:
+            if body_error is None:
+                raise
+
+
+@asynccontextmanager
+async def _async_reflection_read_connection(connection: Any) -> AsyncIterator[Any]:
+    """Restore only an implicit transaction created by package reflection."""
+
+    in_transaction = getattr(connection, "in_transaction", None)
+    rollback = getattr(connection, "rollback", None)
+    invalidate = getattr(connection, "invalidate", None)
+    if callable(rollback) and not _is_native_async_callable(rollback):
+        raise SQLAlchemyIntegrationError(
+            "async reflection rollback() must be a native async callable"
+        )
+    transaction_probe = (
+        cast(Callable[[], Any], in_transaction) if callable(in_transaction) else None
+    )
+    rollback_call = cast(Callable[[], Any], rollback) if callable(rollback) else None
+    restore_idle = (
+        transaction_probe is not None
+        and rollback_call is not None
+        and not bool(transaction_probe())
+    )
+    body_error: BaseException | None = None
+    try:
+        yield connection
+    except BaseException as exc:
+        body_error = exc
+        raise
+    finally:
+        if (
+            restore_idle
+            and transaction_probe is not None
+            and rollback_call is not None
+            and bool(transaction_probe())
+        ):
+
+            async def rollback_or_invalidate() -> None:
+                try:
+                    result = rollback_call()
+                    if inspect.isawaitable(result):
+                        await result
+                except BaseException:
+                    if callable(invalidate) and _is_native_async_callable(invalidate):
+                        invalidated = invalidate()
+                        if inspect.isawaitable(invalidated):
+                            await invalidated
+                    raise
+
+            try:
+                await complete_async_call(rollback_or_invalidate)
+            except BaseException:
+                if body_error is None:
+                    raise
+
+
 async def reflect_table_async(
     bind: Any,
     table_name: str,
@@ -709,19 +896,21 @@ async def reflect_table_async(
     through SQLAlchemy's supported ``run_sync`` bridge.
     """
 
+    _require_async_reflection_bind(bind)
     if hasattr(bind, "run_sync"):
-        reflected = await bind.run_sync(
-            lambda connection: reflect_table(
-                connection,
-                table_name,
-                schema=schema,
-                feldera_name=feldera_name,
-                require_primary_key=require_primary_key,
+        async with _async_reflection_read_connection(bind):
+            reflected = await bind.run_sync(
+                lambda connection: reflect_table(
+                    connection,
+                    table_name,
+                    schema=schema,
+                    feldera_name=feldera_name,
+                    require_primary_key=require_primary_key,
+                )
             )
-        )
         return cast(SQLAlchemyTableRegistration, reflected)
     if hasattr(bind, "connect"):
-        async with bind.connect() as connection:
+        async with _async_reflection_connection(bind) as connection:
             return await reflect_table_async(
                 connection,
                 table_name,
@@ -743,18 +932,20 @@ async def reflect_metadata_async(
 ) -> tuple[SQLAlchemyTableRegistration, ...]:
     """Async SQLAlchemy counterpart to :func:`reflect_metadata`."""
 
+    _require_async_reflection_bind(bind)
     if hasattr(bind, "run_sync"):
-        reflected = await bind.run_sync(
-            lambda connection: reflect_metadata(
-                connection,
-                schema=schema,
-                only=only,
-                require_primary_key=require_primary_key,
+        async with _async_reflection_read_connection(bind):
+            reflected = await bind.run_sync(
+                lambda connection: reflect_metadata(
+                    connection,
+                    schema=schema,
+                    only=only,
+                    require_primary_key=require_primary_key,
+                )
             )
-        )
         return cast(tuple[SQLAlchemyTableRegistration, ...], reflected)
     if hasattr(bind, "connect"):
-        async with bind.connect() as connection:
+        async with _async_reflection_connection(bind) as connection:
             return await reflect_metadata_async(
                 connection,
                 schema=schema,

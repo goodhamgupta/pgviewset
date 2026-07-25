@@ -15,17 +15,17 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import inspect
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
-from types import TracebackType
 from typing import Any, Literal, NoReturn, cast
 from urllib.parse import unquote, urlsplit
 
-import anyio
+from ._async import complete_async_call
 
 CheckSeverity = Literal["warning", "error"]
 
@@ -949,34 +949,7 @@ async def _complete_async_operation(
 ) -> Any:
     """Finish one cleanup operation before surfacing direct task cancellation."""
 
-    completed = anyio.Event()
-    outcome: list[tuple[bool, Any, TracebackType | None]] = []
-
-    async def invoke() -> None:
-        try:
-            with anyio.CancelScope(shield=True):
-                value = await operation()
-        except BaseException as exc:
-            outcome.append((False, exc, exc.__traceback__))
-        else:
-            outcome.append((True, value, None))
-        finally:
-            completed.set()
-
-    async with anyio.create_task_group() as task_group:
-        task_group.start_soon(invoke)
-        try:
-            await completed.wait()
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await completed.wait()
-            raise
-
-    succeeded, value, traceback = outcome[0]
-    if not succeeded:
-        error = cast(BaseException, value)
-        raise error.with_traceback(traceback)
-    return value
+    return await complete_async_call(operation)
 
 
 class _AsyncPostgresShapeError(TypeError):
@@ -1053,14 +1026,120 @@ async def _async_state_execute(
 
 async def _close_async_resource(resource: Any) -> None:
     close = getattr(resource, "close", None)
-    if callable(close):
-        await _await_if_needed(close())
+    if not callable(close) or not _is_native_async_method(close):
+        raise _AsyncPostgresShapeError(
+            "an owned async PostgreSQL checkout must expose native async close()"
+        )
+    await close()
+
+
+def _is_native_async_method(value: Any) -> bool:
+    try:
+        unwrapped = inspect.unwrap(value)
+    except (TypeError, ValueError):
+        unwrapped = value
+    if inspect.iscoroutinefunction(unwrapped):
+        return True
+    return any(
+        inspect.iscoroutinefunction(base.__dict__.get("__call__")) for base in type(value).__mro__
+    )
+
+
+def _is_known_async_postgres_connection(connectable: Any) -> bool:
+    try:
+        from sqlalchemy.ext.asyncio import AsyncConnection
+    except ImportError:  # pragma: no cover - project dependency
+        pass
+    else:
+        if isinstance(connectable, AsyncConnection):
+            return True
+
+    try:
+        from psycopg import AsyncConnection as PsycopgAsyncConnection
+    except ImportError:  # pragma: no cover - optional PostgreSQL extra
+        pass
+    else:
+        if isinstance(connectable, PsycopgAsyncConnection):
+            return True
+
+    try:
+        asyncpg = importlib.import_module("asyncpg")
+    except ImportError:  # pragma: no cover - optional downstream driver
+        return False
+    return isinstance(connectable, asyncpg.Connection)
+
+
+def _is_known_async_postgres_connectable(connectable: Any) -> bool:
+    if _is_known_async_postgres_connection(connectable):
+        return True
+    try:
+        from sqlalchemy.ext.asyncio import AsyncEngine
+    except ImportError:  # pragma: no cover - project dependency
+        return False
+    return isinstance(connectable, AsyncEngine)
+
+
+def _reject_bare_psycopg_async_connection(connection: Any) -> None:
+    try:
+        from psycopg import AsyncConnection as PsycopgAsyncConnection
+    except ImportError:  # pragma: no cover - optional PostgreSQL extra
+        return
+    if isinstance(connection, PsycopgAsyncConnection):
+        raise _AsyncPostgresShapeError(
+            "standalone async PostgreSQL helpers support SQLAlchemy "
+            "AsyncConnection/AsyncEngine and asyncpg connections; bare "
+            "psycopg AsyncConnection is not executed directly"
+        )
+
+
+def _require_async_postgres_connectable_shape(connectable: Any) -> None:
+    try:
+        from sqlalchemy.engine import Connection, Engine
+    except ImportError:  # pragma: no cover - project dependency
+        pass
+    else:
+        if isinstance(connectable, (Engine, Connection)):
+            raise _AsyncPostgresShapeError(
+                "async PostgreSQL helpers require SQLAlchemy AsyncEngine or "
+                "AsyncConnection; a synchronous connectable is not executed on "
+                "the event loop"
+            )
+
+    if _is_known_async_postgres_connectable(connectable):
+        return
+
+    async_methods = 0
+    for name in (
+        "connect",
+        "fetchrow",
+        "fetchval",
+        "exec_driver_sql",
+        "execute",
+        "cursor",
+    ):
+        method = getattr(connectable, name, None)
+        if not callable(method):
+            continue
+        if not _is_native_async_method(method):
+            raise _AsyncPostgresShapeError(
+                f"async PostgreSQL helper method {name}() must be a native async callable"
+            )
+        async_methods += 1
+    if not async_methods:
+        raise _AsyncPostgresShapeError(
+            "Expected SQLAlchemy AsyncEngine/AsyncConnection or a native async "
+            "PostgreSQL connection"
+        )
 
 
 @asynccontextmanager
 async def _async_connectable_context(connectable: Any) -> AsyncIterator[Any]:
     """Borrow a caller connection or cancellation-safely own an engine connection."""
 
+    _require_async_postgres_connectable_shape(connectable)
+    if _is_known_async_postgres_connection(connectable):
+        yield connectable
+        return
     connect = getattr(connectable, "connect", None)
     if not callable(connect):
         yield connectable
@@ -1068,28 +1147,69 @@ async def _async_connectable_context(connectable: Any) -> AsyncIterator[Any]:
 
     resource = connect()
     context_exit: Any = None
-    if hasattr(resource, "__aenter__") and hasattr(resource, "__aexit__"):
-        connection = await resource.__aenter__()
-        context_exit = resource.__aexit__
-    else:
-        connection = await _await_if_needed(resource)
 
-    body_failed = True
+    async def enter_or_resolve(value: Any) -> tuple[Any, Any | None]:
+        enter_context = getattr(value, "__aenter__", None)
+        exit_context = getattr(value, "__aexit__", None)
+        if not callable(enter_context) and not callable(exit_context):
+            if inspect.isawaitable(value):
+                return await enter_or_resolve(await value)
+            return value, None
+        if (
+            not callable(enter_context)
+            or not callable(exit_context)
+            or not _is_native_async_method(enter_context)
+            or not _is_native_async_method(exit_context)
+        ):
+            raise _AsyncPostgresShapeError(
+                "an async PostgreSQL checkout context must expose native async "
+                "__aenter__() and __aexit__()"
+            )
+        return await enter_context(), exit_context
+
+    connection, context_exit = await enter_or_resolve(resource)
+    if context_exit is None:
+        close = getattr(connection, "close", None)
+        if not callable(close) or not _is_native_async_method(close):
+            raise _AsyncPostgresShapeError(
+                "an owned async PostgreSQL checkout must expose native async close()"
+            )
+
+    body_error: BaseException | None = None
     try:
+        _require_async_postgres_connectable_shape(connection)
         yield connection
-        body_failed = False
+    except BaseException as exc:
+        body_error = exc
+        raise
     finally:
+
+        async def close_owned_connection() -> None:
+            try:
+                if context_exit is not None:
+                    exit_args = (
+                        (None, None, None)
+                        if body_error is None
+                        else (
+                            type(body_error),
+                            body_error,
+                            body_error.__traceback__,
+                        )
+                    )
+                    await _await_if_needed(context_exit(*exit_args))
+                else:
+                    await _close_async_resource(connection)
+            except BaseException:
+                invalidate = getattr(connection, "invalidate", None)
+                if callable(invalidate) and _is_native_async_method(invalidate):
+                    with suppress(BaseException):
+                        await invalidate()
+                raise
+
         try:
-            if context_exit is not None:
-                await _complete_async_operation(
-                    lambda: context_exit(None, None, None),
-                )
-            else:
-                await _complete_async_operation(
-                    lambda: _close_async_resource(connection),
-                )
+            await _complete_async_operation(close_owned_connection)
         except BaseException:
-            if not body_failed:
+            if body_error is None:
                 raise
 
 
@@ -1101,6 +1221,14 @@ async def _async_read_connectable_context(connectable: Any) -> AsyncIterator[Any
         in_transaction = getattr(connection, "in_transaction", None)
         rollback = getattr(connection, "rollback", None)
         invalidate = getattr(connection, "invalidate", None)
+        if (
+            callable(rollback)
+            and not _is_known_async_postgres_connection(connection)
+            and not _is_native_async_method(rollback)
+        ):
+            raise _AsyncPostgresShapeError(
+                "async PostgreSQL rollback() must be a native async callable"
+            )
         transaction_probe = (
             cast(Callable[[], Any], in_transaction) if callable(in_transaction) else None
         )
@@ -1128,7 +1256,10 @@ async def _async_read_connectable_context(connectable: Any) -> AsyncIterator[Any
                         lambda: _await_if_needed(rollback_call()),
                     )
                 except BaseException:
-                    if callable(invalidate):
+                    if callable(invalidate) and (
+                        _is_known_async_postgres_connection(connection)
+                        or _is_native_async_method(invalidate)
+                    ):
                         with suppress(BaseException):
                             await _complete_async_operation(
                                 lambda: _await_if_needed(invalidate()),
@@ -1157,6 +1288,7 @@ def _new_async_state_transaction(connection: Any) -> Any:
         operation
         for operation in ("start", "commit", "rollback")
         if not callable(getattr(transaction, operation, None))
+        or not _is_native_async_method(getattr(transaction, operation))
     )
     if missing_operations:
         raise _AsyncPostgresShapeError(
@@ -1181,11 +1313,72 @@ async def _finish_async_state_transaction(transaction: Any, operation: str) -> N
     await _await_if_needed(method())
 
 
-async def _rollback_async_state_transaction(transaction: Any) -> None:
+async def _invalidate_async_state_connection(connection: Any) -> None:
+    invalidate = getattr(connection, "invalidate", None)
+    if callable(invalidate) and _is_native_async_method(invalidate):
+        await invalidate()
+        return
+
+    terminate = getattr(connection, "terminate", None)
+    if callable(terminate):
+        try:
+            asyncpg = importlib.import_module("asyncpg")
+        except ImportError:  # pragma: no cover - optional downstream driver
+            is_asyncpg = False
+        else:
+            is_asyncpg = isinstance(connection, asyncpg.Connection)
+        if is_asyncpg:
+            terminate()
+            return
+        if _is_native_async_method(terminate):
+            await terminate()
+            return
+
+    # Exceptional ownership rule: a borrowed connection remains caller-owned
+    # on success, but after rollback failure or an uncertain commit it is safer
+    # to close than return a potentially reusable poisoned session.
+    close = getattr(connection, "close", None)
+    if callable(close) and _is_native_async_method(close):
+        await close()
+
+
+async def _rollback_async_state_transaction(
+    transaction: Any,
+    connection: Any,
+    *,
+    invalidate_even_if_rolled_back: bool = False,
+) -> None:
+    async def rollback_and_maybe_invalidate() -> None:
+        invalidate_connection = invalidate_even_if_rolled_back
+        try:
+            await _finish_async_state_transaction(transaction, "rollback")
+        except BaseException:
+            invalidate_connection = True
+        if invalidate_connection:
+            await _invalidate_async_state_connection(connection)
+
+    # A rollback/invalidation failure must not mask the caller's primary
+    # database error or cancellation, but cleanup itself remains child-owned.
     with suppress(BaseException):
-        await _complete_async_operation(
-            lambda: _finish_async_state_transaction(transaction, "rollback"),
-        )
+        await _complete_async_operation(rollback_and_maybe_invalidate)
+
+
+async def _require_idle_async_state_connection(connection: Any) -> None:
+    for probe_name in ("in_transaction", "is_in_transaction"):
+        probe = getattr(connection, probe_name, None)
+        if not callable(probe):
+            continue
+        active = await _await_if_needed(probe())
+        if bool(active):
+            raise PostgresConfigurationError(
+                "connector state reset requires an idle async PostgreSQL "
+                "connection outside any caller-owned transaction"
+            )
+        return
+    raise _AsyncPostgresShapeError(
+        "connector state reset requires an async connection exposing "
+        "in_transaction() or is_in_transaction()"
+    )
 
 
 async def postgres_cdc_state_is_reset_async(
@@ -1199,6 +1392,7 @@ async def postgres_cdc_state_is_reset_async(
     """
 
     pipeline_ids = _state_store_group(configs)
+    _reject_bare_psycopg_async_connection(connectable)
     try:
         async with _async_read_connectable_context(connectable) as connection:
             relation_presence = {
@@ -1257,6 +1451,9 @@ async def reset_postgres_cdc_state_async(
     Replication-slot deletion is not transactional. Cancellation and ordinary
     failures therefore roll back SQL rows under a shield but can leave a partial
     slot reset; keep the matching pipeline stopped and retry this exact operation.
+    Caller-owned connections remain open on success. An uncertain commit or
+    rollback failure exceptionally invalidates, terminates, or closes the
+    connection rather than returning a poisoned session to the caller.
     """
 
     if destructive_acknowledged is not True:
@@ -1264,9 +1461,13 @@ async def reset_postgres_cdc_state_async(
             "connector state reset requires destructive_acknowledged=True"
         )
     pipeline_ids = _state_store_group(configs)
+    _reject_bare_psycopg_async_connection(connectable)
     try:
         async with _async_connectable_context(connectable) as connection:
+            await _require_idle_async_state_connection(connection)
             transaction = _new_async_state_transaction(connection)
+            commit_started = False
+            commit_completed = False
             try:
                 await _start_async_state_transaction(transaction)
                 missing_relations: list[str] = []
@@ -1324,12 +1525,27 @@ async def reset_postgres_cdc_state_async(
                             {"pipeline_id": signed_id},
                             parameter_order=("pipeline_id",),
                         )
-                await _finish_async_state_transaction(transaction, "commit")
+                commit_started = True
+
+                async def commit_transaction() -> None:
+                    nonlocal commit_completed
+                    await _finish_async_state_transaction(transaction, "commit")
+                    commit_completed = True
+
+                await _complete_async_operation(commit_transaction)
             except PostgresConfigurationError as exc:
-                await _rollback_async_state_transaction(transaction)
+                await _rollback_async_state_transaction(
+                    transaction,
+                    connection,
+                    invalidate_even_if_rolled_back=commit_started and not commit_completed,
+                )
                 _raise_detached_postgres_error(exc)
             except Exception:
-                await _rollback_async_state_transaction(transaction)
+                await _rollback_async_state_transaction(
+                    transaction,
+                    connection,
+                    invalidate_even_if_rolled_back=commit_started and not commit_completed,
+                )
                 _raise_detached_postgres_error(
                     PostgresConfigurationError(
                         "Feldera connector state reset failed and may be partial; "
@@ -1337,8 +1553,15 @@ async def reset_postgres_cdc_state_async(
                     )
                 )
             except BaseException:
-                await _rollback_async_state_transaction(transaction)
+                if not commit_completed:
+                    await _rollback_async_state_transaction(
+                        transaction,
+                        connection,
+                        invalidate_even_if_rolled_back=commit_started,
+                    )
                 raise
+    except _AsyncPostgresShapeError:
+        raise
     except PostgresConfigurationError:
         raise
     except Exception:
@@ -1769,13 +1992,32 @@ async def _execute_async_dbapi_readonly(
     sql: str,
 ) -> Mapping[str, Any]:
     cursor_context = connection.cursor()
+    if inspect.isawaitable(cursor_context):
+        cursor_context = await cursor_context
+    enter_context = getattr(cursor_context, "__aenter__", None)
+    exit_context = getattr(cursor_context, "__aexit__", None)
+    if (
+        not callable(enter_context)
+        or not callable(exit_context)
+        or not _is_native_async_method(enter_context)
+        or not _is_native_async_method(exit_context)
+    ):
+        raise _AsyncPostgresShapeError(
+            "async PostgreSQL cursor contexts must expose native async __aenter__() and __aexit__()"
+        )
     async with cursor_context as cursor:
-        executed = cursor.execute(sql)
-        if inspect.isawaitable(executed):
-            await executed
-        row = cursor.fetchone()
-        if inspect.isawaitable(row):
-            row = await row
+        execute = getattr(cursor, "execute", None)
+        fetchone = getattr(cursor, "fetchone", None)
+        if not callable(execute) or not _is_native_async_method(execute):
+            raise _AsyncPostgresShapeError(
+                "async PostgreSQL cursor execute() must be a native async callable"
+            )
+        if not callable(fetchone) or not _is_native_async_method(fetchone):
+            raise _AsyncPostgresShapeError(
+                "async PostgreSQL cursor fetchone() must be a native async callable"
+            )
+        await execute(sql)
+        row = await fetchone()
         if row is None:
             raise ReplicationValidationError("PostgreSQL validation query returned no row")
         if isinstance(row, Mapping):
@@ -2171,6 +2413,7 @@ async def validate_logical_replication_async(
 ) -> ReplicationValidationReport:
     """Async counterpart for SQLAlchemy async and asyncpg connections."""
 
+    _reject_bare_psycopg_async_connection(connection)
     try:
         # Physical identity and privilege evidence must come from one session.
         # In particular, an AsyncEngine contributes exactly one temporary

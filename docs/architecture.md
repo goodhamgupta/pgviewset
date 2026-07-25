@@ -367,13 +367,13 @@ OPEN -- drain() ----------------------> DRAINING
 ```
 
 Only `OPEN` admits unary calls or subscriptions. `drain()` monotonically enters
-`DRAINING`, rejects new work, waits for already-admitted work, and remains
-draining. `aclose()` enters (or continues) `DRAINING`, signals every active
-subscription, waits for dispatched unary/subscription workers and iterator
+`DRAINING`, rejects new work, signals every active subscription, waits for
+already-admitted work, and remains draining. `aclose()` performs or continues
+that drain, waits for dispatched unary/subscription workers and iterator
 cleanup, and enters `CLOSED` only when the active count reaches zero. A timeout
 leaves the service in `DRAINING`; a later `aclose()` can finish it. Concurrent
-close calls are idempotent, and neither service method disposes a caller engine,
-closes a borrowed connection, nor closes the caller-owned backend.
+close calls are idempotent, and neither service method disposes a caller
+engine, closes a borrowed connection, nor closes the caller-owned backend.
 
 An async subscription owns its service admission and subscription semaphore
 for its complete lifetime, including synchronous SDK iterator construction,

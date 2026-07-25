@@ -229,6 +229,55 @@ def _is_native_async_callable(value: object) -> bool:
     )
 
 
+def _is_native_async_context_factory(value: object) -> bool:
+    """Return whether ``value`` is backed by a native async generator.
+
+    ``contextlib.asynccontextmanager`` deliberately returns a synchronous
+    factory, so checking only ``iscoroutinefunction`` would reject the standard
+    implementation shape.  Unwrapping it lets the controller distinguish that
+    safe shape from a synchronous context manager without invoking either
+    factory during validation.
+    """
+
+    call_method = type(value).__call__ if callable(value) else None
+    candidates = (value, call_method)
+    for candidate in candidates:
+        if not callable(candidate):
+            continue
+        try:
+            unwrapped = inspect.unwrap(candidate)
+        except (TypeError, ValueError):
+            continue
+        if inspect.isasyncgenfunction(unwrapped):
+            return True
+    return False
+
+
+def _require_async_context_factory(
+    owner: object,
+    method_name: str,
+    *,
+    protocol_name: str,
+) -> None:
+    method = getattr(owner, method_name, None)
+    if not callable(method) or not _is_native_async_context_factory(method):
+        raise TypeError(
+            f"{protocol_name}.{method_name} must be an "
+            "@asynccontextmanager-backed native async context factory"
+        )
+
+
+def _require_native_async_method(
+    owner: object,
+    method_name: str,
+    *,
+    protocol_name: str,
+) -> None:
+    method = getattr(owner, method_name, None)
+    if not callable(method) or not _is_native_async_callable(method):
+        raise TypeError(f"{protocol_name}.{method_name} must be a native async callable")
+
+
 def _async_connectable_topology(
     connectable: object,
 ) -> tuple[object | None, object | None]:
@@ -313,13 +362,18 @@ async def _run_dispatched(
             task.cancel()
         while not task.done():
             try:
-                await asyncio.shield(task)
+                with anyio.CancelScope(shield=True):
+                    await asyncio.shield(task)
             except asyncio.CancelledError:
                 # A repeated direct cancellation of the caller must not abandon
                 # a mutation that already crossed its acquisition marker.
                 if not state.acquired:
                     task.cancel()
                 continue
+            except BaseException:
+                # A late child failure is retrieved below, but the caller's
+                # cancellation remains the primary result.
+                break
         if not task.cancelled():
             # Retrieve a cleanup failure so asyncio never reports an unhandled
             # child exception. The caller's cancellation remains authoritative.
@@ -362,8 +416,48 @@ class AsyncDeploymentController:
             raise TypeError(
                 "postgres_preflight_connection_resolver must be a native async callable"
             )
+        for method_name in ("acquire", "acquire_shared"):
+            _require_async_context_factory(
+                lock,
+                method_name,
+                protocol_name="AsyncControllerLock",
+            )
+        for method_name in ("admit", "release"):
+            _require_async_context_factory(
+                ledger,
+                method_name,
+                protocol_name="AsyncDeploymentLedger",
+            )
+        for method_name in ("verify", "is_decommissioned"):
+            _require_native_async_method(
+                ledger,
+                method_name,
+                protocol_name="AsyncDeploymentLedger",
+            )
         lock_connectable = getattr(lock, "connectable", None)
         ledger_connectable = getattr(ledger, "connectable", None)
+        if lock_connectable is not None and lock_connectable is ledger_connectable:
+            for method_name in ("acquire_connection", "acquire_shared_connection"):
+                _require_async_context_factory(
+                    lock,
+                    method_name,
+                    protocol_name="AsyncControllerLock",
+                )
+            for method_name in ("admit_on_connection", "release_on_connection"):
+                _require_async_context_factory(
+                    ledger,
+                    method_name,
+                    protocol_name="AsyncDeploymentLedger",
+                )
+            for method_name in (
+                "verify_on_connection",
+                "is_decommissioned_on_connection",
+            ):
+                _require_native_async_method(
+                    ledger,
+                    method_name,
+                    protocol_name="AsyncDeploymentLedger",
+                )
         if (
             lock_connectable is not None
             and ledger_connectable is not None
@@ -423,14 +517,22 @@ class AsyncDeploymentController:
         ledger_connectable = getattr(self._ledger, "connectable", None)
         if lock_connectable is not None and lock_connectable is ledger_connectable:
             acquire_connection = getattr(self._lock, "acquire_connection", None)
-            if not callable(acquire_connection):
+            if not callable(acquire_connection) or not _is_native_async_context_factory(
+                acquire_connection
+            ):
                 raise ControllerCompatibilityError(
-                    "same-connectable async control plane requires connection-bound exclusive locks"
+                    "same-connectable async control plane requires a native-async "
+                    "connection-bound exclusive lock"
                 )
             async with _shield_after_acquire(acquire_connection(pipeline_name)) as connection:
                 yield connection
             return
-        async with _shield_after_acquire(self._lock.acquire(pipeline_name)):
+        acquire = getattr(self._lock, "acquire", None)
+        if not callable(acquire) or not _is_native_async_context_factory(acquire):
+            raise ControllerCompatibilityError(
+                "exclusive controller lock must be a native async context factory"
+            )
+        async with _shield_after_acquire(acquire(pipeline_name)):
             yield None
 
     def _ledger_admit(
@@ -443,16 +545,27 @@ class AsyncDeploymentController:
         postgres_pipeline_ids: tuple[int, ...],
     ) -> AbstractAsyncContextManager[DeploymentAdmission]:
         if connection is None:
-            return self._ledger.admit(
-                pipeline_name,
-                generation,
-                manifest_hash,
-                postgres_pipeline_ids=postgres_pipeline_ids,
+            admit = getattr(self._ledger, "admit", None)
+            if not callable(admit) or not _is_native_async_context_factory(admit):
+                raise ControllerCompatibilityError(
+                    "deployment ledger admission must be a native async context factory"
+                )
+            return cast(
+                AbstractAsyncContextManager[DeploymentAdmission],
+                admit(
+                    pipeline_name,
+                    generation,
+                    manifest_hash,
+                    postgres_pipeline_ids=postgres_pipeline_ids,
+                ),
             )
         admit_on_connection = getattr(self._ledger, "admit_on_connection", None)
-        if not callable(admit_on_connection):
+        if not callable(admit_on_connection) or not _is_native_async_context_factory(
+            admit_on_connection
+        ):
             raise ControllerCompatibilityError(
-                "same-connectable async control plane requires connection-bound ledger admission"
+                "same-connectable async control plane requires native-async "
+                "connection-bound ledger admission"
             )
         return cast(
             AbstractAsyncContextManager[DeploymentAdmission],
@@ -475,16 +588,27 @@ class AsyncDeploymentController:
         postgres_pipeline_ids: tuple[int, ...],
     ) -> BackendPipelineIdentity:
         if connection is None:
-            return await self._ledger.verify(
-                pipeline_name,
-                generation,
-                manifest_hash,
-                postgres_pipeline_ids=postgres_pipeline_ids,
+            verify = getattr(self._ledger, "verify", None)
+            if not callable(verify) or not _is_native_async_callable(verify):
+                raise ControllerCompatibilityError(
+                    "deployment ledger verification must be a native async callable"
+                )
+            return cast(
+                BackendPipelineIdentity,
+                await verify(
+                    pipeline_name,
+                    generation,
+                    manifest_hash,
+                    postgres_pipeline_ids=postgres_pipeline_ids,
+                ),
             )
         verify_on_connection = getattr(self._ledger, "verify_on_connection", None)
-        if not callable(verify_on_connection):
+        if not callable(verify_on_connection) or not _is_native_async_callable(
+            verify_on_connection
+        ):
             raise ControllerCompatibilityError(
-                "same-connectable async control plane requires connection-bound ledger verification"
+                "same-connectable async control plane requires native-async "
+                "connection-bound ledger verification"
             )
         return cast(
             BackendPipelineIdentity,
@@ -507,20 +631,28 @@ class AsyncDeploymentController:
         postgres_pipeline_ids: tuple[int, ...],
     ) -> bool:
         if connection is None:
-            return await self._ledger.is_decommissioned(
-                pipeline_name,
-                generation,
-                manifest_hash,
-                postgres_pipeline_ids=postgres_pipeline_ids,
+            is_decommissioned = getattr(self._ledger, "is_decommissioned", None)
+            if not callable(is_decommissioned) or not _is_native_async_callable(is_decommissioned):
+                raise ControllerCompatibilityError(
+                    "deployment ledger tombstone verification must be a native async callable"
+                )
+            return cast(
+                bool,
+                await is_decommissioned(
+                    pipeline_name,
+                    generation,
+                    manifest_hash,
+                    postgres_pipeline_ids=postgres_pipeline_ids,
+                ),
             )
         method = getattr(
             self._ledger,
             "is_decommissioned_on_connection",
             None,
         )
-        if not callable(method):
+        if not callable(method) or not _is_native_async_callable(method):
             raise ControllerCompatibilityError(
-                "same-connectable async control plane requires "
+                "same-connectable async control plane requires native-async "
                 "connection-bound tombstone verification"
             )
         return cast(
@@ -544,20 +676,31 @@ class AsyncDeploymentController:
         postgres_pipeline_ids: tuple[int, ...],
     ) -> AbstractAsyncContextManager[None]:
         if connection is None:
-            return self._ledger.release(
-                pipeline_name,
-                generation,
-                manifest_hash,
-                postgres_pipeline_ids=postgres_pipeline_ids,
+            release = getattr(self._ledger, "release", None)
+            if not callable(release) or not _is_native_async_context_factory(release):
+                raise ControllerCompatibilityError(
+                    "deployment ledger release must be a native async context factory"
+                )
+            return cast(
+                AbstractAsyncContextManager[None],
+                release(
+                    pipeline_name,
+                    generation,
+                    manifest_hash,
+                    postgres_pipeline_ids=postgres_pipeline_ids,
+                ),
             )
         release_on_connection = getattr(
             self._ledger,
             "release_on_connection",
             None,
         )
-        if not callable(release_on_connection):
+        if not callable(release_on_connection) or not _is_native_async_context_factory(
+            release_on_connection
+        ):
             raise ControllerCompatibilityError(
-                "same-connectable async control plane requires connection-bound ledger release"
+                "same-connectable async control plane requires native-async "
+                "connection-bound ledger release"
             )
         return cast(
             AbstractAsyncContextManager[None],
@@ -575,10 +718,28 @@ class AsyncDeploymentController:
         connectable: Any,
         control_connection: Any | None,
     ) -> Any:
-        if control_connection is not None and connectable is getattr(
-            self._lock, "connectable", None
-        ):
+        if control_connection is None:
+            return connectable
+        if connectable is control_connection:
             return control_connection
+        control_connectable = getattr(self._lock, "connectable", None)
+        if connectable is control_connectable:
+            return control_connection
+        if control_connectable is not None:
+            source_engine, source_pool = _async_connectable_topology(connectable)
+            control_engine, control_pool = _async_connectable_topology(control_connectable)
+            if source_engine is not None and (
+                source_engine is control_engine
+                or (
+                    source_pool is not None
+                    and control_pool is not None
+                    and source_pool is control_pool
+                )
+            ):
+                raise ControllerCompatibilityError(
+                    "async source/control connectables sharing one engine or pool "
+                    "must use the identical connectable object"
+                )
         return connectable
 
     @asynccontextmanager
@@ -871,9 +1032,15 @@ class AsyncDeploymentController:
         self._validate_manifest_structure(manifest)
         shared_lock = getattr(self._lock, "acquire_shared", None)
         ledger_verify = getattr(self._ledger, "verify", None)
-        if not callable(shared_lock) or not callable(ledger_verify):
+        if (
+            not callable(shared_lock)
+            or not _is_native_async_context_factory(shared_lock)
+            or not callable(ledger_verify)
+            or not _is_native_async_callable(ledger_verify)
+        ):
             raise ControllerCompatibilityError(
-                "prepared reads require shared controller locks and read-only ledger verification"
+                "prepared reads require native-async shared controller locks "
+                "and read-only ledger verification"
             )
 
         shared_connection_lock = getattr(
@@ -889,25 +1056,28 @@ class AsyncDeploymentController:
         lock_connectable = getattr(self._lock, "connectable", None)
         ledger_connectable = getattr(self._ledger, "connectable", None)
         pipeline_ids = _manifest_postgres_pipeline_ids(manifest)
-        if (
-            lock_connectable is not None
-            and lock_connectable is ledger_connectable
-            and callable(shared_connection_lock)
-            and callable(verify_on_connection)
-        ):
+        if lock_connectable is not None and lock_connectable is ledger_connectable:
+            if (
+                not callable(shared_connection_lock)
+                or not _is_native_async_context_factory(shared_connection_lock)
+                or not callable(verify_on_connection)
+                or not _is_native_async_callable(verify_on_connection)
+            ):
+                raise ControllerCompatibilityError(
+                    "same-connectable prepared reads require native-async "
+                    "connection-bound locking and ledger verification"
+                )
             async with _shield_after_acquire(
                 shared_connection_lock(manifest.program.name)
             ) as connection:
                 if mark_acquired is not None:
                     mark_acquired()
-                identity = await _await_if_needed(
-                    verify_on_connection(
-                        connection,
-                        manifest.program.name,
-                        manifest.generation,
-                        manifest.manifest_hash,
-                        postgres_pipeline_ids=pipeline_ids,
-                    )
+                identity = await verify_on_connection(
+                    connection,
+                    manifest.program.name,
+                    manifest.generation,
+                    manifest.manifest_hash,
+                    postgres_pipeline_ids=pipeline_ids,
                 )
                 if not isinstance(identity, BackendPipelineIdentity):
                     raise ControllerDriftError(

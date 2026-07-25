@@ -15,11 +15,10 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-import anyio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ._async import BoundedSyncRunner
+from ._async import BoundedSyncRunner, complete_async_call
 from .backend import Backend
 from .capabilities import (
     NativePostgresCdcCapability,
@@ -86,8 +85,28 @@ async def _reader_connection(
             raise RuntimeError("the caller-owned AsyncConnection is closed")
         yield resolved, False
         return
-    async with resolved.connect() as connection:
+    connection = await resolved.connect()
+    body_error: BaseException | None = None
+    try:
         yield connection, True
+    except BaseException as exc:
+        body_error = exc
+        raise
+    finally:
+
+        async def close_owned_connection() -> None:
+            try:
+                await connection.close()
+            except BaseException:
+                with suppress(BaseException):
+                    await connection.invalidate()
+                raise
+
+        try:
+            await complete_async_call(close_owned_connection)
+        except BaseException:
+            if body_error is None:
+                raise
 
 
 @runtime_checkable
@@ -186,12 +205,18 @@ class AsyncPostgresDeploymentLedgerReader:
                     # after cancellation. Never end a transaction that was
                     # already owned by the caller.
                     if not owns_checkout and not had_transaction and connection.in_transaction():
-                        try:
-                            with anyio.CancelScope(shield=True):
+
+                        async def restore_idle_connection() -> None:
+                            try:
                                 await connection.rollback()
+                            except BaseException:
+                                with suppress(BaseException):
+                                    await connection.invalidate()
+                                raise
+
+                        try:
+                            await complete_async_call(restore_idle_connection)
                         except BaseException:
-                            with suppress(BaseException), anyio.CancelScope(shield=True):
-                                await connection.invalidate()
                             if body_error is None:
                                 raise
         except Exception:

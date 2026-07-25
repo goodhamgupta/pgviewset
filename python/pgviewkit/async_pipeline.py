@@ -11,13 +11,11 @@ import hmac
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from types import TracebackType
 from typing import Any, Literal, NoReturn, TypeVar, cast
 
-import anyio
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ._async import BoundedSyncRunner
+from ._async import BoundedSyncRunner, complete_async_call
 from .async_controller import (
     AsyncControllerLock,
     AsyncDeploymentController,
@@ -204,41 +202,6 @@ def _reject_nonidentical_same_engine_connectable(
             )
 
 
-async def _complete_async_call(
-    function: Callable[[], Awaitable[T]],
-) -> T:
-    """Complete resource cleanup even after direct task cancellation."""
-
-    completed = anyio.Event()
-    outcome: list[tuple[bool, Any, TracebackType | None]] = []
-
-    async def invoke() -> None:
-        try:
-            with anyio.CancelScope(shield=True):
-                value = await function()
-        except BaseException as exc:
-            outcome.append((False, exc, exc.__traceback__))
-        else:
-            outcome.append((True, value, None))
-        finally:
-            completed.set()
-
-    async with anyio.create_task_group() as task_group:
-        task_group.start_soon(invoke)
-        try:
-            await completed.wait()
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await completed.wait()
-            raise
-
-    succeeded, value, traceback = outcome[0]
-    if not succeeded:
-        error = cast(BaseException, value)
-        raise error.with_traceback(traceback)
-    return cast(T, value)
-
-
 @asynccontextmanager
 async def _source_connection(
     connectable: AsyncPostgresConnectable,
@@ -257,11 +220,18 @@ async def _source_connection(
             raise
         finally:
             if not had_transaction and connectable.in_transaction():
+
+                async def restore_idle_connection() -> None:
+                    try:
+                        await connectable.rollback()
+                    except BaseException:
+                        with suppress(BaseException):
+                            await connectable.invalidate()
+                        raise
+
                 try:
-                    await _complete_async_call(connectable.rollback)
+                    await complete_async_call(restore_idle_connection)
                 except BaseException:
-                    with suppress(BaseException):
-                        await _complete_async_call(connectable.invalidate)
                     if body_error is None:
                         raise
         return
@@ -274,11 +244,18 @@ async def _source_connection(
         body_error = exc
         raise
     finally:
+
+        async def close_owned_connection() -> None:
+            try:
+                await connection.close()
+            except BaseException:
+                with suppress(BaseException):
+                    await connection.invalidate()
+                raise
+
         try:
-            await _complete_async_call(connection.close)
+            await complete_async_call(close_owned_connection)
         except BaseException:
-            with suppress(BaseException):
-                await _complete_async_call(connection.invalidate)
             if body_error is None:
                 raise
 

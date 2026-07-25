@@ -6,12 +6,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
 
-import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from ._async import BoundedSyncRunner
+from ._async import BoundedSyncRunner, complete_async_call
 from .controller import (
     ControllerCompatibilityError,
     ControllerDriftError,
@@ -193,6 +192,23 @@ def _sse(batch: SubscriptionBatch) -> bytes:
     return f"id: {batch.sequence}\nevent: {batch.kind.value}\ndata: {payload}\n\n".encode()
 
 
+async def _close_subscription(
+    subscription: AsyncIterator[SubscriptionBatch],
+    *,
+    primary_failure: BaseException | None,
+) -> None:
+    """Completion-safely close a temporary service subscription."""
+
+    close = getattr(subscription, "aclose", None)
+    if not callable(close):
+        raise RuntimeError("service subscription is not asynchronously closeable")
+    try:
+        await complete_async_call(close)
+    except BaseException:
+        if primary_failure is None:
+            raise
+
+
 def create_router(
     service: PGViewService,
     *,
@@ -246,28 +262,33 @@ def create_router(
 
     @router.get("/views", response_model=ViewsResponse)
     async def views() -> ViewsResponse:
-        return ViewsResponse(
-            pipeline_name=service.program.name,
-            views=tuple(sorted(service.view_names)),
-        )
+        try:
+            async with service.unary_operation():
+                return ViewsResponse(
+                    pipeline_name=service.program.name,
+                    views=tuple(sorted(service.view_names)),
+                )
+        except Exception as exc:
+            _raise_service_error(exc)
 
     if inspection_provider is not None or async_inspection_provider is not None:
 
         @router.get("/deployment", response_model=DeploymentInspection)
         async def deployment() -> DeploymentInspection:
             try:
-                if async_inspection_provider is not None:
-                    return _require_sync_result(
-                        await async_inspection_provider(),
-                        operation="async_inspection_provider",
+                async with service.unary_operation():
+                    if async_inspection_provider is not None:
+                        return _require_sync_result(
+                            await async_inspection_provider(),
+                            operation="async_inspection_provider",
+                        )
+                    assert inspection_provider is not None
+                    return await inspection_runner.run(
+                        lambda: _require_sync_result(
+                            inspection_provider(),
+                            operation="inspection_provider",
+                        ),
                     )
-                assert inspection_provider is not None
-                return await inspection_runner.run(
-                    lambda: _require_sync_result(
-                        inspection_provider(),
-                        operation="inspection_provider",
-                    ),
-                )
             except Exception as exc:
                 _raise_service_error(exc)
 
@@ -303,20 +324,35 @@ def create_router(
             _raise_service_error(exc)
 
         async def body() -> AsyncIterator[bytes]:
+            subscription = service.subscribe(
+                view_name,
+                include_snapshot=include_snapshot,
+                reliable=False,
+                timeout_s=timeout_s,
+                max_batches=max_batches,
+            )
+            primary_failure: BaseException | None = None
             try:
-                async for batch in service.subscribe(
-                    view_name,
-                    include_snapshot=include_snapshot,
-                    reliable=False,
-                    timeout_s=timeout_s,
-                    max_batches=max_batches,
-                ):
+                async for batch in subscription:
                     yield _sse(batch)
-            except Exception:
+            except Exception as exc:
+                primary_failure = exc
                 # The HTTP status has already been sent. Report stream failure as
                 # an explicit terminal SSE event instead of silently truncating.
                 # Backend/driver exception strings may embed SQL or DSNs.
-                yield b"event: error\ndata: pgviewkit stream failed\n\n"
+                try:
+                    yield b"event: error\ndata: pgviewkit stream failed\n\n"
+                except BaseException as send_failure:
+                    primary_failure = send_failure
+                    raise
+            except BaseException as exc:
+                primary_failure = exc
+                raise
+            finally:
+                await _close_subscription(
+                    subscription,
+                    primary_failure=primary_failure,
+                )
 
         return StreamingResponse(
             body(),
@@ -336,18 +372,30 @@ def create_router(
             await websocket.close(code=4404, reason="unknown view")
             return
         await websocket.accept()
+        subscription = service.subscribe(
+            view_name,
+            include_snapshot=True,
+            reliable=False,
+            timeout_s=30.0,
+        )
+        primary_failure: BaseException | None = None
         try:
-            async for batch in service.subscribe(
-                view_name,
-                include_snapshot=True,
-                reliable=False,
-                timeout_s=30.0,
-            ):
+            async for batch in subscription:
                 await websocket.send_json(batch.model_dump(mode="json"))
-        except WebSocketDisconnect:
+        except WebSocketDisconnect as exc:
+            primary_failure = exc
             return
-        except Exception:
+        except Exception as exc:
+            primary_failure = exc
             await websocket.close(code=1011, reason="subscription failed")
+        except BaseException as exc:
+            primary_failure = exc
+            raise
+        finally:
+            await _close_subscription(
+                subscription,
+                primary_failure=primary_failure,
+            )
 
     return router
 
@@ -376,8 +424,7 @@ def create_lifespan(
             raise
         finally:
             try:
-                with anyio.CancelScope(shield=True):
-                    await service.aclose(timeout_s=shutdown_timeout_s)
+                await complete_async_call(lambda: service.aclose(timeout_s=shutdown_timeout_s))
             except BaseException:
                 if primary_failure is None:
                     raise

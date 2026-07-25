@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 import pgviewkit.async_postgres as async_postgres
-from pgviewkit._async import BoundedSyncRunner
+from pgviewkit._async import BoundedSyncRunner, complete_async_call
 from pgviewkit.async_postgres import (
     AsyncPostgresAdvisoryLock,
     AsyncPostgresDeploymentLedger,
@@ -38,6 +38,24 @@ PIPELINE_ID = "01983f1e-7b2a-7c4d-8e9f-0123456789ab"
 OTHER_PIPELINE_ID = "01983f1e-7b2a-7c4d-8e9f-0123456789ac"
 MANIFEST = "a" * 64
 OTHER_MANIFEST = "b" * 64
+
+
+async def test_completion_helper_preserves_cancellation_over_late_child_failure() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail_late() -> None:
+        started.set()
+        await release.wait()
+        raise RuntimeError("late cleanup failure")
+
+    task = asyncio.create_task(complete_async_call(fail_late))
+    await started.wait()
+    task.cancel()
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 class _Result:
@@ -480,6 +498,23 @@ async def test_ledger_requires_backend_identity_and_rolls_back_body_error() -> N
             raise expected
     assert raised.value is expected
     assert connection.store.deployments == {}
+
+
+async def test_ledger_body_error_invalidates_when_borrowed_rollback_fails() -> None:
+    connection = _Connection(_Store())
+    connection.fail_rollback = True
+    ledger = AsyncPostgresDeploymentLedger(connection)  # type: ignore[arg-type]
+    expected = LookupError("primary deployment body failure")
+
+    with pytest.raises(LookupError, match="primary deployment body failure") as raised:
+        async with ledger.admit("orders", 1, MANIFEST) as admission:
+            admission.record_backend_identity(_identity())
+            raise expected
+
+    assert raised.value is expected
+    assert connection.invalidate_count >= 1
+    assert connection.in_transaction() is False
+    assert connection.close_count == 0
 
 
 async def test_ledger_verify_decommission_tombstone_and_reject_reuse() -> None:

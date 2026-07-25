@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 
 import pytest
@@ -403,6 +404,36 @@ class _AsyncConnectionBridge:
         return function(self.connection)
 
 
+class _TransactionTrackingAsyncConnection(_AsyncConnectionBridge):
+    def __init__(self, connection: sa.Connection, *, active: bool = False):
+        super().__init__(connection)
+        self.active = active
+        self.rollback_count = 0
+        self.invalidations = 0
+        self.rollback_started = asyncio.Event()
+        self.rollback_release: asyncio.Event | None = None
+        self.rollback_error: Exception | None = None
+
+    def in_transaction(self) -> bool:
+        return self.active
+
+    async def run_sync(self, function: Callable[[sa.Connection], object]) -> object:
+        self.active = True
+        return await super().run_sync(function)
+
+    async def rollback(self) -> None:
+        self.rollback_count += 1
+        self.rollback_started.set()
+        if self.rollback_release is not None:
+            await self.rollback_release.wait()
+        if self.rollback_error is not None:
+            raise self.rollback_error
+        self.active = False
+
+    async def invalidate(self) -> None:
+        self.invalidations += 1
+
+
 class _AsyncConnectionContext:
     def __init__(self, bridge: _AsyncConnectionBridge):
         self.bridge = bridge
@@ -418,7 +449,7 @@ class _AsyncEngineBridge:
     def __init__(self, connection: sa.Connection):
         self.bridge = _AsyncConnectionBridge(connection)
 
-    def connect(self) -> _AsyncConnectionContext:
+    async def connect(self) -> _AsyncConnectionContext:
         return _AsyncConnectionContext(self.bridge)
 
 
@@ -456,8 +487,202 @@ async def test_async_reflection_uses_sqlalchemy_run_sync_for_connection_and_engi
 
 
 @pytest.mark.asyncio
+async def test_async_reflection_repeated_cancel_waits_for_engine_context_exit() -> None:
+    class BlockingContext(_AsyncConnectionContext):
+        def __init__(self, bridge: _AsyncConnectionBridge):
+            super().__init__(bridge)
+            self.exit_started = asyncio.Event()
+            self.exit_release = asyncio.Event()
+            self.exited = False
+
+        async def __aexit__(self, *_args: object) -> None:
+            self.exit_started.set()
+            await self.exit_release.wait()
+            self.exited = True
+
+    class BlockingEngine:
+        def __init__(self, context: BlockingContext):
+            self.context = context
+
+        async def connect(self) -> BlockingContext:
+            return self.context
+
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    metadata = sa.MetaData()
+    sa.Table("orders", metadata, sa.Column("id", sa.Integer(), primary_key=True))
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        context = BlockingContext(_AsyncConnectionBridge(connection))
+        reflection = asyncio.create_task(
+            reflect_table_async(
+                BlockingEngine(context),
+                "orders",
+                require_primary_key=True,
+            )
+        )
+        await context.exit_started.wait()
+        reflection.cancel()
+        await asyncio.sleep(0)
+        reflection.cancel()
+        await asyncio.sleep(0)
+        assert reflection.done() is False
+        context.exit_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await reflection
+
+    assert context.exited is True
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_async_reflection_invalidates_checkout_when_context_exit_fails() -> None:
+    class InvalidatingBridge(_AsyncConnectionBridge):
+        invalidations = 0
+
+        async def invalidate(self) -> None:
+            self.invalidations += 1
+
+    class FailingContext(_AsyncConnectionContext):
+        async def __aexit__(self, *_args: object) -> None:
+            raise RuntimeError("synthetic async context-exit failure")
+
+    class FailingEngine:
+        def __init__(self, context: FailingContext):
+            self.context = context
+
+        async def connect(self) -> FailingContext:
+            return self.context
+
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    metadata = sa.MetaData()
+    sa.Table("orders", metadata, sa.Column("id", sa.Integer(), primary_key=True))
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        bridge = InvalidatingBridge(connection)
+        with pytest.raises(RuntimeError, match="context-exit failure"):
+            await reflect_table_async(
+                FailingEngine(FailingContext(bridge)),
+                "orders",
+                require_primary_key=True,
+            )
+
+    assert bridge.invalidations == 1
+    engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_async_reflection_rejects_non_sqlalchemy_objects() -> None:
     with pytest.raises(SQLAlchemyIntegrationError, match="AsyncConnection"):
         await reflect_table_async(object(), "orders")
     with pytest.raises(SQLAlchemyIntegrationError, match="AsyncConnection"):
         await reflect_metadata_async(object())
+
+
+@pytest.mark.asyncio
+async def test_async_reflection_rejects_sync_engine_before_checkout() -> None:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    checkouts = 0
+
+    @sa.event.listens_for(engine, "checkout")
+    def checkout(*_args: object) -> None:
+        nonlocal checkouts
+        checkouts += 1
+
+    with pytest.raises(SQLAlchemyIntegrationError, match="synchronous bind"):
+        await reflect_table_async(engine, "orders")
+    with pytest.raises(SQLAlchemyIntegrationError, match="synchronous bind"):
+        await reflect_metadata_async(engine)
+
+    assert checkouts == 0
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_async_reflection_rejects_sync_ducks_before_calling_them() -> None:
+    class SyncRunSync:
+        calls = 0
+
+        def run_sync(self, _function: object) -> None:
+            self.calls += 1
+            raise AssertionError("synchronous run_sync was called")
+
+    class SyncConnect:
+        calls = 0
+
+        def connect(self) -> None:
+            self.calls += 1
+            raise AssertionError("synchronous connect was called")
+
+    run_sync = SyncRunSync()
+    connect = SyncConnect()
+    with pytest.raises(SQLAlchemyIntegrationError, match="native async"):
+        await reflect_table_async(run_sync, "orders")
+    with pytest.raises(SQLAlchemyIntegrationError, match="native async"):
+        await reflect_metadata_async(connect)
+    assert run_sync.calls == 0
+    assert connect.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_borrowed_async_reflection_restores_only_package_transaction() -> None:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    metadata = sa.MetaData()
+    sa.Table("orders", metadata, sa.Column("id", sa.Integer(), primary_key=True))
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        idle = _TransactionTrackingAsyncConnection(connection)
+        await reflect_table_async(idle, "orders", require_primary_key=True)
+        assert idle.active is False
+        assert idle.rollback_count == 1
+
+        caller_owned = _TransactionTrackingAsyncConnection(connection, active=True)
+        await reflect_metadata_async(
+            caller_owned,
+            only=("orders",),
+            require_primary_key=True,
+        )
+        assert caller_owned.active is True
+        assert caller_owned.rollback_count == 0
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_async_reflection_repeated_cancel_finishes_rollback() -> None:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    metadata = sa.MetaData()
+    sa.Table("orders", metadata, sa.Column("id", sa.Integer(), primary_key=True))
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        bridge = _TransactionTrackingAsyncConnection(connection)
+        bridge.rollback_release = asyncio.Event()
+        reflection = asyncio.create_task(
+            reflect_table_async(bridge, "orders", require_primary_key=True)
+        )
+        await bridge.rollback_started.wait()
+        reflection.cancel()
+        await asyncio.sleep(0)
+        reflection.cancel()
+        await asyncio.sleep(0)
+        assert reflection.done() is False
+        bridge.rollback_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await reflection
+
+        assert bridge.active is False
+        assert bridge.rollback_count == 1
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_async_reflection_invalidates_after_rollback_failure() -> None:
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    metadata = sa.MetaData()
+    sa.Table("orders", metadata, sa.Column("id", sa.Integer(), primary_key=True))
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        bridge = _TransactionTrackingAsyncConnection(connection)
+        bridge.rollback_error = RuntimeError("synthetic reflection rollback failure")
+        with pytest.raises(RuntimeError, match="reflection rollback failure"):
+            await reflect_table_async(bridge, "orders", require_primary_key=True)
+        assert bridge.invalidations == 1
+    engine.dispose()

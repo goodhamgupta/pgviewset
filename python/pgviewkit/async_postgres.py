@@ -11,13 +11,12 @@ import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from types import TracebackType
-from typing import Any, NoReturn, TypeVar, cast
+from typing import Any, NoReturn, TypeVar
 
-import anyio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from ._async import complete_async_call
 from .backend import BackendPipelineIdentity
 from .controller import (
     ControllerDriftError,
@@ -45,34 +44,7 @@ async def _shielded_call(function: Callable[[], Awaitable[T]]) -> T:
     host defers cancellation until that child reports completion.
     """
 
-    completed = anyio.Event()
-    outcome: list[tuple[bool, Any, TracebackType | None]] = []
-
-    async def invoke() -> None:
-        try:
-            with anyio.CancelScope(shield=True):
-                value = await function()
-        except BaseException as exc:
-            outcome.append((False, exc, exc.__traceback__))
-        else:
-            outcome.append((True, value, None))
-        finally:
-            completed.set()
-
-    async with anyio.create_task_group() as task_group:
-        task_group.start_soon(invoke)
-        try:
-            await completed.wait()
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await completed.wait()
-            raise
-
-    succeeded, value, traceback = outcome[0]
-    if not succeeded:
-        exception = cast(BaseException, value)
-        raise exception.with_traceback(traceback)
-    return cast(T, value)
+    return await complete_async_call(function)
 
 
 def _require_async_connectable(value: Any) -> AsyncPostgresConnectable:
@@ -380,12 +352,18 @@ class AsyncPostgresDeploymentLedger:
         return PostgresDeploymentLedger._validate_expected_pipeline_ids(postgres_pipeline_ids)
 
     @staticmethod
-    async def _rollback(transaction: Any) -> None:
+    async def _rollback(
+        transaction: Any,
+        connection: AsyncConnection,
+    ) -> None:
         try:
             if transaction.is_active:
                 await _shielded_call(transaction.rollback)
         except BaseException:
-            pass
+            # A failed rollback leaves transaction/session ownership
+            # uncertain. Poison the borrowed or owned connection without
+            # masking the primary body/cancellation error.
+            await _invalidate(connection)
 
     @staticmethod
     def _backend_identity(
@@ -550,7 +528,7 @@ class AsyncPostgresDeploymentLedger:
                     .all()
                 )
             except BaseException as exc:
-                await self._rollback(transaction)
+                await self._rollback(transaction, connection)
                 await _invalidate(connection)
                 if not isinstance(exc, Exception):
                     raise
@@ -620,7 +598,7 @@ class AsyncPostgresDeploymentLedger:
             except ControllerOwnershipError:
                 raise
             except BaseException as exc:
-                await self._rollback(transaction)
+                await self._rollback(transaction, connection)
                 await _invalidate(connection)
                 if not isinstance(exc, Exception):
                     raise
@@ -642,7 +620,7 @@ class AsyncPostgresDeploymentLedger:
             try:
                 yield admission
             except BaseException:
-                await self._rollback(transaction)
+                await self._rollback(transaction, connection)
                 raise
             try:
 
@@ -687,7 +665,7 @@ class AsyncPostgresDeploymentLedger:
 
                 await _shielded_call(commit_admission)
             except BaseException as exc:
-                await self._rollback(transaction)
+                await self._rollback(transaction, connection)
                 await _invalidate(connection)
                 if not isinstance(exc, Exception):
                     raise
@@ -697,7 +675,7 @@ class AsyncPostgresDeploymentLedger:
                     "(details redacted; retry the same manifest)"
                 )
         except BaseException:
-            await self._rollback(transaction)
+            await self._rollback(transaction, connection)
             raise
 
     async def _read_deployment_state(
@@ -993,7 +971,7 @@ class AsyncPostgresDeploymentLedger:
             try:
                 yield
             except BaseException:
-                await self._rollback(transaction)
+                await self._rollback(transaction, connection)
                 raise
             try:
 
@@ -1028,11 +1006,11 @@ class AsyncPostgresDeploymentLedger:
 
                 await _shielded_call(commit_release)
             except BaseException:
-                await self._rollback(transaction)
+                await self._rollback(transaction, connection)
                 await _invalidate(connection)
                 raise
         except BaseException:
-            await self._rollback(transaction)
+            await self._rollback(transaction, connection)
             raise
 
 
