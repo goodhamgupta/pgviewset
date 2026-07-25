@@ -2079,21 +2079,25 @@ async def validate_logical_replication_async(
     """Async counterpart for SQLAlchemy async and asyncpg connections."""
 
     try:
-        access = await _execute_readonly_async(
-            connection,
-            _control_function_access_query(),
-        )
-        row = await _execute_readonly_async(
-            connection,
-            _validation_query(
-                config,
-                can_read_control_system=_bool(access, "can_read_control_system"),
-                can_read_control_checkpoint=_bool(
-                    access,
-                    "can_read_control_checkpoint",
+        # Physical identity and privilege evidence must come from one session.
+        # In particular, an AsyncEngine contributes exactly one temporary
+        # checkout rather than a different connection for each query.
+        async with _async_connectable_context(connection) as session:
+            access = await _execute_readonly_async(
+                session,
+                _control_function_access_query(),
+            )
+            row = await _execute_readonly_async(
+                session,
+                _validation_query(
+                    config,
+                    can_read_control_system=_bool(access, "can_read_control_system"),
+                    can_read_control_checkpoint=_bool(
+                        access,
+                        "can_read_control_checkpoint",
+                    ),
                 ),
-            ),
-        )
+            )
     except (TypeError, ReplicationValidationError):
         raise
     except Exception:

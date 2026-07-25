@@ -1315,8 +1315,10 @@ class _AsyncContext:
 class _AsyncConnect:
     def __init__(self, child: object):
         self.child = child
+        self.connect_calls = 0
 
     def connect(self) -> _AsyncContext:
+        self.connect_calls += 1
         return _AsyncContext(self.child)
 
 
@@ -1338,6 +1340,9 @@ async def test_async_validator_supports_driver_sql_execute_engine_and_dbapi_shap
     ]
 
     assert all(report.ok for report in reports)
+    engine = inputs[2]
+    assert isinstance(engine, _AsyncConnect)
+    assert engine.connect_calls == 1
 
 
 @pytest.mark.asyncio
