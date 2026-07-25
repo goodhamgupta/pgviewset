@@ -508,6 +508,26 @@ async def test_borrowed_ledger_reads_leave_connection_idle_and_open() -> None:
     assert not await ledger.is_decommissioned("orders", 1, MANIFEST, postgres_pipeline_ids=(7,))
     assert not connection.in_transaction()
     assert connection.close_count == 0
+    assert (
+        await ledger.verify_on_connection(
+            connection,  # type: ignore[arg-type]
+            "orders",
+            1,
+            MANIFEST,
+            postgres_pipeline_ids=(7,),
+        )
+        == _identity()
+    )
+    assert not connection.in_transaction()
+    assert not await ledger.is_decommissioned_on_connection(
+        connection,  # type: ignore[arg-type]
+        "orders",
+        1,
+        MANIFEST,
+        postgres_pipeline_ids=(7,),
+    )
+    assert not connection.in_transaction()
+    assert connection.close_count == 0
 
 
 async def test_ledger_query_and_commit_failures_redact_and_invalidate() -> None:

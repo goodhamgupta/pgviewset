@@ -758,29 +758,34 @@ class AsyncPostgresDeploymentLedger:
         if not isinstance(connection, AsyncConnection):
             raise TypeError("verify_on_connection requires a SQLAlchemy AsyncConnection")
         expected_ids = self._validate_expected_pipeline_ids(postgres_pipeline_ids)
-        row, ownership_rows = await self._read_deployment_state(connection, pipeline_name)
-        if (
-            row is None
-            or int(row["generation"]) != generation
-            or str(row["manifest_hash"]) != manifest_hash
-            or bool(row["decommissioned"])
-            or row["backend_pipeline_id"] is None
-            or row["backend_pipeline_version"] is None
-        ):
-            raise ControllerDriftError("deployment ledger does not admit the exact manifest")
-        observed_ids = tuple(sorted(int(item["pipeline_id"]) for item in ownership_rows))
-        if observed_ids != expected_ids or any(
-            int(item["generation"]) != generation or str(item["manifest_hash"]) != manifest_hash
-            for item in ownership_rows
-        ):
-            raise ControllerDriftError("PostgreSQL CDC ownership does not admit the exact manifest")
-        try:
-            return BackendPipelineIdentity(
-                pipeline_id=str(row["backend_pipeline_id"]),
-                pipeline_version=int(row["backend_pipeline_version"]),
-            )
-        except (TypeError, ValueError, OverflowError):
-            raise ControllerDriftError("deployment ledger backend id/version is invalid") from None
+        async with _idle_read(connection):
+            row, ownership_rows = await self._read_deployment_state(connection, pipeline_name)
+            if (
+                row is None
+                or int(row["generation"]) != generation
+                or str(row["manifest_hash"]) != manifest_hash
+                or bool(row["decommissioned"])
+                or row["backend_pipeline_id"] is None
+                or row["backend_pipeline_version"] is None
+            ):
+                raise ControllerDriftError("deployment ledger does not admit the exact manifest")
+            observed_ids = tuple(sorted(int(item["pipeline_id"]) for item in ownership_rows))
+            if observed_ids != expected_ids or any(
+                int(item["generation"]) != generation or str(item["manifest_hash"]) != manifest_hash
+                for item in ownership_rows
+            ):
+                raise ControllerDriftError(
+                    "PostgreSQL CDC ownership does not admit the exact manifest"
+                )
+            try:
+                return BackendPipelineIdentity(
+                    pipeline_id=str(row["backend_pipeline_id"]),
+                    pipeline_version=int(row["backend_pipeline_version"]),
+                )
+            except (TypeError, ValueError, OverflowError):
+                raise ControllerDriftError(
+                    "deployment ledger backend id/version is invalid"
+                ) from None
 
     async def verify(
         self,
@@ -791,10 +796,7 @@ class AsyncPostgresDeploymentLedger:
         postgres_pipeline_ids: tuple[int, ...] = (),
     ) -> BackendPipelineIdentity:
         try:
-            async with (
-                _connection(self.connectable) as connection,
-                _idle_read(connection),
-            ):
+            async with _connection(self.connectable) as connection:
                 return await self.verify_on_connection(
                     connection,
                     pipeline_name,
@@ -819,10 +821,7 @@ class AsyncPostgresDeploymentLedger:
         postgres_pipeline_ids: tuple[int, ...] = (),
     ) -> bool:
         try:
-            async with (
-                _connection(self.connectable) as connection,
-                _idle_read(connection),
-            ):
+            async with _connection(self.connectable) as connection:
                 return await self.is_decommissioned_on_connection(
                     connection,
                     pipeline_name,
@@ -849,40 +848,43 @@ class AsyncPostgresDeploymentLedger:
     ) -> bool:
         """Read an exact tombstone on the advisory-lock session.
 
-        The caller owns the connection lifecycle.  This method deliberately
-        does not begin, commit, roll back, or close it so a controller can
-        compose the read with its already-held session lock.
+        The caller owns the connection lifecycle.  The method requires an idle
+        session, rolls back only the implicit transaction created by its own
+        reads, and never closes the connection.
         """
 
         if not isinstance(connection, AsyncConnection):
             raise TypeError("is_decommissioned_on_connection requires a SQLAlchemy AsyncConnection")
         expected_ids = self._validate_expected_pipeline_ids(postgres_pipeline_ids)
-        row, ownership_rows = await self._read_deployment_state(
-            connection,
-            pipeline_name,
-        )
-        if (
-            row is None
-            or int(row["generation"]) != generation
-            or str(row["manifest_hash"]) != manifest_hash
-            or row["backend_pipeline_id"] is None
-            or row["backend_pipeline_version"] is None
-        ):
-            raise ControllerDriftError("deployment ledger does not admit the exact manifest")
-        observed_ids = tuple(sorted(int(item["pipeline_id"]) for item in ownership_rows))
-        ownership_matches = observed_ids == expected_ids and not any(
-            int(item["generation"]) != generation or str(item["manifest_hash"]) != manifest_hash
-            for item in ownership_rows
-        )
-        if bool(row["decommissioned"]):
-            if ownership_rows:
+        async with _idle_read(connection):
+            row, ownership_rows = await self._read_deployment_state(
+                connection,
+                pipeline_name,
+            )
+            if (
+                row is None
+                or int(row["generation"]) != generation
+                or str(row["manifest_hash"]) != manifest_hash
+                or row["backend_pipeline_id"] is None
+                or row["backend_pipeline_version"] is None
+            ):
+                raise ControllerDriftError("deployment ledger does not admit the exact manifest")
+            observed_ids = tuple(sorted(int(item["pipeline_id"]) for item in ownership_rows))
+            ownership_matches = observed_ids == expected_ids and not any(
+                int(item["generation"]) != generation or str(item["manifest_hash"]) != manifest_hash
+                for item in ownership_rows
+            )
+            if bool(row["decommissioned"]):
+                if ownership_rows:
+                    raise ControllerDriftError(
+                        "decommissioned deployment retains PostgreSQL CDC ownership"
+                    )
+                return True
+            if not ownership_matches:
                 raise ControllerDriftError(
-                    "decommissioned deployment retains PostgreSQL CDC ownership"
+                    "PostgreSQL CDC ownership does not admit the exact manifest"
                 )
-            return True
-        if not ownership_matches:
-            raise ControllerDriftError("PostgreSQL CDC ownership does not admit the exact manifest")
-        return False
+            return False
 
     @asynccontextmanager
     async def release(
