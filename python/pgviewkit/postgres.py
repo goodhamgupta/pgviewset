@@ -18,11 +18,13 @@ import hashlib
 import inspect
 import json
 import re
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext, suppress
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, cast
 from urllib.parse import unquote, urlsplit
+
+import anyio
 
 CheckSeverity = Literal["warning", "error"]
 
@@ -728,6 +730,40 @@ _ETL_STATE_RELATIONS = (
 )
 
 
+def _state_relation_presence_sql() -> str:
+    return "SELECT pg_catalog.to_regclass(:relation) IS NOT NULL"
+
+
+def _state_slot_count_sql(*, active_only: bool = False) -> str:
+    active_clause = " AND active" if active_only else ""
+    return (
+        "SELECT count(*) FROM pg_catalog.pg_replication_slots "
+        "WHERE (slot_name = :apply_slot "
+        "OR slot_name LIKE :table_sync_pattern ESCAPE '\\')"
+        f"{active_clause}"
+    )
+
+
+def _state_drop_slots_sql() -> str:
+    return (
+        "SELECT pg_catalog.pg_drop_replication_slot(slot_name) "
+        "FROM pg_catalog.pg_replication_slots "
+        "WHERE slot_name = :apply_slot "
+        "OR slot_name LIKE :table_sync_pattern ESCAPE '\\'"
+    )
+
+
+def _state_relation_sql(relation: str, *, delete: bool) -> str:
+    if relation not in _ETL_STATE_RELATIONS:
+        raise AssertionError("PostgreSQL CDC state relation is not allowlisted")
+    operation = "DELETE" if delete else "SELECT count(*)"
+    return f"{operation} FROM {relation} WHERE pipeline_id = :pipeline_id"
+
+
+def _state_advisory_lock_sql() -> str:
+    return "SELECT pg_catalog.pg_advisory_xact_lock(:pipeline_id)"
+
+
 def postgres_cdc_state_is_reset(
     connectable: Any,
     configs: Sequence[PostgresCDCConfig],
@@ -743,7 +779,7 @@ def postgres_cdc_state_is_reset(
     with _connectable_context(connectable) as connection:
         relation_presence = {
             relation: connection.execute(
-                text("SELECT pg_catalog.to_regclass(:relation) IS NOT NULL"),
+                text(_state_relation_presence_sql()),
                 {"relation": relation},
             ).scalar_one()
             for relation in _ETL_STATE_RELATIONS
@@ -753,11 +789,7 @@ def postgres_cdc_state_is_reset(
             apply_slot = f"supabase_etl_apply_{pipeline_id}"
             table_sync_pattern = _table_sync_slot_pattern(pipeline_id)
             slot_count = connection.execute(
-                text(
-                    "SELECT count(*) FROM pg_catalog.pg_replication_slots "
-                    "WHERE slot_name = :apply_slot "
-                    "OR slot_name LIKE :table_sync_pattern ESCAPE '\\'"
-                ),
+                text(_state_slot_count_sql()),
                 {
                     "apply_slot": apply_slot,
                     "table_sync_pattern": table_sync_pattern,
@@ -769,7 +801,7 @@ def postgres_cdc_state_is_reset(
                 if not present:
                     continue
                 row_count = connection.execute(
-                    text(f"SELECT count(*) FROM {relation} WHERE pipeline_id = :pipeline_id"),
+                    text(_state_relation_sql(relation, delete=False)),
                     {"pipeline_id": signed_id},
                 ).scalar_one()
                 if int(row_count) != 0:
@@ -810,7 +842,7 @@ def reset_postgres_cdc_state(
                     relation
                     for relation in _ETL_STATE_RELATIONS
                     if not connection.execute(
-                        text("SELECT pg_catalog.to_regclass(:relation) IS NOT NULL"),
+                        text(_state_relation_presence_sql()),
                         {"relation": relation},
                     ).scalar_one()
                 )
@@ -821,18 +853,13 @@ def reset_postgres_cdc_state(
                 for pipeline_id in pipeline_ids:
                     signed_id = _signed_pipeline_id(pipeline_id)
                     connection.execute(
-                        text("SELECT pg_catalog.pg_advisory_xact_lock(:pipeline_id)"),
+                        text(_state_advisory_lock_sql()),
                         {"pipeline_id": signed_id},
                     )
                     apply_slot = f"supabase_etl_apply_{pipeline_id}"
                     table_sync_pattern = _table_sync_slot_pattern(pipeline_id)
                     active_count = connection.execute(
-                        text(
-                            "SELECT count(*) FROM pg_catalog.pg_replication_slots "
-                            "WHERE (slot_name = :apply_slot "
-                            "OR slot_name LIKE :table_sync_pattern ESCAPE '\\') "
-                            "AND active"
-                        ),
+                        text(_state_slot_count_sql(active_only=True)),
                         {
                             "apply_slot": apply_slot,
                             "table_sync_pattern": table_sync_pattern,
@@ -844,12 +871,7 @@ def reset_postgres_cdc_state(
                             "replication slots are active"
                         )
                     connection.execute(
-                        text(
-                            "SELECT pg_catalog.pg_drop_replication_slot(slot_name) "
-                            "FROM pg_catalog.pg_replication_slots "
-                            "WHERE slot_name = :apply_slot "
-                            "OR slot_name LIKE :table_sync_pattern ESCAPE '\\'"
-                        ),
+                        text(_state_drop_slots_sql()),
                         {
                             "apply_slot": apply_slot,
                             "table_sync_pattern": table_sync_pattern,
@@ -862,7 +884,7 @@ def reset_postgres_cdc_state(
                         "etl.replication_state",
                     ):
                         connection.execute(
-                            text(f"DELETE FROM {relation} WHERE pipeline_id = :pipeline_id"),
+                            text(_state_relation_sql(relation, delete=True)),
                             {"pipeline_id": signed_id},
                         )
                 transaction.commit()
@@ -895,6 +917,347 @@ def reset_postgres_cdc_state(
 
     try:
         reset_verified = postgres_cdc_state_is_reset(connectable, configs)
+    except Exception:
+        _raise_detached_postgres_error(
+            PostgresConfigurationError(
+                "Feldera connector state reset could not be verified (details redacted)"
+            )
+        )
+    if not reset_verified:
+        raise PostgresConfigurationError("Feldera connector state reset could not be verified")
+    return pipeline_ids
+
+
+def _positional_state_sql(
+    sql: str,
+    parameters: Mapping[str, object],
+    parameter_order: Sequence[str],
+) -> tuple[str, tuple[object, ...]]:
+    positional_sql = sql
+    for index, name in enumerate(parameter_order, start=1):
+        positional_sql = positional_sql.replace(f":{name}", f"${index}")
+    return positional_sql, tuple(parameters[name] for name in parameter_order)
+
+
+async def _await_if_needed(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+class _AsyncPostgresShapeError(TypeError):
+    """A safe, package-authored diagnostic for unsupported async driver shapes."""
+
+
+async def _async_state_scalar(
+    connection: Any,
+    sql: str,
+    parameters: Mapping[str, object],
+    *,
+    parameter_order: Sequence[str],
+) -> Any:
+    fetchval = getattr(connection, "fetchval", None)
+    if callable(fetchval):
+        positional_sql, positional_parameters = _positional_state_sql(
+            sql,
+            parameters,
+            parameter_order,
+        )
+        return await _await_if_needed(fetchval(positional_sql, *positional_parameters))
+
+    execute = getattr(connection, "execute", None)
+    if not callable(execute):
+        raise _AsyncPostgresShapeError(
+            "Expected SQLAlchemy AsyncEngine/AsyncConnection or asyncpg connection"
+        )
+    try:
+        from sqlalchemy import text
+    except ImportError as exc:  # pragma: no cover - project dependency
+        raise RuntimeError("SQLAlchemy is required for PostgreSQL CDC state checks") from exc
+    result = await _await_if_needed(execute(text(sql), dict(parameters)))
+    scalar_one = getattr(result, "scalar_one", None)
+    if not callable(scalar_one):
+        raise _AsyncPostgresShapeError(
+            "PostgreSQL CDC state query result does not expose scalar_one()"
+        )
+    return await _await_if_needed(scalar_one())
+
+
+async def _async_state_execute(
+    connection: Any,
+    sql: str,
+    parameters: Mapping[str, object],
+    *,
+    parameter_order: Sequence[str],
+) -> None:
+    fetchval = getattr(connection, "fetchval", None)
+    if callable(fetchval):
+        positional_sql, positional_parameters = _positional_state_sql(
+            sql,
+            parameters,
+            parameter_order,
+        )
+        execute = getattr(connection, "execute", None)
+        if not callable(execute):
+            raise _AsyncPostgresShapeError(
+                "asyncpg-like PostgreSQL connections must expose execute()"
+            )
+        await _await_if_needed(execute(positional_sql, *positional_parameters))
+        return
+
+    execute = getattr(connection, "execute", None)
+    if not callable(execute):
+        raise _AsyncPostgresShapeError(
+            "Expected SQLAlchemy AsyncEngine/AsyncConnection or asyncpg connection"
+        )
+    try:
+        from sqlalchemy import text
+    except ImportError as exc:  # pragma: no cover - project dependency
+        raise RuntimeError("SQLAlchemy is required for PostgreSQL CDC state reset") from exc
+    await _await_if_needed(execute(text(sql), dict(parameters)))
+
+
+async def _close_async_resource(resource: Any) -> None:
+    close = getattr(resource, "close", None)
+    if callable(close):
+        await _await_if_needed(close())
+
+
+@asynccontextmanager
+async def _async_connectable_context(connectable: Any) -> AsyncIterator[Any]:
+    """Borrow a caller connection or cancellation-safely own an engine connection."""
+
+    connect = getattr(connectable, "connect", None)
+    if not callable(connect):
+        yield connectable
+        return
+
+    resource = connect()
+    context_exit: Any = None
+    if hasattr(resource, "__aenter__") and hasattr(resource, "__aexit__"):
+        connection = await resource.__aenter__()
+        context_exit = resource.__aexit__
+    else:
+        connection = await _await_if_needed(resource)
+
+    body_failed = True
+    try:
+        yield connection
+        body_failed = False
+    finally:
+        try:
+            with anyio.CancelScope(shield=True):
+                if context_exit is not None:
+                    await context_exit(None, None, None)
+                else:
+                    await _close_async_resource(connection)
+        except BaseException:
+            if not body_failed:
+                raise
+
+
+def _new_async_state_transaction(connection: Any) -> Any:
+    begin = getattr(connection, "begin", None)
+    if callable(begin):
+        transaction = begin()
+    else:
+        transaction_factory = getattr(connection, "transaction", None)
+        if not callable(transaction_factory):
+            raise _AsyncPostgresShapeError(
+                "SQLAlchemy AsyncConnection or asyncpg connection must expose a transaction"
+            )
+        transaction = transaction_factory()
+    if inspect.isawaitable(transaction):
+        raise _AsyncPostgresShapeError(
+            "PostgreSQL async transaction factories must return a transaction object"
+        )
+    return transaction
+
+
+async def _start_async_state_transaction(transaction: Any) -> None:
+    start = getattr(transaction, "start", None)
+    if callable(start):
+        await _await_if_needed(start())
+
+
+async def _finish_async_state_transaction(transaction: Any, operation: str) -> None:
+    method = getattr(transaction, operation, None)
+    if not callable(method):
+        raise _AsyncPostgresShapeError(
+            f"PostgreSQL async transaction does not expose {operation}()"
+        )
+    await _await_if_needed(method())
+
+
+async def _rollback_async_state_transaction(transaction: Any) -> None:
+    with anyio.CancelScope(shield=True):
+        with suppress(BaseException):
+            await _finish_async_state_transaction(transaction, "rollback")
+
+
+async def postgres_cdc_state_is_reset_async(
+    connectable: Any,
+    configs: Sequence[PostgresCDCConfig],
+) -> bool:
+    """Async verification for SQLAlchemy async and asyncpg connections.
+
+    Connections supplied by the caller are borrowed and remain open. Connections
+    acquired from an async engine are always released under a cancellation shield.
+    """
+
+    pipeline_ids = _state_store_group(configs)
+    try:
+        async with _async_connectable_context(connectable) as connection:
+            relation_presence = {
+                relation: bool(
+                    await _async_state_scalar(
+                        connection,
+                        _state_relation_presence_sql(),
+                        {"relation": relation},
+                        parameter_order=("relation",),
+                    )
+                )
+                for relation in _ETL_STATE_RELATIONS
+            }
+            for pipeline_id in pipeline_ids:
+                signed_id = _signed_pipeline_id(pipeline_id)
+                slot_parameters = {
+                    "apply_slot": f"supabase_etl_apply_{pipeline_id}",
+                    "table_sync_pattern": _table_sync_slot_pattern(pipeline_id),
+                }
+                slot_count = await _async_state_scalar(
+                    connection,
+                    _state_slot_count_sql(),
+                    slot_parameters,
+                    parameter_order=("apply_slot", "table_sync_pattern"),
+                )
+                if int(slot_count) != 0:
+                    return False
+                for relation, present in relation_presence.items():
+                    if not present:
+                        continue
+                    row_count = await _async_state_scalar(
+                        connection,
+                        _state_relation_sql(relation, delete=False),
+                        {"pipeline_id": signed_id},
+                        parameter_order=("pipeline_id",),
+                    )
+                    if int(row_count) != 0:
+                        return False
+    except _AsyncPostgresShapeError:
+        raise
+    except Exception:
+        _raise_detached_postgres_error(
+            PostgresConfigurationError(
+                "Feldera connector state check failed (details redacted)"
+            )
+        )
+    return True
+
+
+async def reset_postgres_cdc_state_async(
+    connectable: Any,
+    configs: Sequence[PostgresCDCConfig],
+    *,
+    destructive_acknowledged: Literal[True],
+) -> tuple[int, ...]:
+    """Asynchronously delete exact Feldera 0.324 state to force full snapshots.
+
+    Replication-slot deletion is not transactional. Cancellation and ordinary
+    failures therefore roll back SQL rows under a shield but can leave a partial
+    slot reset; keep the matching pipeline stopped and retry this exact operation.
+    """
+
+    if destructive_acknowledged is not True:
+        raise PostgresConfigurationError(
+            "connector state reset requires destructive_acknowledged=True"
+        )
+    pipeline_ids = _state_store_group(configs)
+    try:
+        async with _async_connectable_context(connectable) as connection:
+            transaction = _new_async_state_transaction(connection)
+            try:
+                await _start_async_state_transaction(transaction)
+                missing_relations: list[str] = []
+                for relation in _ETL_STATE_RELATIONS:
+                    relation_present = await _async_state_scalar(
+                        connection,
+                        _state_relation_presence_sql(),
+                        {"relation": relation},
+                        parameter_order=("relation",),
+                    )
+                    if not bool(relation_present):
+                        missing_relations.append(relation)
+                if missing_relations:
+                    raise PostgresConfigurationError(
+                        "Feldera connector state store is incomplete; reset refused"
+                    )
+                for pipeline_id in pipeline_ids:
+                    signed_id = _signed_pipeline_id(pipeline_id)
+                    await _async_state_execute(
+                        connection,
+                        _state_advisory_lock_sql(),
+                        {"pipeline_id": signed_id},
+                        parameter_order=("pipeline_id",),
+                    )
+                    slot_parameters = {
+                        "apply_slot": f"supabase_etl_apply_{pipeline_id}",
+                        "table_sync_pattern": _table_sync_slot_pattern(pipeline_id),
+                    }
+                    active_count = await _async_state_scalar(
+                        connection,
+                        _state_slot_count_sql(active_only=True),
+                        slot_parameters,
+                        parameter_order=("apply_slot", "table_sync_pattern"),
+                    )
+                    if int(active_count) != 0:
+                        raise PostgresConfigurationError(
+                            "Feldera connector state reset refused while "
+                            "replication slots are active"
+                        )
+                    await _async_state_execute(
+                        connection,
+                        _state_drop_slots_sql(),
+                        slot_parameters,
+                        parameter_order=("apply_slot", "table_sync_pattern"),
+                    )
+                    for relation in (
+                        "etl.destination_tables_metadata",
+                        "etl.table_schemas",
+                        "etl.replication_progress",
+                        "etl.replication_state",
+                    ):
+                        await _async_state_execute(
+                            connection,
+                            _state_relation_sql(relation, delete=True),
+                            {"pipeline_id": signed_id},
+                            parameter_order=("pipeline_id",),
+                        )
+                await _finish_async_state_transaction(transaction, "commit")
+            except PostgresConfigurationError as exc:
+                await _rollback_async_state_transaction(transaction)
+                _raise_detached_postgres_error(exc)
+            except Exception:
+                await _rollback_async_state_transaction(transaction)
+                _raise_detached_postgres_error(
+                    PostgresConfigurationError(
+                        "Feldera connector state reset failed and may be partial; "
+                        "keep the pipeline stopped and retry the exact reset"
+                    )
+                )
+            except BaseException:
+                await _rollback_async_state_transaction(transaction)
+                raise
+    except PostgresConfigurationError:
+        raise
+    except Exception:
+        _raise_detached_postgres_error(
+            PostgresConfigurationError(
+                "Feldera connector state reset failed and may be partial; "
+                "keep the pipeline stopped and retry the exact reset"
+            )
+        )
+
+    try:
+        reset_verified = await postgres_cdc_state_is_reset_async(connectable, configs)
     except Exception:
         _raise_detached_postgres_error(
             PostgresConfigurationError(
@@ -2036,10 +2399,12 @@ __all__ = [
     "postgres_cdc_pipeline_id",
     "postgres_cdc_source_identity",
     "postgres_cdc_state_is_reset",
+    "postgres_cdc_state_is_reset_async",
     "quote_postgres_identifier",
     "redact_connector_secrets",
     "redact_postgres_uri",
     "reset_postgres_cdc_state",
+    "reset_postgres_cdc_state_async",
     "validate_logical_replication",
     "validate_logical_replication_async",
 ]
