@@ -1,0 +1,446 @@
+"""Async, stateless application service over the synchronous backend SDK."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import math
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
+from functools import partial
+from typing import Any, TypeVar
+from uuid import UUID
+
+import anyio
+
+from .backend import Backend
+from .compiler import quote_identifier, quote_sql_string
+from .models import (
+    CompiledProgram,
+    PipelineState,
+    PipelineStatus,
+    QueryResult,
+    SubscriptionBatch,
+)
+
+T = TypeVar("T")
+_END = object()
+_CURSOR_VERSION = 1
+_MAX_CURSOR_LENGTH = 4_096
+
+
+class _PaginationInvariantError(RuntimeError):
+    """Backend query data could not satisfy the keyset pagination contract."""
+
+
+def _next_or_end(iterator: Iterator[T]) -> T | object:
+    try:
+        return next(iterator)
+    except StopIteration:
+        return _END
+
+
+def _encode_cursor_atom(value: Any) -> list[str]:
+    if value is None:
+        raise ValueError("primary-key cursor values must not be null")
+    if isinstance(value, bool):
+        return ["b", "1" if value else "0"]
+    if isinstance(value, int):
+        return ["i", str(value)]
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("primary-key cursor values must be finite")
+        return ["f", repr(value)]
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("primary-key cursor values must be finite")
+        return ["d", str(value)]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        encoded = base64.urlsafe_b64encode(bytes(value)).rstrip(b"=").decode("ascii")
+        return ["bin", encoded]
+    if isinstance(value, str):
+        return ["s", value]
+    if isinstance(value, datetime):
+        return ["dt", value.isoformat()]
+    if isinstance(value, date):
+        return ["date", value.isoformat()]
+    if isinstance(value, time):
+        return ["time", value.isoformat()]
+    if isinstance(value, UUID):
+        return ["u", str(value)]
+    raise ValueError(f"unsupported primary-key cursor value type {type(value).__name__!r}")
+
+
+def _decode_cursor_atom(atom: Any) -> Any:
+    if (
+        not isinstance(atom, list)
+        or len(atom) != 2
+        or not isinstance(atom[0], str)
+        or not isinstance(atom[1], str)
+    ):
+        raise ValueError("invalid cursor value")
+    kind, encoded = atom
+    try:
+        if kind == "b":
+            if encoded not in {"0", "1"}:
+                raise ValueError("invalid boolean cursor value")
+            return encoded == "1"
+        if kind == "i":
+            integer_value = int(encoded)
+            if str(integer_value) != encoded:
+                raise ValueError("non-canonical integer cursor value")
+            return integer_value
+        if kind == "f":
+            float_value = float(encoded)
+            if not math.isfinite(float_value) or repr(float_value) != encoded:
+                raise ValueError("invalid floating-point cursor value")
+            return float_value
+        if kind == "d":
+            decimal_value = Decimal(encoded)
+            if not decimal_value.is_finite() or str(decimal_value) != encoded:
+                raise ValueError("invalid decimal cursor value")
+            return decimal_value
+        if kind == "bin":
+            if "=" in encoded:
+                raise ValueError("invalid binary cursor value")
+            binary_encoded = encoded.encode("ascii")
+            padding = b"=" * ((4 - len(binary_encoded) % 4) % 4)
+            binary_value = base64.b64decode(
+                binary_encoded + padding,
+                altchars=b"-_",
+                validate=True,
+            )
+            canonical = base64.urlsafe_b64encode(binary_value).rstrip(b"=").decode("ascii")
+            if canonical != encoded:
+                raise ValueError("non-canonical binary cursor value")
+            return binary_value
+        if kind == "s":
+            if "\x00" in encoded:
+                raise ValueError("invalid string cursor value")
+            return encoded
+        if kind == "dt":
+            datetime_value = datetime.fromisoformat(encoded)
+            if datetime_value.isoformat() != encoded:
+                raise ValueError("non-canonical datetime cursor value")
+            return datetime_value
+        if kind == "date":
+            date_value = date.fromisoformat(encoded)
+            if date_value.isoformat() != encoded:
+                raise ValueError("non-canonical date cursor value")
+            return date_value
+        if kind == "time":
+            time_value = time.fromisoformat(encoded)
+            if time_value.isoformat() != encoded:
+                raise ValueError("non-canonical time cursor value")
+            return time_value
+        if kind == "u":
+            uuid_value = UUID(encoded)
+            if str(uuid_value) != encoded:
+                raise ValueError("non-canonical UUID cursor value")
+            return uuid_value
+    except (InvalidOperation, OverflowError, ValueError) as exc:
+        raise ValueError("invalid cursor value") from exc
+    raise ValueError("unsupported cursor value type")
+
+
+def _encode_cursor(
+    *,
+    program_hash: str,
+    view_name: str,
+    keys: tuple[str, ...],
+    row: Mapping[str, Any],
+) -> str:
+    try:
+        values = [_encode_cursor_atom(row[key]) for key in keys]
+    except KeyError as exc:
+        raise _PaginationInvariantError(
+            f"query result is missing cursor key column {exc.args[0]!r}"
+        ) from exc
+    except (TypeError, ValueError) as exc:
+        raise _PaginationInvariantError(
+            "query result contains an invalid primary-key cursor value"
+        ) from exc
+    payload = [_CURSOR_VERSION, program_hash, view_name, list(keys), values]
+    raw = json.dumps(
+        payload,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    cursor = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    if len(cursor) > _MAX_CURSOR_LENGTH:
+        raise _PaginationInvariantError("primary-key values are too large for a cursor")
+    return cursor
+
+
+def _decode_cursor(
+    cursor: str,
+    *,
+    program_hash: str,
+    view_name: str,
+    keys: tuple[str, ...],
+) -> tuple[Any, ...]:
+    if not cursor or len(cursor) > _MAX_CURSOR_LENGTH or "=" in cursor:
+        raise ValueError("invalid cursor")
+    try:
+        encoded = cursor.encode("ascii")
+        padding = b"=" * ((4 - len(encoded) % 4) % 4)
+        raw = base64.b64decode(encoded + padding, altchars=b"-_", validate=True)
+        payload = json.loads(raw.decode("utf-8"))
+        canonical_raw = json.dumps(
+            payload,
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        canonical_cursor = base64.urlsafe_b64encode(canonical_raw).rstrip(b"=").decode("ascii")
+    except (UnicodeError, binascii.Error, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError("invalid cursor") from exc
+    if raw != canonical_raw or cursor != canonical_cursor:
+        raise ValueError("non-canonical cursor")
+    if not isinstance(payload, list) or len(payload) != 5:
+        raise ValueError("invalid cursor")
+    version, encoded_program, encoded_view, encoded_keys, encoded_values = payload
+    if not isinstance(version, int) or isinstance(version, bool) or version != _CURSOR_VERSION:
+        raise ValueError("unsupported cursor version")
+    if (
+        not isinstance(encoded_program, str)
+        or not isinstance(encoded_view, str)
+        or not isinstance(encoded_keys, list)
+        or not all(isinstance(key, str) for key in encoded_keys)
+    ):
+        raise ValueError("invalid cursor")
+    if encoded_program != program_hash or encoded_view != view_name or tuple(encoded_keys) != keys:
+        raise ValueError("cursor does not match the requested program view")
+    if not isinstance(encoded_values, list) or len(encoded_values) != len(keys):
+        raise ValueError("invalid cursor")
+    return tuple(_decode_cursor_atom(atom) for atom in encoded_values)
+
+
+def _sql_literal(value: Any) -> str:
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):  # pragma: no cover - guarded by cursor decoding
+            raise ValueError("cursor values must be finite")
+        return repr(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():  # pragma: no cover - guarded by cursor decoding
+            raise ValueError("cursor values must be finite")
+        return str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"x'{bytes(value).hex()}'"
+    if isinstance(value, str):
+        return quote_sql_string(value)
+    if isinstance(value, (datetime, date, time)):
+        return quote_sql_string(value.isoformat())
+    if isinstance(value, UUID):
+        return quote_sql_string(str(value))
+    raise ValueError("unsupported cursor value")
+
+
+def _keyset_predicate(keys: tuple[str, ...], values: tuple[Any, ...]) -> str:
+    disjuncts: list[str] = []
+    for index, key in enumerate(keys):
+        terms = [
+            f"{quote_identifier(keys[prior])} = {_sql_literal(values[prior])}"
+            for prior in range(index)
+        ]
+        terms.append(f"{quote_identifier(key)} > {_sql_literal(values[index])}")
+        disjuncts.append("(" + " AND ".join(terms) + ")")
+    return "(" + " OR ".join(disjuncts) + ")"
+
+
+class PGViewService:
+    """Read/query/stream facade suitable for sharing by FastAPI request workers.
+
+    It never deploys, replaces, starts, pauses, or deletes a pipeline. Those
+    operations belong to :class:`pgviewkit.controller.DeploymentController`.
+    """
+
+    def __init__(
+        self,
+        backend: Backend,
+        program: CompiledProgram,
+        *,
+        view_names: set[str] | frozenset[str] | tuple[str, ...],
+        max_concurrency: int = 16,
+        max_subscription_concurrency: int = 16,
+    ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be positive")
+        if max_subscription_concurrency < 1:
+            raise ValueError("max_subscription_concurrency must be positive")
+        normalized = frozenset(view_names)
+        if not normalized:
+            raise ValueError("at least one exposed view name is required")
+        compiled_views = {view.name: view.primary_key for view in program.views}
+        unknown = sorted(normalized.difference(compiled_views))
+        if unknown:
+            raise ValueError(f"exposed views are not present in the compiled program: {unknown!r}")
+        unkeyed = sorted(name for name in normalized if not compiled_views[name])
+        if unkeyed:
+            raise ValueError(f"exposed views require non-empty primary keys: {unkeyed!r}")
+        self.backend = backend
+        self.program = program
+        self.view_names = normalized
+        self._view_keys = {name: compiled_views[name] for name in normalized}
+        self._limiter = anyio.CapacityLimiter(max_concurrency)
+        # A subscription permit spans the complete iterator lifetime, including
+        # backend construction and close. A semaphore is deliberately used
+        # here because an async generator may be resumed or closed by a task
+        # other than the one that first advanced it; CapacityLimiter tokens are
+        # task-owned and cannot safely span that hand-off.
+        self._subscription_limiter = anyio.Semaphore(max_subscription_concurrency)
+        # Subscription SDK calls use their own worker pool so a blocked stream
+        # cannot consume capacity reserved for unary status/query operations.
+        self._subscription_worker_limiter = anyio.CapacityLimiter(max_subscription_concurrency)
+
+    async def _call(self, function: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        operation = partial(function, *args, **kwargs)
+        return await anyio.to_thread.run_sync(
+            operation,
+            limiter=self._limiter,
+            # Retain the limiter token until the synchronous SDK call really
+            # returns. Otherwise repeated request cancellation could abandon
+            # live workers while admitting replacements past the configured
+            # concurrency bound.
+            abandon_on_cancel=False,
+        )
+
+    async def _subscription_call(
+        self,
+        function: Callable[..., T],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> T:
+        operation = partial(function, *args, **kwargs)
+        return await anyio.to_thread.run_sync(
+            operation,
+            limiter=self._subscription_worker_limiter,
+            # Keep the limiter token until the synchronous SDK call finishes.
+            # Abandoning a blocked ``next()`` would let ``close()`` race the
+            # still-running generator and would defeat the subscription bound.
+            abandon_on_cancel=False,
+        )
+
+    def _view(self, view_name: str) -> str:
+        if view_name not in self.view_names:
+            raise KeyError(f"view {view_name!r} is not exposed by this service")
+        return view_name
+
+    async def status(self) -> PipelineStatus:
+        return await self._call(self.backend.status, self.program.name)
+
+    async def ready(self) -> bool:
+        status = await self.status()
+        return status.state in {PipelineState.RUNNING, PipelineState.PAUSED}
+
+    async def snapshot(
+        self,
+        view_name: str,
+        *,
+        limit: int = 1_000,
+        cursor: str | None = None,
+    ) -> QueryResult:
+        """Read a deterministic keyset page from an allowlisted materialized view.
+
+        A cursor defines ordering, not a transaction spanning HTTP requests. Each
+        page observes the engine independently, so concurrent inserts, updates,
+        and deletes can appear, disappear, or move between pages.
+        """
+
+        view = self._view(view_name)
+        if not 1 <= limit <= 10_000:
+            raise ValueError("limit must be between 1 and 10000")
+        keys = self._view_keys[view]
+        values = (
+            ()
+            if cursor is None
+            else _decode_cursor(
+                cursor,
+                program_hash=self.program.program_hash,
+                view_name=view,
+                keys=keys,
+            )
+        )
+        where = "" if not values else f" WHERE {_keyset_predicate(keys, values)}"
+        order_by = ", ".join(f"{quote_identifier(key)} ASC" for key in keys)
+        sql = (
+            f"SELECT * FROM {quote_identifier(view)}{where} "
+            f"ORDER BY {order_by} LIMIT {int(limit) + 1}"
+        )
+        result = await self._call(self.backend.query, self.program.name, sql)
+        visible_rows = result.rows[:limit]
+        next_cursor = None
+        if len(result.rows) > limit:
+            next_cursor = _encode_cursor(
+                program_hash=self.program.program_hash,
+                view_name=view,
+                keys=keys,
+                row=visible_rows[-1],
+            )
+        return result.model_copy(
+            update={
+                "rows": visible_rows,
+                "row_count": len(visible_rows),
+                "next_cursor": next_cursor,
+            }
+        )
+
+    async def subscribe(
+        self,
+        view_name: str,
+        *,
+        include_snapshot: bool = True,
+        reliable: bool = True,
+        timeout_s: float | None = 30.0,
+        max_batches: int | None = None,
+    ) -> AsyncIterator[SubscriptionBatch]:
+        """Yield normalized change batches without blocking the event loop."""
+
+        view = self._view(view_name)
+        async with self._subscription_limiter:
+            iterator = await self._subscription_call(
+                self.backend.subscribe,
+                self.program.name,
+                view,
+                include_snapshot=include_snapshot,
+                backpressure=reliable,
+                timeout_s=timeout_s,
+                max_batches=max_batches,
+            )
+            primary_failure = False
+            try:
+                while True:
+                    item = await self._subscription_call(_next_or_end, iterator)
+                    if item is _END:
+                        return
+                    if not isinstance(item, SubscriptionBatch):
+                        raise TypeError("backend subscription yielded an invalid batch")
+                    yield item
+            except BaseException:
+                primary_failure = True
+                raise
+            finally:
+                close = getattr(iterator, "close", None)
+                if callable(close):
+                    # Client disconnect/cancellation must release the SDK HTTP
+                    # stream before its lifetime permit is made available.
+                    try:
+                        with anyio.CancelScope(shield=True):
+                            await self._subscription_call(close)
+                    except BaseException:
+                        # A close failure is actionable when it is the only
+                        # failure. If iteration/cancellation already failed,
+                        # preserve that primary exception rather than masking it.
+                        if not primary_failure:
+                            raise
+
+
+__all__ = ["PGViewService"]

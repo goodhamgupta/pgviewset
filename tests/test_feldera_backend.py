@@ -1,0 +1,967 @@
+from __future__ import annotations
+
+import time
+import traceback
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from threading import Lock
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+import pgviewkit
+import pgviewkit.feldera_backend as adapter
+from pgviewkit.backend import Backend
+from pgviewkit.capabilities import (
+    NATIVE_POSTGRES_CDC_PROBE_SQL,
+    NativePostgresCdcCapability,
+)
+from pgviewkit.compiler import compile_pipeline
+from pgviewkit.errors import (
+    BackendAuthenticationError,
+    BackendTimeoutError,
+    BackendUnavailableError,
+    CompilationError,
+    InvalidPipelineStateError,
+    PipelineConflictError,
+    PipelineNotFoundError,
+    QueryExecutionError,
+    SubscriptionError,
+    UnsupportedRuntimeCapabilityError,
+    UnsupportedSDKVersionError,
+)
+from pgviewkit.models import (
+    ChangeOperation,
+    CompilationProfile,
+    MaterializedView,
+    PipelineSpec,
+    PipelineState,
+    ProgramState,
+    SubscriptionMessageKind,
+)
+
+_TEST_BUILD_ID = "feldera-test-build"
+_TEST_PLATFORM = "linux/arm64"
+
+
+def _backend(*args: Any, **kwargs: Any) -> adapter.FelderaBackend:
+    return adapter.FelderaBackend(
+        *args,
+        build_id=_TEST_BUILD_ID,
+        platform=_TEST_PLATFORM,
+        **kwargs,
+    )
+
+
+class _APIError(Exception):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        error_code: str = "test_error",
+        details: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.error_code = error_code
+        self.details = details
+
+
+class _CommunicationError(Exception):
+    pass
+
+
+class _TimeoutError(Exception):
+    pass
+
+
+class _RuntimeConfig:
+    @staticmethod
+    def default() -> dict[str, object]:
+        return {"default": True}
+
+    @staticmethod
+    def from_dict(value: dict[str, object]) -> dict[str, object]:
+        return {"configured": value}
+
+
+class _CompilationProfile:
+    SERVER_DEFAULT = "server-default"
+    DEV = "dev"
+    UNOPTIMIZED = "unoptimized"
+    OPTIMIZED = "optimized"
+    OPTIMIZED_SYMBOLS = "optimized-symbols"
+
+
+class _Stream:
+    def __init__(
+        self,
+        chunks: list[Any],
+        *,
+        iteration_error: Exception | None = None,
+        close_error: Exception | None = None,
+    ):
+        self.chunks = chunks
+        self.iteration_error = iteration_error
+        self.close_error = close_error
+        self.closed = False
+
+    def __iter__(self) -> Iterator[Any]:
+        yield from self.chunks
+        if self.iteration_error is not None:
+            raise self.iteration_error
+
+    def close(self) -> None:
+        self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
+
+
+@dataclass
+class _Pipeline:
+    state: str = "STOPPED"
+    program_state: str = "SUCCESS"
+    error_details: Any = None
+    rows: list[Any] = field(default_factory=lambda: [{"id": 1}, {"name": "second"}])
+    query_error: Exception | None = None
+    pipeline_tags: list[str] = field(default_factory=list)
+    calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    @classmethod
+    def get(cls, pipeline_name: str, client: _Client) -> _Pipeline:
+        if client.get_error is not None:
+            raise client.get_error
+        try:
+            return client.pipelines[pipeline_name]
+        except KeyError:
+            raise _APIError("missing", status_code=404) from None
+
+    def status(self) -> str:
+        return self.state
+
+    def program_status(self) -> str:
+        return self.program_state
+
+    def errors(self) -> Any:
+        return self.error_details
+
+    def tags(self) -> list[str]:
+        return list(self.pipeline_tags)
+
+    def start(self, *, wait: bool, timeout_s: float | None = None) -> None:
+        self.calls.append(("start", {"wait": wait, "timeout_s": timeout_s}))
+        self.state = "RUNNING"
+
+    def start_paused(self, *, wait: bool, timeout_s: float | None = None) -> None:
+        self.calls.append(("start_paused", {"wait": wait, "timeout_s": timeout_s}))
+        self.state = "PAUSED"
+
+    def resume(self, *, wait: bool, timeout_s: float | None = None) -> None:
+        self.calls.append(("resume", {"wait": wait, "timeout_s": timeout_s}))
+        self.state = "RUNNING"
+
+    def pause(self, *, wait: bool, timeout_s: float | None = None) -> None:
+        self.calls.append(("pause", {"wait": wait, "timeout_s": timeout_s}))
+        self.state = "PAUSED"
+
+    def stop(
+        self,
+        *,
+        force: bool,
+        wait: bool,
+        timeout_s: float | None = None,
+    ) -> None:
+        self.calls.append(("stop", {"force": force, "wait": wait, "timeout_s": timeout_s}))
+        self.state = "STOPPED"
+
+    def delete(self, *, clear_storage: bool) -> None:
+        self.calls.append(("delete", {"clear_storage": clear_storage}))
+
+    def query_arrow_dicts(self, sql: str) -> Iterator[Any]:
+        self.calls.append(("query", {"sql": sql}))
+        if self.query_error is not None:
+            raise self.query_error
+        return iter(self.rows)
+
+
+@dataclass
+class _Client:
+    pipelines: dict[str, _Pipeline] = field(default_factory=dict)
+    chunks: list[Any] = field(default_factory=list)
+    get_error: Exception | None = None
+    listen_error: Exception | None = None
+    config_response: object = field(
+        default_factory=lambda: SimpleNamespace(version="0.324.0", revision="test-revision")
+    )
+    validation_response: object = field(default_factory=lambda: {"Success": {}})
+    listener_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = field(default_factory=list)
+    validation_calls: list[str] = field(default_factory=list)
+    get_config_calls: int = 0
+    last_stream: _Stream | None = None
+    last_builder: _Builder | None = None
+    stream_iteration_error: Exception | None = None
+    stream_close_error: Exception | None = None
+
+    def get_config(self) -> object:
+        self.get_config_calls += 1
+        if isinstance(self.config_response, Exception):
+            raise self.config_response
+        return self.config_response
+
+    def validate_program(self, sql: str) -> object:
+        self.validation_calls.append(sql)
+        if isinstance(self.validation_response, Exception):
+            raise self.validation_response
+        return self.validation_response
+
+    def listen_to_pipeline(
+        self,
+        pipeline_name: str,
+        relation_name: str,
+        format_name: str,
+        *,
+        backpressure: bool,
+        array: bool,
+        timeout: float | None = None,
+        send_snapshot: bool = False,
+        case_sensitive: bool = False,
+    ) -> _Stream:
+        self.listener_calls.append(
+            (
+                (pipeline_name, relation_name, format_name),
+                {
+                    "backpressure": backpressure,
+                    "array": array,
+                    "timeout": timeout,
+                    "send_snapshot": send_snapshot,
+                    "case_sensitive": case_sensitive,
+                },
+            )
+        )
+        if self.listen_error is not None:
+            raise self.listen_error
+        self.last_stream = _Stream(
+            self.chunks,
+            iteration_error=self.stream_iteration_error,
+            close_error=self.stream_close_error,
+        )
+        return self.last_stream
+
+
+class _Builder:
+    create_error: Exception | None = None
+
+    def __init__(
+        self,
+        *,
+        client: _Client,
+        name: str,
+        sql: str,
+        udf_rust: str,
+        udf_toml: str,
+        description: str,
+        tags: list[str],
+        compilation_profile: object,
+        runtime_config: object,
+    ) -> None:
+        self.client = client
+        self.name = name
+        self.tags = list(tags)
+        self.kwargs = {
+            "sql": sql,
+            "udf_rust": udf_rust,
+            "udf_toml": udf_toml,
+            "description": description,
+            "tags": tags,
+            "compilation_profile": compilation_profile,
+            "runtime_config": runtime_config,
+        }
+        client.last_builder = self
+
+    def create_or_replace(self, *, wait: bool) -> None:
+        if self.create_error is not None:
+            raise self.create_error
+        self.client.pipelines[self.name] = _Pipeline(pipeline_tags=self.tags)
+        self.kwargs["wait"] = wait
+
+    def create(self, *, wait: bool) -> None:
+        if self.create_error is not None:
+            raise self.create_error
+        if self.name in self.client.pipelines:
+            raise _APIError("already exists", status_code=409)
+        self.client.pipelines[self.name] = _Pipeline(pipeline_tags=self.tags)
+        self.kwargs["wait"] = wait
+
+
+def _bindings(*, client_type: type[Any] = _Client) -> adapter._SDKBindings:
+    return adapter._SDKBindings(
+        client_type=client_type,
+        builder_type=_Builder,
+        pipeline_type=_Pipeline,
+        runtime_config_type=_RuntimeConfig,
+        compilation_profile_type=_CompilationProfile,
+        api_error_type=_APIError,
+        communication_error_type=_CommunicationError,
+        timeout_error_type=_TimeoutError,
+        version="0.324.0",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _fake_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    _Builder.create_error = None
+    monkeypatch.setattr(adapter, "_load_sdk_bindings", _bindings)
+
+
+def _program(*, runtime_config: dict[str, object] | None = None):
+    return compile_pipeline(
+        PipelineSpec(
+            name="orders",
+            views=(MaterializedView(name="totals", query="SELECT 1 AS total"),),
+            description="order totals",
+            compilation_profile=CompilationProfile.OPTIMIZED,
+            runtime_config=runtime_config or {},
+        )
+    )
+
+
+def test_status_normalizes_pipeline_program_and_failure_diagnostics() -> None:
+    pipeline = _Pipeline(
+        state="CONCURRENT_BOOTSTRAPPING",
+        program_state="COMPILING_RUST",
+    )
+    client = _Client(pipelines={"orders": pipeline})
+    backend = _backend(client=client)
+
+    status = backend.status("orders")
+    assert status.state is PipelineState.CONCURRENT_BOOTSTRAPPING
+    assert status.program_state is ProgramState.COMPILING_RUST
+    assert status.raw_state == "CONCURRENT_BOOTSTRAPPING"
+
+    pipeline.state = "FAILED"
+    pipeline.program_state = "SQL_ERROR"
+    pipeline.error_details = [{"message": "bad SQL"}]
+    failed = backend.status("orders")
+    assert failed.state is PipelineState.FAILED
+    assert failed.program_state is ProgramState.SQL_ERROR
+    assert failed.error == "backend reported pipeline errors (details redacted)"
+
+    assert backend.status("missing").state is PipelineState.NOT_FOUND
+
+
+def test_capabilities_success_is_verified_and_probe_is_non_mutating() -> None:
+    existing = _Pipeline(state="RUNNING")
+    client = _Client(
+        pipelines={"existing": existing},
+        config_response=SimpleNamespace(version="0.324.7", revision=20260725),
+        validation_response={"Success": {"program": "accepted"}},
+    )
+    backend = _backend(
+        client=client,
+        image_digest=f"sha256:{'0' * 64}",
+    )
+    pipelines_before = dict(client.pipelines)
+
+    report = backend.capabilities()
+
+    assert report.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED
+    assert report.reason == (
+        "Feldera validate_program generated the postgres_cdc_input endpoint; "
+        "compile/start were not probed"
+    )
+    assert report.identity.version == "0.324.7"
+    assert report.identity.revision == "20260725"
+    assert report.identity.build_id == _TEST_BUILD_ID
+    assert report.identity.platform == _TEST_PLATFORM
+    assert report.identity.image_digest == f"sha256:{'0' * 64}"
+    assert client.get_config_calls == 1
+    assert client.validation_calls == [NATIVE_POSTGRES_CDC_PROBE_SQL]
+    assert client.pipelines == pipelines_before
+    assert client.pipelines["existing"] is existing
+    assert client.last_builder is None
+    assert client.listener_calls == []
+
+
+def test_capabilities_exact_stock_connector_generation_error_is_unsupported() -> None:
+    client = _Client(
+        validation_response={
+            "SqlError": {
+                "info": {
+                    "messages": [
+                        {
+                            "error_type": "ConnectorGenerationError",
+                            "message": (
+                                "Invalid connector transport postgres_cdc_input: "
+                                "expected an input variant, but found PostgresCdcInput"
+                            ),
+                        }
+                    ]
+                }
+            }
+        }
+    )
+
+    report = _backend(client=client).capabilities()
+
+    assert report.native_postgres_cdc is NativePostgresCdcCapability.UNSUPPORTED
+    assert report.reason == ("runtime cannot generate an input endpoint for postgres_cdc_input")
+    assert report.identity.version == "0.324.0"
+    assert report.identity.revision == "test-revision"
+    assert report.identity.build_id == _TEST_BUILD_ID
+    assert report.identity.platform == _TEST_PLATFORM
+    assert report.identity.image_digest is None
+    assert client.validation_calls == [NATIVE_POSTGRES_CDC_PROBE_SQL]
+    assert client.pipelines == {}
+    assert client.last_builder is None
+
+
+@pytest.mark.parametrize(
+    "validation_response",
+    [
+        {
+            "SqlError": {
+                "info": {
+                    "messages": [
+                        {
+                            "error_type": "ConnectorGenerationError",
+                            "message": "publication name is invalid",
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "SqlError": {
+                "info": {
+                    "messages": [
+                        {
+                            "error_type": "SqlParseError",
+                            "message": "unexpected token",
+                        }
+                    ]
+                }
+            }
+        },
+        {"Unexpected": "response"},
+    ],
+)
+def test_capabilities_unrelated_validation_failure_is_unknown(
+    validation_response: object,
+) -> None:
+    client = _Client(validation_response=validation_response)
+
+    report = _backend(client=client).capabilities()
+
+    assert report.native_postgres_cdc is NativePostgresCdcCapability.UNKNOWN
+    assert report.reason == (
+        "feldera_validate_program_postgres_cdc_endpoint_generation failed for another reason"
+    )
+    assert client.validation_calls == [NATIVE_POSTGRES_CDC_PROBE_SQL]
+    assert client.pipelines == {}
+
+
+def test_sdk_calls_are_serialized_around_shared_http_header_state() -> None:
+    class _ConcurrentClient(_Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.guard = Lock()
+            self.active = 0
+            self.max_active = 0
+
+        def validate_program(self, sql: str) -> object:
+            with self.guard:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(0.02)
+                return super().validate_program(sql)
+            finally:
+                with self.guard:
+                    self.active -= 1
+
+    client = _ConcurrentClient()
+    backend = _backend(client=client)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        reports = tuple(executor.map(lambda _value: backend.capabilities(), range(2)))
+
+    assert all(
+        report.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED for report in reports
+    )
+    assert client.max_active == 1
+
+
+def test_deploy_passes_typed_configuration_and_reports_create_or_replace() -> None:
+    client = _Client()
+    backend = _backend(client=client)
+    program = _program(runtime_config={"workers": 2})
+
+    created = backend.deploy(program, replace=True, wait=False)
+
+    assert created.replaced is False
+    assert created.status.state is PipelineState.STOPPED
+    assert created.program_hash == program.program_hash
+    assert client.last_builder is not None
+    assert client.last_builder.kwargs == {
+        "sql": program.sql,
+        "udf_rust": "",
+        "udf_toml": "",
+        "description": "order totals",
+        "tags": [
+            f"pgviewkit.ph1.{program.program_hash[:32]}",
+            f"pgviewkit.ph2.{program.program_hash[32:]}",
+        ],
+        "compilation_profile": "optimized",
+        "runtime_config": {"configured": {"workers": 2}},
+        "wait": False,
+    }
+
+    replaced = backend.deploy(program, replace=True)
+    assert replaced.replaced is True
+    assert backend.deployed_program_hash("orders") == program.program_hash
+
+
+def test_deployed_program_hash_requires_one_exact_valid_tag() -> None:
+    digest = "a" * 64
+    pipeline = _Pipeline(
+        pipeline_tags=[
+            "unrelated",
+            f"pgviewkit.ph1.{digest[:32]}|00ff00",
+            f"pgviewkit.ph2.{digest[32:]}|0000ff",
+        ]
+    )
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+
+    assert backend.deployed_program_hash("orders") == digest
+    pipeline.pipeline_tags = []
+    assert backend.deployed_program_hash("orders") is None
+    pipeline.pipeline_tags = [
+        f"pgviewkit.ph1.{digest[:32]}",
+        f"pgviewkit.ph1.{'b' * 32}",
+        f"pgviewkit.ph2.{digest[32:]}",
+    ]
+    assert backend.deployed_program_hash("orders") is None
+    pipeline.pipeline_tags = [
+        f"pgviewkit.ph1.{digest[:32]}",
+        "pgviewkit.ph2.not-a-digest",
+    ]
+    assert backend.deployed_program_hash("orders") is None
+    assert backend.deployed_program_hash("missing") is None
+
+
+def test_deploy_translates_compiler_diagnostics_and_conflicts() -> None:
+    client = _Client()
+    backend = _backend(client=client)
+    _Builder.create_error = _APIError(
+        "SQL rejected",
+        status_code=400,
+        details=[{"line": 1, "message": "syntax"}],
+    )
+
+    with pytest.raises(CompilationError) as raised:
+        backend.deploy(_program())
+    assert raised.value.pipeline_name == "orders"
+    assert raised.value.diagnostics == ({"line": 1, "message": "syntax"},)
+
+    _Builder.create_error = None
+    client.pipelines["orders"] = _Pipeline()
+    with pytest.raises(PipelineConflictError) as conflict:
+        backend.deploy(_program(), replace=False)
+    assert conflict.value.status_code == 409
+
+
+def test_lifecycle_delete_and_missing_pipeline_contract() -> None:
+    pipeline = _Pipeline(state="STOPPED")
+    client = _Client(pipelines={"orders": pipeline})
+    backend = _backend(client=client)
+
+    started = backend.start("orders", paused=True, wait=False, timeout_s=2)
+    assert started.previous_state is PipelineState.STOPPED
+    assert started.state is PipelineState.PAUSED
+    assert started.changed is True
+    backend.resume("orders", timeout_s=3)
+    backend.pause("orders")
+    stopped = backend.shutdown("orders", force=True, timeout_s=4)
+    assert stopped.state is PipelineState.STOPPED
+    assert pipeline.calls[:4] == [
+        ("start_paused", {"wait": False, "timeout_s": 2}),
+        ("resume", {"wait": True, "timeout_s": 3}),
+        ("pause", {"wait": True, "timeout_s": None}),
+        ("stop", {"force": True, "wait": True, "timeout_s": 4}),
+    ]
+
+    deleted = backend.delete("orders", clear_storage=False)
+    assert deleted.existed is True
+    assert deleted.storage_cleared is False
+    assert pipeline.calls[-1] == ("delete", {"clear_storage": False})
+    assert backend.delete("missing", missing_ok=True).existed is False
+    with pytest.raises(PipelineNotFoundError):
+        backend.start("missing")
+
+
+def test_lifecycle_translates_enterprise_only_operation_as_unsupported_capability() -> None:
+    pipeline = _Pipeline(state="RUNNING")
+
+    def enterprise_only_stop(
+        *,
+        force: bool,
+        wait: bool,
+        timeout_s: float | None = None,
+    ) -> None:
+        del force, wait, timeout_s
+        raise _APIError(
+            "Cannot use enterprise-only feature with postgresql://user:secret@db/app",
+            status_code=501,
+            error_code="EnterpriseFeature",
+        )
+
+    pipeline.stop = enterprise_only_stop  # type: ignore[method-assign]
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+
+    with pytest.raises(UnsupportedRuntimeCapabilityError) as raised:
+        backend.shutdown("orders", force=False)
+
+    assert raised.value.operation == "stop"
+    assert raised.value.pipeline_name == "orders"
+    assert raised.value.status_code == 501
+    assert raised.value.error_code == "EnterpriseFeature"
+    assert "secret" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_query_preserves_mapping_types_and_column_discovery_order() -> None:
+    pipeline = _Pipeline(state="RUNNING", rows=[{"id": 1}, {"name": "second", "id": 2}])
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+
+    result = backend.query("orders", "  SELECT * FROM totals ORDER BY id ASC LIMIT 100  ")
+
+    assert result.sql == "SELECT * FROM totals ORDER BY id ASC LIMIT 100"
+    assert result.columns == ("id", "name")
+    assert result.rows == ({"id": 1}, {"name": "second", "id": 2})
+    assert result.row_count == 2
+    assert result.observed_state is PipelineState.RUNNING
+    assert result.elapsed_ms is not None
+    with pytest.raises(QueryExecutionError, match="must not be empty"):
+        backend.query("orders", " ")
+
+    pipeline.rows = [1]
+    with pytest.raises(UnsupportedSDKVersionError, match="not mappings"):
+        backend.query("orders", "SELECT * FROM totals ORDER BY id ASC LIMIT 100")
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("SELECT * FROM totals", "ORDER BY"),
+        ("SELECT * FROM totals ORDER BY id LIMIT 10002", "between 1 and 10001"),
+        ("SELECT * FROM totals ORDER BY id LIMIT 1 OFFSET 1", "OFFSET"),
+        ("SELECT * FROM totals; DELETE FROM totals", "comments and statement separators"),
+        ("SELECT * FROM totals -- hidden mutation\nORDER BY id LIMIT 1", "comments"),
+        ("INSERT INTO totals VALUES (1)", "SELECT"),
+        ("SELECT * FROM totals JOIN other ON TRUE ORDER BY id LIMIT 1", "JOIN"),
+        ("SELECT * FROM external_table() ORDER BY id LIMIT 1", "alias or combine"),
+        ("SELECT id FROM totals ORDER BY id LIMIT 1", "SELECT \\*"),
+        ("SELECT * FROM totals t ORDER BY id LIMIT 1", "alias or combine"),
+        (
+            "SELECT * FROM totals WHERE id IN (SELECT id FROM other) ORDER BY id LIMIT 1",
+            "nested or multiple SELECT",
+        ),
+    ],
+)
+def test_query_rejects_unsafe_or_unbounded_sql(sql: str, message: str) -> None:
+    pipeline = _Pipeline(state="RUNNING")
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+
+    with pytest.raises(QueryExecutionError, match=message):
+        backend.query("orders", sql)
+    assert not any(call[0] == "query" for call in pipeline.calls)
+
+
+def test_query_requires_a_serving_pipeline_state() -> None:
+    pipeline = _Pipeline(state="STOPPED")
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+
+    with pytest.raises(InvalidPipelineStateError, match="running or paused"):
+        backend.query("orders", "SELECT * FROM totals ORDER BY id LIMIT 1")
+    assert not any(call[0] == "query" for call in pipeline.calls)
+
+
+def test_query_and_transport_errors_are_translated_without_losing_retryability() -> None:
+    pipeline = _Pipeline(
+        query_error=_APIError(
+            "denied with postgresql://reader:secret@db/chinook",
+            status_code=401,
+            error_code="Bearer error-code-secret",
+            details={
+                "dsn": "postgresql://reader:secret@db/chinook",
+                "authorization": "Bearer secret",
+                "ordinary": ("host=db user=reader password='detail secret' dbname=chinook"),
+            },
+        ),
+    )
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+    with pytest.raises(BackendAuthenticationError) as denied:
+        assert pipeline.query_error is not None
+        backend._raise_translated(
+            pipeline.query_error,
+            operation="query",
+            pipeline_name="orders",
+        )
+    assert denied.value.status_code == 401
+    assert denied.value.retryable is False
+    assert "secret" not in str(denied.value)
+    assert denied.value.error_code == "Bearer <redacted>"
+    assert denied.value.details == {
+        "dsn": "<redacted>",
+        "authorization": "<redacted>",
+        "ordinary": "host=db user=reader password=<redacted> dbname=chinook",
+    }
+    assert denied.value.__cause__ is None
+    assert denied.value.__context__ is None
+    assert "secret" not in "".join(traceback.format_exception(denied.value))
+
+    backend._client.get_error = _CommunicationError("offline Bearer transport-secret")
+    with pytest.raises(BackendUnavailableError) as unavailable:
+        backend.status("orders")
+    assert unavailable.value.retryable is True
+    assert unavailable.value.__cause__ is None
+    assert unavailable.value.__context__ is None
+
+    with pytest.raises(BackendTimeoutError) as timeout:
+        backend._raise_translated(
+            _TimeoutError("slow password=timeout-secret"),
+            operation="status",
+            pipeline_name="orders",
+        )
+    assert timeout.value.retryable is True
+    assert timeout.value.__cause__ is None
+    assert timeout.value.__context__ is None
+
+
+def test_v1_backend_surface_does_not_expose_direct_ingress() -> None:
+    assert "ingest" not in Backend.__dict__
+    assert not hasattr(adapter.FelderaBackend, "ingest")
+    assert not hasattr(pgviewkit, "IngestResult")
+
+
+def test_subscription_forwards_backpressure_and_marks_unknown_snapshot_boundary() -> None:
+    client = _Client(
+        chunks=[
+            [],
+            [{"insert": {"id": 1}}, {"delete": {"id": 2}}],
+            {"update": {"id": 3}},
+        ]
+    )
+    backend = _backend(client=client)
+
+    batches = list(
+        backend.subscribe(
+            "orders",
+            "totals",
+            include_snapshot=True,
+            backpressure=False,
+            timeout_s=5,
+            max_batches=1,
+        )
+    )
+
+    assert len(batches) == 2
+    assert batches[0].sequence == 0
+    assert batches[0].kind is SubscriptionMessageKind.RESYNC_REQUIRED
+    assert batches[0].events == ()
+    assert batches[0].snapshot is False
+    assert batches[0].lossless is False
+    assert batches[1].sequence == 1
+    assert batches[1].snapshot is None
+    assert batches[1].lossless is False
+    assert [event.operation for event in batches[1].events] == [
+        ChangeOperation.INSERT,
+        ChangeOperation.DELETE,
+    ]
+    assert client.listener_calls == [
+        (
+            ("orders", "totals", "json"),
+            {
+                "backpressure": False,
+                "array": True,
+                "timeout": 5,
+                "send_snapshot": True,
+                "case_sensitive": True,
+            },
+        )
+    ]
+    assert client.last_stream is not None
+    assert client.last_stream.closed is True
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        "not an object",
+        {"insert": {"id": 1}, "delete": {"id": 1}},
+        {"insert": 1},
+        {"unknown": {"id": 1}},
+    ],
+)
+def test_subscription_rejects_malformed_change_envelopes(chunk: Any) -> None:
+    backend = _backend(client=_Client(chunks=[chunk]))
+    with pytest.raises(SubscriptionError) as raised:
+        list(backend.subscribe("orders", "totals"))
+    assert "'id'" not in repr(raised.value.details)
+
+
+def test_malformed_subscription_errors_only_contain_structural_summaries() -> None:
+    secret_dsn = "postgresql://reader:top-secret@db.internal/app"
+    malformed_chunks = (
+        (
+            {
+                "insert": {"id": 1, "dsn": secret_dsn},
+                "delete": {"id": 1, "password": "top-secret"},
+            },
+            {
+                "value_type": "dict",
+                "key_count": 2,
+                "recognized_envelopes": ("insert", "delete"),
+            },
+        ),
+        (
+            {"insert": secret_dsn},
+            {
+                "value_type": "dict",
+                "key_count": 1,
+                "envelope": "insert",
+                "payload_type": "str",
+            },
+        ),
+    )
+
+    for chunk, expected_details in malformed_chunks:
+        backend = _backend(client=_Client(chunks=[chunk]))
+        with pytest.raises(SubscriptionError) as raised:
+            list(backend.subscribe("orders", "totals"))
+        assert raised.value.details == expected_details
+        rendered = repr(raised.value.details)
+        assert "top-secret" not in rendered
+        assert "reader" not in rendered
+        assert "db.internal" not in rendered
+        assert "'id'" not in rendered
+
+    first_chunk = malformed_chunks[0][0]
+    assert isinstance(first_chunk["insert"], dict)
+    assert first_chunk["insert"]["id"] == 1
+
+
+def test_subscription_close_failure_never_masks_an_earlier_stream_error() -> None:
+    client = _Client(
+        stream_iteration_error=_APIError("stream failed", status_code=422),
+        stream_close_error=_CommunicationError("close also failed"),
+    )
+    backend = _backend(client=client)
+
+    with pytest.raises(SubscriptionError) as raised:
+        list(backend.subscribe("orders", "totals"))
+    assert raised.value.status_code == 422
+    assert client.last_stream is not None
+    assert client.last_stream.closed is True
+
+
+def test_subscription_validates_bounds_and_sdk_capabilities() -> None:
+    backend = _backend(client=_Client())
+    with pytest.raises(ValueError, match="max_batches"):
+        backend.subscribe("orders", "totals", max_batches=0)
+    with pytest.raises(ValueError, match="timeout_s"):
+        backend.subscribe("orders", "totals", timeout_s=0)
+
+    class _LimitedClient:
+        def listen_to_pipeline(
+            self,
+            pipeline_name: str,
+            relation_name: str,
+            format_name: str,
+            *,
+            backpressure: bool,
+            array: bool,
+            case_sensitive: bool,
+        ) -> _Stream:
+            return _Stream([])
+
+    limited = _backend(client=_LimitedClient())
+    with pytest.raises(UnsupportedSDKVersionError, match="timeouts"):
+        limited.subscribe("orders", "totals", timeout_s=1)
+    with pytest.raises(UnsupportedSDKVersionError, match="snapshot"):
+        limited.subscribe("orders", "totals", include_snapshot=True)
+
+
+def test_listener_failures_become_subscription_errors() -> None:
+    client = _Client(listen_error=_APIError("bad relation", status_code=422))
+    backend = _backend(client=client)
+    with pytest.raises(SubscriptionError) as raised:
+        backend.subscribe("orders", "missing")
+    assert raised.value.operation == "subscribe"
+
+
+def test_client_constructor_uses_tested_0324_requests_verify_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ConstructedClient(_Client):
+        last_kwargs: dict[str, Any] | None = None
+
+        def __init__(
+            self,
+            *,
+            url: str,
+            api_key: str | None = None,
+            timeout: float | None = None,
+            connection_timeout: float | None = None,
+            requests_verify: bool | str | None = None,
+        ) -> None:
+            super().__init__()
+            type(self).last_kwargs = {
+                "url": url,
+                "api_key": api_key,
+                "timeout": timeout,
+                "connection_timeout": connection_timeout,
+                "requests_verify": requests_verify,
+            }
+
+    monkeypatch.setattr(
+        adapter,
+        "_load_sdk_bindings",
+        lambda: _bindings(client_type=_ConstructedClient),
+    )
+
+    backend = _backend(
+        "https://feldera.example",
+        api_key="token",
+        timeout=10,
+        connection_timeout=2,
+        verify="/certs/ca.pem",
+    )
+
+    assert backend.sdk_version == "0.324.0"
+    assert _ConstructedClient.last_kwargs == {
+        "url": "https://feldera.example",
+        "api_key": "token",
+        "timeout": 10,
+        "connection_timeout": 2,
+        "requests_verify": "/certs/ca.pem",
+    }
+
+
+def test_installed_0324_sdk_exposes_the_adapter_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("feldera")
+    monkeypatch.undo()
+
+    bindings = adapter._load_sdk_bindings()
+
+    assert bindings.version == "0.324.0"
+    assert callable(bindings.client_type)
+    assert callable(bindings.builder_type)
+    assert callable(bindings.pipeline_type.get)
+    assert callable(bindings.pipeline_type.query_arrow_dicts)

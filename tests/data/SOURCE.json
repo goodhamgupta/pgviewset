@@ -1,0 +1,34 @@
+{
+  "dataset": "Chinook",
+  "version": "1.4.5",
+  "license": "MIT",
+  "source_url": "https://github.com/lerocha/chinook-database/releases/download/v1.4.5/ChinookData.json",
+  "source_sha256": "2998161de437518e3447e779c7ce7418f081895e388081bff315f3c258752d8c",
+  "selected_invoice_ids": [
+    1,
+    12,
+    13,
+    14,
+    88,
+    98
+  ],
+  "foreign_key_closure": true,
+  "includes_playlist_extension": true,
+  "row_counts": {
+    "Genre": 10,
+    "MediaType": 3,
+    "Artist": 14,
+    "Album": 17,
+    "Track": 30,
+    "Employee": 5,
+    "Customer": 5,
+    "Invoice": 6,
+    "InvoiceLine": 30,
+    "Playlist": 6,
+    "PlaylistTrack": 72
+  },
+  "total_rows": 198,
+  "fixture_sha256": "19081671f2c1362ba008e228aa409e63ed70e95088fcdd0c0b45ef2b566e45cf",
+  "money_encoding": "decimal strings",
+  "generator": "scripts/build_chinook_fixture.py"
+}

@@ -1,0 +1,25 @@
+.DS_Store
+.cachebro/
+.coverage
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.dist-venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+htmlcov/
+evidence/
+
+# Generated from the literate Quint source.
+spec/generated/
+spec/traces/
+
+# Local integration-test state.
+.pgviewkit/
+.env
+.env.*
+!.env.example

@@ -1,0 +1,151 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pgviewkit"
+version = "0.1.0a1"
+description = "SQLAlchemy and FastAPI integration for DBSP-powered Feldera pipelines over PostgreSQL"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE", "tests/data/LICENSE.chinook"]
+authors = [{ name = "pgviewkit contributors" }]
+keywords = [
+  "dbsp",
+  "fastapi",
+  "feldera",
+  "incremental-view-maintenance",
+  "postgresql",
+  "sqlalchemy",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: FastAPI",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Typing :: Typed",
+]
+dependencies = [
+  "anyio>=4.9,<5",
+  "fastapi>=0.116,<1",
+  "pydantic>=2.11,<3",
+  "sqlalchemy>=2.0.40,<3",
+]
+
+[project.urls]
+Homepage = "https://github.com/goodhamgupta/pgviewset"
+Repository = "https://github.com/goodhamgupta/pgviewset"
+Documentation = "https://github.com/goodhamgupta/pgviewset/tree/main/docs"
+Issues = "https://github.com/goodhamgupta/pgviewset/issues"
+
+[project.optional-dependencies]
+feldera = ["feldera==0.324.0"]
+postgres = ["psycopg[binary]>=3.2.9,<4"]
+all = [
+  "feldera==0.324.0",
+  "psycopg[binary]>=3.2.9,<4",
+]
+
+[dependency-groups]
+dev = [
+  "feldera==0.324.0",
+  "httpx>=0.28.1,<1",
+  "mypy>=1.16,<2",
+  "psycopg[binary]>=3.2.9,<4",
+  "pytest>=8.4,<9",
+  "pytest-asyncio>=1.0,<2",
+  "pytest-cov>=6.2,<7",
+  "ruff>=0.12,<1",
+]
+
+[tool.uv]
+required-version = "==0.9.16"
+build-constraint-dependencies = [
+  "hatchling==1.27.0",
+  "packaging==26.2",
+  "pathspec==1.1.1",
+  "pluggy==1.6.0",
+  "trove-classifiers==2026.6.1.19",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/pgviewkit"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/python",
+  "/tests",
+  "/docs",
+  "/spec",
+  "/scripts",
+  "/.github/workflows",
+  "/Makefile",
+  "/build-constraints.in",
+  "/build-constraints.txt",
+  "/compose.e2e.yaml",
+  "/compose.verified-e2e.yaml",
+  "/README.md",
+  "/LICENSE",
+  "/pyproject.toml",
+  "/uv.lock",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-config --strict-markers"
+testpaths = ["tests"]
+markers = [
+  "integration: requires a local PostgreSQL server executable",
+  "e2e: requires container runtime access to PostgreSQL and Feldera",
+]
+asyncio_mode = "auto"
+
+[tool.coverage.run]
+branch = true
+source = ["pgviewkit"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["python", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "ASYNC",
+  "B",
+  "C4",
+  "E",
+  "F",
+  "I",
+  "N",
+  "PERF",
+  "PIE",
+  "PTH",
+  "RUF",
+  "SIM",
+  "UP",
+]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["pgviewkit"]
+mypy_path = "python"
+strict = true
+warn_unreachable = true
+show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = ["feldera", "feldera.*"]
+ignore_missing_imports = true

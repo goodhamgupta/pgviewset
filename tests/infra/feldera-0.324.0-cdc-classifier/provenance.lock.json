@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "artifact_kind": "test-only-feldera-overlay-input-lock",
+  "build_id": "pgviewkit-test-postgres-cdc-classifier-v1",
+  "production_eligible": false,
+  "purpose": "Exercise pgviewkit's positive PostgreSQL CDC integration path against the minimal upstream classifier fix.",
+  "expected_inputs": {
+    "target_platform": {
+      "os": "linux",
+      "architecture": "arm64"
+    },
+    "base_image": {
+      "reference": "images.feldera.com/feldera/pipeline-manager:0.324.0@sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48",
+      "pinned_digest": "sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48",
+      "upstream_version": "0.324.0",
+      "upstream_source_revision": "79b56b76bc4f23b7d518ce5d48c6f5b21b269214"
+    },
+    "toolchain": {
+      "rustc_version": "1.93.1",
+      "rustc_commit": "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf",
+      "cargo_version": "1.93.1",
+      "cargo_commit_prefix": "083ac5135"
+    },
+    "files": {
+      "crates/pipeline-manager/src/db/types/program.rs": {
+        "pre_patch_sha256": "6b7c30349dd259b5d367c0a357475e72542b8da5c8d48ea2c3ae6351738dcf57",
+        "post_patch_sha256": "027af0d32abf1a155fb63b01a184782058fcc41c7e6fc69647d2372774477c62"
+      },
+      "Cargo.lock": {
+        "sha256": "dfd2fed55f1518f6002bc4d94e280bc324df41c3ffea921d7fdbe700bc044193"
+      },
+      "postgres-cdc-classifier.patch": {
+        "sha256": "966b8f594a9235c5d0a476b0d9d7de72f59e8958572c317c2a219a531cacd9bd"
+      }
+    },
+    "build": {
+      "base_cargo_cache_complete": false,
+      "dependency_cache_population": {
+        "command": "cargo fetch --locked --target aarch64-unknown-linux-gnu",
+        "network_access": true,
+        "integrity_boundary": "Cargo.lock versions, registry checksums, and git revisions"
+      },
+      "compile_time_external_input": {
+        "consumer": "postgresql_embedded 0.20.0 bundled build script",
+        "postgresql_version": "15.13.0",
+        "environment_value": "=15.13.0",
+        "target": "aarch64-unknown-linux-gnu",
+        "url": "https://github.com/theseus-rs/postgresql-binaries/releases/download/15.13.0/postgresql-15.13.0-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "d3336f290eeaae41bf3d323940d0922aea7c77ef8a8f7d872367f712dbd68fad",
+        "staged_archive_glob": "target/release/build/postgresql_embedded-*/out/postgresql.tar.gz",
+        "required_match_count": 1,
+        "network_access": true
+      },
+      "cargo_profile": "release",
+      "cargo_features": [
+        "default",
+        "fips",
+        "postgresql_embedded"
+      ],
+      "cargo_locked": true,
+      "cargo_offline": true,
+      "cargo_offline_scope": "Cargo dependency resolution only; it does not sandbox build-script network access.",
+      "compile_process_network_access": true,
+      "compile_command": "cargo build --locked --offline --release --package pipeline-manager --bin pipeline-manager --features fips",
+      "source_date_epoch": 1784740136,
+      "postgresql_version": "=15.13.0",
+      "webconsole_build_dir": "empty deterministic directory",
+      "feldera_build_origin": "pgviewkit-test-only",
+      "vergen_git_sha": "79b56b76bc4f23b7d518ce5d48c6f5b21b269214",
+      "feldera_platform_version_suffix": "79b56b76bc4f23b7d518ce5d48c6f5b21b269214"
+    }
+  },
+  "permitted_change": {
+    "files": [
+      "crates/pipeline-manager/src/db/types/program.rs"
+    ],
+    "added_lines": 1,
+    "deleted_lines": 0,
+    "operation": "Add `| TransportConfig::PostgresCdcInput(_)` immediately after `| TransportConfig::PostgresInput(_)` in the input-connector classifier.",
+    "upstream_pull_request": "https://github.com/feldera/feldera/pull/6652",
+    "classifier_hunk_provenance_commit": "19b8d33d8b9fc15049a4b78405e2877dc06cd235",
+    "full_provenance_commit_applied": false,
+    "provenance_scope_note": "The provenance commit changes eight files. This overlay does not apply that commit; it applies only the matching one-line classifier hunk pinned by this lock's patch SHA-256.",
+    "upstream_status_at_lock_time": "Open and unmerged with red CI; provenance only, not production approval."
+  },
+  "observed_base_resolution": {
+    "context": "Local linux/arm64 inspection of the pinned base reference",
+    "platform_manifest_digest": "sha256:6832945b559795936d3051dd610618f2d0b716117ad3bb95cecf2028479e7ae5",
+    "config_digest": "sha256:2f59aaf71ca89ce69edbad1cea3e195680435ca0378d9a6660b1379dab548c5a"
+  },
+  "observed_outputs": {
+    "derived_image_digest": null,
+    "meaning": "The derived digest is a build output. Capture it from the local builder after a successful build; it is intentionally not an input to this lock.",
+    "reproducibility_scope": "Lockfile-constrained Cargo fetch and offline Cargo resolution, plus one compile-time PostgreSQL archive download whose URL, version, staged count, and SHA-256 are asserted after compilation. This is not a networkless or fully hermetic build."
+  }
+}

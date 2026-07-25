@@ -1,0 +1,76 @@
+name: Verified positive CDC gate
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# The tested pipeline and database are local to the runner, but serialization
+# avoids competing multi-gigabyte overlay builds for the same ref.
+concurrency:
+  group: pgviewkit-verified-positive-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verified-positive:
+    # The locked overlay and stock identity are Linux/ARM64. Native execution
+    # avoids silently testing a different platform under emulation.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Verify native ARM64 Podman runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(uname -m)" = "aarch64"
+          podman --version
+          podman compose version
+
+      - name: Install locked Python environment
+        run: uv sync --locked --all-extras --dev
+
+      - name: Build test-only Feldera overlay
+        run: |
+          podman build \
+            --platform linux/arm64 \
+            --build-arg PGVIEWKIT_ENABLE_TEST_OVERLAY=1 \
+            --tag localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1 \
+            tests/infra/feldera-0.324.0-cdc-classifier
+
+      - name: Run verified positive CDC gate
+        env:
+          PGVIEWKIT_ENABLE_TEST_OVERLAY: "1"
+          PGVIEWKIT_E2E_JUNIT_XML: evidence/verified-positive-e2e.xml
+          PGVIEWKIT_E2E_SBOM_JSON: evidence/pgviewkit-feldera-overlay.cdx.json
+          PGVIEWKIT_E2E_ATTESTATION_JSON: evidence/pgviewkit-feldera-overlay.attestation.json
+          # Runtime identity is public evidence. Repository variables can make
+          # it explicit in an environment without treating identity as secret;
+          # the runner rejects values that differ from the source lock.
+          PGVIEWKIT_E2E_EXPECTED_VERSION: ${{ vars.PGVIEWKIT_E2E_EXPECTED_VERSION || '0.324.0' }}
+          PGVIEWKIT_E2E_EXPECTED_REVISION: ${{ vars.PGVIEWKIT_E2E_EXPECTED_REVISION || '79b56b76bc4f23b7d518ce5d48c6f5b21b269214' }}
+          PGVIEWKIT_E2E_EXPECTED_BUILD_ID: ${{ vars.PGVIEWKIT_E2E_EXPECTED_BUILD_ID || 'pgviewkit-test-postgres-cdc-classifier-v1' }}
+          PGVIEWKIT_E2E_EXPECTED_PLATFORM: ${{ vars.PGVIEWKIT_E2E_EXPECTED_PLATFORM || 'linux/arm64' }}
+        run: ./scripts/run_verified_overlay_e2e.sh
+
+      - name: Upload verified evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgviewkit-verified-positive-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            evidence/verified-positive-e2e.xml
+            evidence/pgviewkit-feldera-overlay.cdx.json
+            evidence/pgviewkit-feldera-overlay.attestation.json
+          if-no-files-found: error
+          retention-days: 14

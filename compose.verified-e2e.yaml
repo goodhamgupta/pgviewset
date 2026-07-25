@@ -1,0 +1,52 @@
+name: pgviewkit-verified-e2e
+
+services:
+  postgres:
+    image: postgres:17.5@sha256:aadf2c0696f5ef357aa7a68da995137f0cf17bad0bf6e1f17de06ae5c769b302
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    environment:
+      POSTGRES_DB: chinook
+      POSTGRES_PASSWORD: pgviewkit
+      POSTGRES_USER: pgviewkit
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgviewkit -d chinook"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - ./tests/infra/postgres/verified-e2e-init.sql:/docker-entrypoint-initdb.d/010-pgviewkit-e2e-guard.sql:ro
+
+  feldera:
+    # This local image is deliberately test-only. Its final digest is an
+    # observed build output and must be captured after the build.
+    image: localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
+    platform: linux/arm64
+    build:
+      context: ./tests/infra/feldera-0.324.0-cdc-classifier
+      dockerfile: Dockerfile
+      args:
+        PGVIEWKIT_ENABLE_TEST_OVERLAY: ${PGVIEWKIT_ENABLE_TEST_OVERLAY:?set PGVIEWKIT_ENABLE_TEST_OVERLAY=1 to build the test-only overlay}
+      platforms:
+        - linux/arm64
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+    labels:
+      io.pgviewkit.build-id: pgviewkit-test-postgres-cdc-classifier-v1
+      io.pgviewkit.production-eligible: "false"
+    ports:
+      - "127.0.0.1:58080:8080"

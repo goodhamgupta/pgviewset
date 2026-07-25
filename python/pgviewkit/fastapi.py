@@ -1,0 +1,281 @@
+"""Stateless FastAPI routes for status, snapshots, SSE, and WebSockets."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from .errors import (
+    BackendAuthenticationError,
+    BackendError,
+    BackendTimeoutError,
+    BackendUnavailableError,
+    InvalidPipelineStateError,
+    PipelineConflictError,
+    PipelineNotFoundError,
+    QueryExecutionError,
+)
+from .models import PipelineState, PipelineStatus, QueryResult, SubscriptionBatch
+from .service import PGViewService, _PaginationInvariantError
+
+
+class HealthResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    ok: bool
+    ready: bool
+    pipeline: PipelineStatus
+    program_hash: str
+
+
+class ViewsResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    pipeline_name: str
+    views: tuple[str, ...]
+
+
+def _service_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, KeyError):
+        return HTTPException(
+            status_code=404,
+            detail={"code": "PGVK_VIEW_NOT_FOUND", "message": "view is not exposed"},
+        )
+    if isinstance(exc, BackendTimeoutError):
+        return HTTPException(
+            status_code=504,
+            detail={"code": "PGVK_BACKEND_TIMEOUT", "message": "backend operation timed out"},
+        )
+    if isinstance(exc, PipelineNotFoundError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "PGVK_PIPELINE_UNAVAILABLE",
+                "message": "pgviewkit pipeline is unavailable",
+            },
+        )
+    if isinstance(exc, BackendUnavailableError):
+        return HTTPException(
+            status_code=503,
+            detail={"code": "PGVK_BACKEND_UNAVAILABLE", "message": "backend is unavailable"},
+        )
+    if isinstance(exc, BackendAuthenticationError):
+        return HTTPException(
+            status_code=502,
+            detail={
+                "code": "PGVK_BACKEND_AUTHENTICATION",
+                "message": "backend authentication failed",
+            },
+        )
+    if isinstance(exc, PipelineConflictError):
+        return HTTPException(
+            status_code=409,
+            detail={"code": "PGVK_PIPELINE_CONFLICT", "message": "pipeline operation conflicted"},
+        )
+    if isinstance(exc, InvalidPipelineStateError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "PGVK_INVALID_PIPELINE_STATE",
+                "message": "pipeline state does not permit this operation",
+            },
+        )
+    if isinstance(exc, QueryExecutionError):
+        return HTTPException(
+            status_code=502,
+            detail={"code": "PGVK_QUERY_FAILED", "message": "backend query failed"},
+        )
+    if isinstance(exc, BackendError):
+        return HTTPException(
+            status_code=502,
+            detail={"code": "PGVK_BACKEND_FAILURE", "message": "backend operation failed"},
+        )
+    if isinstance(exc, ValidationError):
+        return HTTPException(
+            status_code=502,
+            detail={
+                "code": "PGVK_BACKEND_DATA_INVALID",
+                "message": "backend returned data outside the public wire contract",
+            },
+        )
+    if isinstance(exc, _PaginationInvariantError):
+        return HTTPException(
+            status_code=502,
+            detail={
+                "code": "PGVK_BACKEND_DATA_INVALID",
+                "message": "backend returned data outside the pagination contract",
+            },
+        )
+    if isinstance(exc, ValueError):
+        return HTTPException(
+            status_code=422,
+            detail={"code": "PGVK_INVALID_REQUEST", "message": "request validation failed"},
+        )
+    return HTTPException(
+        status_code=500,
+        detail={"code": "PGVK_INTERNAL_ERROR", "message": "pgviewkit operation failed"},
+    )
+
+
+def _health(status: PipelineStatus, service: PGViewService) -> HealthResponse:
+    ready = status.state in {PipelineState.RUNNING, PipelineState.PAUSED}
+    ok = status.state not in {
+        PipelineState.FAILED,
+        PipelineState.NOT_FOUND,
+        PipelineState.UNAVAILABLE,
+        PipelineState.UNKNOWN,
+    }
+    return HealthResponse(
+        ok=ok,
+        ready=ready,
+        pipeline=status,
+        program_hash=service.program.program_hash,
+    )
+
+
+def _sse(batch: SubscriptionBatch) -> bytes:
+    payload = batch.model_dump_json(exclude_none=False)
+    return f"id: {batch.sequence}\nevent: {batch.kind.value}\ndata: {payload}\n\n".encode()
+
+
+def create_router(
+    service: PGViewService,
+    *,
+    prefix: str = "/pgviewkit",
+) -> APIRouter:
+    """Create stateless routes. No route deploys or mutates a pipeline."""
+
+    router = APIRouter(prefix=prefix, tags=["pgviewkit"])
+
+    @router.get("/health", response_model=HealthResponse)
+    async def health() -> HealthResponse | JSONResponse:
+        try:
+            result = _health(await service.status(), service)
+        except Exception as exc:
+            raise _service_error(exc) from exc
+        if result.ok:
+            return result
+        return JSONResponse(status_code=503, content=result.model_dump(mode="json"))
+
+    @router.get("/ready", response_model=HealthResponse)
+    async def ready() -> HealthResponse | JSONResponse:
+        try:
+            result = _health(await service.status(), service)
+        except Exception as exc:
+            raise _service_error(exc) from exc
+        if result.ready:
+            return result
+        return JSONResponse(status_code=503, content=result.model_dump(mode="json"))
+
+    @router.get("/views", response_model=ViewsResponse)
+    async def views() -> ViewsResponse:
+        return ViewsResponse(
+            pipeline_name=service.program.name,
+            views=tuple(sorted(service.view_names)),
+        )
+
+    @router.get("/views/{view_name}", response_model=QueryResult)
+    async def snapshot(
+        view_name: str,
+        limit: int = Query(default=1_000, ge=1, le=10_000),
+        cursor: str | None = Query(default=None, min_length=1, max_length=4_096),
+    ) -> QueryResult:
+        """Return one keyset page.
+
+        The cursor does not establish snapshot isolation across requests;
+        concurrent updates can change later pages.
+        """
+
+        try:
+            return await service.snapshot(view_name, limit=limit, cursor=cursor)
+        except Exception as exc:
+            raise _service_error(exc) from exc
+
+    @router.get("/views/{view_name}/events")
+    async def events(
+        view_name: str,
+        include_snapshot: bool = True,
+        timeout_s: float = Query(default=30.0, gt=0, le=300),
+        max_batches: int | None = Query(default=None, ge=1, le=100_000),
+    ) -> StreamingResponse:
+        if view_name not in service.view_names:
+            raise HTTPException(status_code=404, detail=f"unknown view {view_name!r}")
+
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                async for batch in service.subscribe(
+                    view_name,
+                    include_snapshot=include_snapshot,
+                    reliable=False,
+                    timeout_s=timeout_s,
+                    max_batches=max_batches,
+                ):
+                    yield _sse(batch)
+            except Exception:
+                # The HTTP status has already been sent. Report stream failure as
+                # an explicit terminal SSE event instead of silently truncating.
+                # Backend/driver exception strings may embed SQL or DSNs.
+                yield b"event: error\ndata: pgviewkit stream failed\n\n"
+
+        return StreamingResponse(
+            body(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @router.websocket("/views/{view_name}/ws")
+    async def websocket_events(
+        websocket: WebSocket,
+        view_name: str,
+    ) -> None:
+        if view_name not in service.view_names:
+            await websocket.close(code=4404, reason="unknown view")
+            return
+        await websocket.accept()
+        try:
+            async for batch in service.subscribe(
+                view_name,
+                include_snapshot=True,
+                reliable=False,
+                timeout_s=30.0,
+            ):
+                await websocket.send_json(batch.model_dump(mode="json"))
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            await websocket.close(code=1011, reason="subscription failed")
+
+    return router
+
+
+def create_lifespan(
+    service: PGViewService,
+    *,
+    require_ready: bool = False,
+) -> Any:
+    """Return a read-only lifespan hook; it never deploys or starts a pipeline."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.pgviewkit = service
+        if require_ready and not await service.ready():
+            raise RuntimeError(f"pipeline {service.program.name!r} is not running or paused")
+        yield
+
+    return lifespan
+
+
+__all__ = [
+    "HealthResponse",
+    "ViewsResponse",
+    "create_lifespan",
+    "create_router",
+]

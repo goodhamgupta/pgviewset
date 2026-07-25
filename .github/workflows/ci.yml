@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: uv sync --locked --all-extras --dev
+      - run: uv run ruff format --check .
+      - run: uv run ruff check .
+      - run: uv run mypy
+      - run: uv run pytest -m "not integration and not e2e" --cov
+
+  package:
+    needs: python
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked --all-extras --dev
+      - run: make release-build
+      - run: uv venv --python 3.13 .dist-venv
+      - run: uv pip install --python .dist-venv/bin/python dist/*.whl
+      - run: .dist-venv/bin/python -c "import pgviewkit; assert pgviewkit.__version__ == '0.1.0a1'"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgviewkit-dist
+          path: dist/
+
+  quint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+      - run: npm install --global @informalsystems/quint@0.32.0
+      - run: go install github.com/driusan/lmt@62fe18f2f6a6e11c158ff2b2209e1082a4fcd59c
+      - run: make spec-check
+
+  postgres-integration:
+    runs-on: ubuntu-24.04
+    env:
+      PGVIEWKIT_TEST_DATABASE_URL: postgresql+psycopg://pgviewkit:pgviewkit@127.0.0.1:55432/chinook
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked --all-extras --dev
+      - run: docker compose -f compose.e2e.yaml up -d --wait postgres
+      - run: uv run pytest -m integration
+      - if: always()
+        run: docker compose -f compose.e2e.yaml logs postgres
+      - if: always()
+        run: docker compose -f compose.e2e.yaml down --volumes
+
+  feldera-e2e:
+    # The stock-negative identity asserted by the E2E suite is linux/arm64.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked --all-extras --dev
+      - run: docker compose -f compose.e2e.yaml up -d --wait
+      - run: uv run pytest -m e2e
+        env:
+          PGVIEWKIT_E2E_DATABASE_URL: postgresql+psycopg://pgviewkit:pgviewkit@127.0.0.1:55432/chinook
+          PGVIEWKIT_E2E_FELDERA_URL: http://127.0.0.1:58080
+          PGVIEWKIT_E2E_PROFILE: stock-negative
+      - if: always()
+        run: docker compose -f compose.e2e.yaml logs
+      - if: always()
+        run: docker compose -f compose.e2e.yaml down --volumes
