@@ -23,13 +23,16 @@ from importlib import metadata
 from typing import Any
 from urllib.parse import urlsplit
 
-import anyio
+import httpx
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from pgviewkit import (
+    AsyncPostgresAdvisoryLock,
+    AsyncPostgresDeploymentLedger,
+    AsyncPostgresDeploymentLedgerReader,
     CompilationProfile,
     ControllerCompatibilityError,
     DeploymentDisposition,
@@ -38,16 +41,13 @@ from pgviewkit import (
     NativePostgresPipeline,
     NativePostgresSourceBinding,
     PipelineState,
-    PostgresAdvisoryLock,
     PostgresCDCConfig,
-    PostgresDeploymentLedger,
-    PostgresDeploymentLedgerReader,
     RuntimeIdentity,
     SubscriptionMessageKind,
     create_router,
     generate_postgres_setup,
     generate_postgres_state_store_setup,
-    postgres_cdc_state_is_reset,
+    postgres_cdc_state_is_reset_async,
     validate_logical_replication,
 )
 from pgviewkit.capabilities import NativePostgresCdcCapability
@@ -1365,7 +1365,7 @@ def test_stock_runtime_rejects_native_postgres_cdc_without_pipeline_mutation(
 
 
 @pytest.mark.e2e
-def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
+async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
     live_config: LiveConfig,
     backend: FelderaBackend,
     runtime_expectation: RuntimeExpectation,
@@ -1390,6 +1390,7 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
     assert capability.identity.platform == runtime_expectation.platform
 
     engine = create_engine(live_config.postgres_url, pool_pre_ping=True)
+    async_engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
     owns_pipeline_name = False
     try:
         _require_pipeline_name_unused(backend)
@@ -1403,10 +1404,10 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
         )
         sources = _configure_sources(engine, live_config.source_uri)
         pipeline = _pipeline(sources)
-        ledger = PostgresDeploymentLedger(engine)
-        with engine.begin() as connection:
+        ledger = AsyncPostgresDeploymentLedger(async_engine)
+        async with async_engine.begin() as connection:
             for statement in ledger.setup_statements:
-                connection.exec_driver_sql(statement)
+                await connection.exec_driver_sql(statement)
         runtime_identity = RuntimeIdentity(
             version=runtime_expectation.version,
             revision=runtime_expectation.revision,
@@ -1414,16 +1415,33 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             build_id=runtime_expectation.build_id,
             platform=runtime_expectation.platform,
         )
-        prepared = pipeline.prepare(
+
+        async def resolve_source(_config: PostgresCDCConfig) -> AsyncEngine:
+            return async_engine
+
+        async_plan = await pipeline.plan_async(
             backend,
-            PostgresAdvisoryLock(engine),
+            generation=1,
+            runtime_identity=runtime_identity,
+            sdk_version=SDK_VERSION,
+            alpha_accepted=True,
+            postgres_connection_resolver=resolve_source,
+        )
+        assert async_plan.report.ready is True
+        assert len(async_plan.report.sources) == 11
+        assert len(async_plan.report.preflight) == 11
+        assert all(item.ok for item in async_plan.report.preflight)
+
+        prepared = await pipeline.prepare_async(
+            backend,
+            AsyncPostgresAdvisoryLock(async_engine),
             ledger,
             generation=1,
             runtime_identity=runtime_identity,
             sdk_version=SDK_VERSION,
             alpha_accepted=True,
-            postgres_connection_resolver=lambda _config: engine,
-            readable_ledger=PostgresDeploymentLedgerReader(engine),
+            postgres_connection_resolver=resolve_source,
+            readable_ledger=AsyncPostgresDeploymentLedgerReader(async_engine),
             cursor_signing_key=E2E_CURSOR_SIGNING_KEY,
             deployment_identity_key=E2E_DEPLOYMENT_IDENTITY_KEY,
         )
@@ -1433,17 +1451,17 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
         assert all(item.ok for item in prepared.report.preflight)
         assert live_config.source_uri not in repr(prepared)
         assert live_config.source_uri not in prepared.report.model_dump_json()
-        before_apply = prepared.inspect()
+        before_apply = await prepared.inspect()
         assert before_apply.disposition is DeploymentDisposition.APPLY
         assert before_apply.authoritative is False
 
-        deployed = prepared.apply()
+        deployed = await prepared.apply()
         assert deployed.deployment_identity == prepared._manifest.program_identity
         assert deployed.applied is True
         assert deployed.generation == 1
-        assert prepared.apply().applied is False
+        assert (await prepared.apply()).applied is False
 
-        exact = prepared.inspect()
+        exact = await prepared.inspect()
         assert exact.disposition is DeploymentDisposition.NOOP
         with engine.connect() as connection:
             ledger_row = connection.execute(
@@ -1464,7 +1482,7 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
         assert fixture_counts == EXPECTED_SOURCE_COUNTS
         assert sum(fixture_counts.values()) == 198
 
-        started = prepared.start(
+        started = await prepared.start(
             resnapshot_acknowledged=True,
             wait=True,
             timeout_s=180,
@@ -1588,36 +1606,45 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             row["invoice_id"] == 9001 for row in _feldera_rows(backend, "invoice_totals")
         )
 
-        paused = prepared.pause(wait=True, timeout_s=180)
+        paused = await prepared.pause(wait=True, timeout_s=180)
         assert paused.state is PipelineState.PAUSED
         _write_while_paused(engine)
         assert not any(
             row["invoice_id"] == 9010 for row in _feldera_rows(backend, "invoice_totals")
         )
-        resumed_action = prepared.resume(wait=True, timeout_s=180)
+        resumed_action = await prepared.resume(wait=True, timeout_s=180)
         assert resumed_action.state is PipelineState.RUNNING
         resumed = _await_convergence(engine, backend)
         record_property("pause_resume_convergence", json.dumps(asdict(resumed)))
         assert any(row["invoice_id"] == 9010 for row in _feldera_rows(backend, "invoice_totals"))
+        assert (await prepared.status()).state is PipelineState.RUNNING
+        direct_snapshot = await prepared.service.snapshot(
+            "source_cardinality",
+            limit=100,
+        )
+        assert direct_snapshot.row_count == len(SOURCE_TABLES)
 
         app = FastAPI()
         app.include_router(
             create_router(
                 prepared.service,
-                inspection_provider=prepared.inspect,
+                async_inspection_provider=prepared.inspect,
             )
         )
-        with TestClient(app) as client:
-            deployment_response = client.get("/pgviewkit/deployment")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://pgviewkit.test",
+        ) as client:
+            deployment_response = await client.get("/pgviewkit/deployment")
             assert deployment_response.status_code == 200
             assert deployment_response.json()["disposition"] == "noop"
             assert deployment_response.json()["authoritative"] is False
 
-            views_response = client.get("/pgviewkit/views")
+            views_response = await client.get("/pgviewkit/views")
             assert views_response.status_code == 200
             assert set(views_response.json()["views"]) == set(BASE_VIEW_NAMES)
 
-            first_page = client.get(
+            first_page = await client.get(
                 "/pgviewkit/views/playlist_tracks",
                 params={"limit": 2},
             )
@@ -1625,7 +1652,7 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             first_payload = first_page.json()
             assert len(first_payload["rows"]) == 2
             assert first_payload["next_cursor"]
-            second_page = client.get(
+            second_page = await client.get(
                 "/pgviewkit/views/playlist_tracks",
                 params={"limit": 2, "cursor": first_payload["next_cursor"]},
             )
@@ -1636,7 +1663,7 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             }
             assert first_keys.isdisjoint(second_keys)
 
-            customer_snapshot = client.get(
+            customer_snapshot = await client.get(
                 "/pgviewkit/views/customer_support",
                 params={"limit": 100},
             )
@@ -1652,6 +1679,18 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
                 )
                 == expected_customer_support
             )
+            events = await client.get(
+                "/pgviewkit/views/customer_sales/events",
+                params={
+                    "include_snapshot": False,
+                    "timeout_s": 5,
+                    "max_batches": 1,
+                },
+            )
+            assert events.status_code == 200
+            assert events.headers["content-type"].startswith("text/event-stream")
+            assert "event: resync_required" in events.text
+            assert '"kind":"resync_required"' in events.text
 
         async def first_best_effort_batch() -> Any:
             stream = prepared.service.subscribe(
@@ -1666,10 +1705,10 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             finally:
                 await stream.aclose()
 
-        first_batch = anyio.run(first_best_effort_batch)
+        first_batch = await first_best_effort_batch()
         assert first_batch.kind is SubscriptionMessageKind.RESYNC_REQUIRED
 
-        stopped = prepared.shutdown(
+        stopped = await prepared.shutdown(
             # Feldera Community 0.324 rejects graceful stop as an
             # enterprise-only feature. A forced stop loses DBSP storage while
             # native ETL cursor state remains in PostgreSQL.
@@ -1682,36 +1721,44 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             ControllerCompatibilityError,
             match="verified full PostgreSQL CDC resnapshot",
         ):
-            prepared.start(
+            await prepared.start(
                 resnapshot_acknowledged=True,
                 wait=True,
                 timeout_s=30,
             )
 
         upgraded_pipeline = _pipeline(sources, include_upgrade_view=True)
-        generation_two = upgraded_pipeline.prepare(
+        generation_two = await upgraded_pipeline.prepare_async(
             backend,
-            PostgresAdvisoryLock(engine),
+            AsyncPostgresAdvisoryLock(async_engine),
             ledger,
             generation=2,
             runtime_identity=runtime_identity,
             sdk_version=SDK_VERSION,
             alpha_accepted=True,
             resnapshot_acknowledged=True,
-            postgres_connection_resolver=lambda _config: engine,
-            readable_ledger=PostgresDeploymentLedgerReader(engine),
+            postgres_connection_resolver=resolve_source,
+            readable_ledger=AsyncPostgresDeploymentLedgerReader(async_engine),
             cursor_signing_key=E2E_CURSOR_SIGNING_KEY,
             deployment_identity_key=E2E_DEPLOYMENT_IDENTITY_KEY,
         )
-        transition_token = generation_two.reset_for_resnapshot(
+        transition_token = await generation_two.reset_for_resnapshot(
             prior=prepared,
             destructive_acknowledged=True,
         )
-        assert all(postgres_cdc_state_is_reset(engine, (binding.config,)) for binding in sources)
-        advanced = generation_two.apply(resnapshot_token=transition_token)
+        assert all(
+            [
+                await postgres_cdc_state_is_reset_async(
+                    async_engine,
+                    (binding.config,),
+                )
+                for binding in sources
+            ]
+        )
+        advanced = await generation_two.apply(resnapshot_token=transition_token)
         assert advanced.applied is True
         assert advanced.generation == 2
-        restarted = generation_two.start(
+        restarted = await generation_two.start(
             resnapshot_acknowledged=True,
             resnapshot_token=transition_token,
             wait=True,
@@ -1732,34 +1779,40 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             )
         assert len(_feldera_rows(backend, "album_track_summary")) == EXPECTED_SOURCE_COUNTS["album"]
 
-        with TestClient(app) as old_client:
-            assert old_client.get("/pgviewkit/health").status_code == 503
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://pgviewkit.test",
+        ) as old_client:
+            assert (await old_client.get("/pgviewkit/health")).status_code == 503
 
         upgraded_app = FastAPI()
         upgraded_app.include_router(
             create_router(
                 generation_two.service,
-                inspection_provider=generation_two.inspect,
+                async_inspection_provider=generation_two.inspect,
             )
         )
-        with TestClient(upgraded_app) as upgraded_client:
-            response = upgraded_client.get("/pgviewkit/views")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upgraded_app),
+            base_url="http://pgviewkit.test",
+        ) as upgraded_client:
+            response = await upgraded_client.get("/pgviewkit/views")
             assert response.status_code == 200
             assert set(response.json()["views"]) == set(UPGRADE_VIEW_NAMES)
-            summary = upgraded_client.get(
+            summary = await upgraded_client.get(
                 "/pgviewkit/views/album_track_summary",
                 params={"limit": 100},
             )
             assert summary.status_code == 200
             assert summary.json()["row_count"] == EXPECTED_SOURCE_COUNTS["album"]
 
-        terminal = generation_two.shutdown(
+        terminal = await generation_two.shutdown(
             force=True,
             wait=True,
             timeout_s=180,
         )
         assert terminal.state is PipelineState.STOPPED
-        deleted = generation_two.decommission(
+        deleted = await generation_two.decommission(
             destructive_acknowledged=True,
         )
         assert deleted.existed is True
@@ -1788,4 +1841,7 @@ def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             if owns_pipeline_name:
                 _delete_pipeline(backend)
         finally:
-            engine.dispose()
+            try:
+                await async_engine.dispose()
+            finally:
+                engine.dispose()
