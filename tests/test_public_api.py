@@ -9,6 +9,27 @@ import pytest
 import pgviewkit
 
 PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
+    "pgviewkit.async_controller": (
+        "AsyncControllerLock",
+        "AsyncDeploymentController",
+        "AsyncDeploymentLedger",
+    ),
+    "pgviewkit.async_inspection": (
+        "AsyncDeploymentInspector",
+        "AsyncPostgresDeploymentLedgerReader",
+        "AsyncReadableDeploymentLedger",
+    ),
+    "pgviewkit.async_pipeline": (
+        "AsyncPostgresConnectionResolver",
+        "AsyncPreparedNativePostgresPipeline",
+        "plan_native_postgres_pipeline_async",
+        "prepare_native_postgres_pipeline_async",
+    ),
+    "pgviewkit.async_postgres": (
+        "AsyncPostgresAdvisoryLock",
+        "AsyncPostgresConnectable",
+        "AsyncPostgresDeploymentLedger",
+    ),
     "pgviewkit.backend": ("Backend", "BackendPipelineIdentity"),
     "pgviewkit.capabilities": (
         "NATIVE_POSTGRES_CDC_PROBE_SQL",
@@ -37,6 +58,7 @@ PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "PipelineConflictError",
         "PipelineNotFoundError",
         "QueryExecutionError",
+        "ServiceLifecycleError",
         "SpecificationError",
         "SubscriptionError",
         "SubscriptionOverflowError",
@@ -159,14 +181,16 @@ PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "postgres_cdc_pipeline_id",
         "postgres_cdc_source_identity",
         "postgres_cdc_state_is_reset",
+        "postgres_cdc_state_is_reset_async",
         "quote_postgres_identifier",
         "redact_connector_secrets",
         "redact_postgres_uri",
         "reset_postgres_cdc_state",
+        "reset_postgres_cdc_state_async",
         "validate_logical_replication",
         "validate_logical_replication_async",
     ),
-    "pgviewkit.service": ("PGViewService",),
+    "pgviewkit.service": ("PGViewService", "PGViewServiceState"),
     "pgviewkit.source_contract": (
         "CompiledSourceContract",
         "ContractColumn",

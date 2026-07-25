@@ -1,5 +1,26 @@
 """SQLAlchemy and FastAPI integration for DBSP-powered Feldera pipelines."""
 
+from .async_controller import (
+    AsyncControllerLock,
+    AsyncDeploymentController,
+    AsyncDeploymentLedger,
+)
+from .async_inspection import (
+    AsyncDeploymentInspector,
+    AsyncPostgresDeploymentLedgerReader,
+    AsyncReadableDeploymentLedger,
+)
+from .async_pipeline import (
+    AsyncPostgresConnectionResolver,
+    AsyncPreparedNativePostgresPipeline,
+    plan_native_postgres_pipeline_async,
+    prepare_native_postgres_pipeline_async,
+)
+from .async_postgres import (
+    AsyncPostgresAdvisoryLock,
+    AsyncPostgresConnectable,
+    AsyncPostgresDeploymentLedger,
+)
 from .backend import Backend, BackendPipelineIdentity
 from .capabilities import (
     NativePostgresCdcCapability,
@@ -45,6 +66,7 @@ from .errors import (
     PipelineConflictError,
     PipelineNotFoundError,
     QueryExecutionError,
+    ServiceLifecycleError,
     SpecificationError,
     SubscriptionError,
     SubscriptionOverflowError,
@@ -144,14 +166,16 @@ from .postgres import (
     postgres_cdc_pipeline_id,
     postgres_cdc_source_identity,
     postgres_cdc_state_is_reset,
+    postgres_cdc_state_is_reset_async,
     quote_postgres_identifier,
     redact_connector_secrets,
     redact_postgres_uri,
     reset_postgres_cdc_state,
+    reset_postgres_cdc_state_async,
     validate_logical_replication,
     validate_logical_replication_async,
 )
-from .service import PGViewService
+from .service import PGViewService, PGViewServiceState
 from .source_contract import (
     CompiledSourceContract,
     ContractColumn,
@@ -184,6 +208,17 @@ from .sqlalchemy import (
 __version__ = "0.2.0a1"
 
 __all__ = [
+    "AsyncControllerLock",
+    "AsyncDeploymentController",
+    "AsyncDeploymentInspector",
+    "AsyncDeploymentLedger",
+    "AsyncPostgresAdvisoryLock",
+    "AsyncPostgresConnectable",
+    "AsyncPostgresConnectionResolver",
+    "AsyncPostgresDeploymentLedger",
+    "AsyncPostgresDeploymentLedgerReader",
+    "AsyncPreparedNativePostgresPipeline",
+    "AsyncReadableDeploymentLedger",
     "Backend",
     "BackendAuthenticationError",
     "BackendError",
@@ -249,6 +284,7 @@ __all__ = [
     "OperationSpan",
     "PGViewKitError",
     "PGViewService",
+    "PGViewServiceState",
     "PipelineCompiler",
     "PipelineConflictError",
     "PipelineNotFoundError",
@@ -290,6 +326,7 @@ __all__ = [
     "SQLAlchemyTableRegistration",
     "SchemaDiagnostic",
     "SchemaMappingError",
+    "ServiceLifecycleError",
     "SetupPlanSummary",
     "SourceChangeKind",
     "SourceContractChange",
@@ -322,10 +359,13 @@ __all__ = [
     "generate_postgres_truncate_guard",
     "normalize_postgres_relation",
     "observe_operation",
+    "plan_native_postgres_pipeline_async",
     "postgres_cdc_pipeline_id",
     "postgres_cdc_source_identity",
     "postgres_cdc_state_is_reset",
+    "postgres_cdc_state_is_reset_async",
     "postgresql_type_to_feldera",
+    "prepare_native_postgres_pipeline_async",
     "quote_feldera_identifier",
     "quote_identifier",
     "quote_postgres_identifier",
@@ -339,6 +379,7 @@ __all__ = [
     "register_metadata",
     "register_table",
     "reset_postgres_cdc_state",
+    "reset_postgres_cdc_state_async",
     "runtime_identity_fingerprint",
     "runtime_identity_matches",
     "sha256_json",
