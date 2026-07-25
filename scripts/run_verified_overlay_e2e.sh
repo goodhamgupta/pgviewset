@@ -35,10 +35,14 @@ assert_equal() {
   fi
 }
 
+uv_python() {
+  uv --project "${ROOT_DIR}" run --locked python "$@"
+}
+
 resolve_evidence_output() {
   local configured="$1"
   local required_suffix="$2"
-  python3 "${ATTEST_TOOL}" resolve-output \
+  uv_python "${ATTEST_TOOL}" resolve-output \
     --workspace "${ROOT_DIR}" \
     --evidence-root "${EVIDENCE_ROOT}" \
     --path "${configured}" \
@@ -50,7 +54,6 @@ if [[ "${PGVIEWKIT_ENABLE_TEST_OVERLAY:-}" != "1" ]]; then
 fi
 command -v podman >/dev/null || fail "podman is required"
 command -v uv >/dev/null || fail "uv is required"
-command -v python3 >/dev/null || fail "python3 is required"
 
 # Runtime identity is public evidence, never a secret. CI may source these
 # assertions from public repository variables, but they may not weaken the
@@ -209,17 +212,17 @@ PGVIEWKIT_E2E_DATABASE_SENTINEL="${DATABASE_SENTINEL}" \
 PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_DATABASE="${DESTRUCTIVE_DATABASE_ACK}" \
   uv run pytest -m e2e -vv -o junit_family=legacy --junitxml="${JUNIT_XML}"
 
-python3 "${ATTEST_TOOL}" validate-junit \
+uv_python "${ATTEST_TOOL}" validate-junit \
   --test-report "${JUNIT_XML}" \
   --require-passed
 
-python3 "${ATTEST_TOOL}" sbom \
+uv_python "${ATTEST_TOOL}" sbom \
   --engine podman \
   --image "${IMAGE_REF}" \
   --output "${SBOM_JSON}" \
   --force
 
-python3 "${ATTEST_TOOL}" generate \
+uv_python "${ATTEST_TOOL}" generate \
   --engine podman \
   --image "${IMAGE_REF}" \
   --test-result passed \
@@ -229,7 +232,7 @@ python3 "${ATTEST_TOOL}" generate \
   --output "${ATTESTATION_JSON}" \
   --force
 
-python3 "${ATTEST_TOOL}" verify \
+uv_python "${ATTEST_TOOL}" verify \
   --engine podman \
   --attestation "${ATTESTATION_JSON}" \
   --test-report "${JUNIT_XML}" \

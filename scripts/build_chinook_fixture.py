@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build the deterministic, foreign-key-closed Chinook micro fixture.
 
 The input is the unmodified ``ChinookData.json`` asset from Chinook v1.4.5.

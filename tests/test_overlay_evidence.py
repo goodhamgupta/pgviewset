@@ -503,6 +503,8 @@ def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence()
     assert "secrets." not in workflow
     assert workflow.count("actions/checkout@") == workflow.count("persist-credentials: false")
     assert "vars.PGVIEWKIT_E2E_EXPECTED_VERSION" in workflow
+    assert "docker compose" not in workflow
+    assert "podman compose" in workflow
     assert "evidence/verified-positive-e2e.xml" in workflow
     assert "evidence/pgviewkit-feldera-overlay.cdx.json" in workflow
     assert "evidence/pgviewkit-feldera-overlay.attestation.json" in workflow
@@ -515,6 +517,9 @@ def test_ci_workflow_is_least_privilege_and_stock_e2e_is_native_arm64() -> None:
 
     assert "permissions:\n  contents: read" in workflow
     assert workflow.count("actions/checkout@") == workflow.count("persist-credentials: false")
+    assert "docker compose" not in workflow
+    assert workflow.count("podman compose") >= 6
+    assert "pgviewkit.__version__ == '0.2.0a1'" in workflow
     feldera_job = workflow.split("  feldera-e2e:", 1)[1]
     assert "runs-on: ubuntu-24.04-arm" in feldera_job
 

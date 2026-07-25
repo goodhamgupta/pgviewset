@@ -42,10 +42,9 @@ jobs:
           python-version: "3.13"
           enable-cache: true
       - run: uv sync --locked --all-extras --dev
+      - run: make audit
       - run: make release-build
-      - run: uv venv --python 3.13 .dist-venv
-      - run: uv pip install --python .dist-venv/bin/python dist/*.whl
-      - run: .dist-venv/bin/python -c "import pgviewkit; assert pgviewkit.__version__ == '0.1.0a1'"
+      - run: uv run --isolated --no-project --python 3.13 --with ./dist/pgviewkit-0.2.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.2.0a1'"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pgviewkit-dist
@@ -80,13 +79,17 @@ jobs:
           version: "0.9.16"
           python-version: "3.13"
           enable-cache: true
+      - name: Verify Podman Compose
+        run: |
+          podman --version
+          podman compose version
       - run: uv sync --locked --all-extras --dev
-      - run: docker compose -f compose.e2e.yaml up -d --wait postgres
+      - run: podman compose -f compose.e2e.yaml up -d --wait postgres
       - run: uv run pytest -m integration
       - if: always()
-        run: docker compose -f compose.e2e.yaml logs postgres
+        run: podman compose -f compose.e2e.yaml logs postgres
       - if: always()
-        run: docker compose -f compose.e2e.yaml down --volumes
+        run: podman compose -f compose.e2e.yaml down --volumes
 
   feldera-e2e:
     # The stock-negative identity asserted by the E2E suite is linux/arm64.
@@ -101,14 +104,18 @@ jobs:
           version: "0.9.16"
           python-version: "3.13"
           enable-cache: true
+      - name: Verify Podman Compose
+        run: |
+          podman --version
+          podman compose version
       - run: uv sync --locked --all-extras --dev
-      - run: docker compose -f compose.e2e.yaml up -d --wait
+      - run: podman compose -f compose.e2e.yaml up -d --wait
       - run: uv run pytest -m e2e
         env:
           PGVIEWKIT_E2E_DATABASE_URL: postgresql+psycopg://pgviewkit:pgviewkit@127.0.0.1:55432/chinook
           PGVIEWKIT_E2E_FELDERA_URL: http://127.0.0.1:58080
           PGVIEWKIT_E2E_PROFILE: stock-negative
       - if: always()
-        run: docker compose -f compose.e2e.yaml logs
+        run: podman compose -f compose.e2e.yaml logs
       - if: always()
-        run: docker compose -f compose.e2e.yaml down --volumes
+        run: podman compose -f compose.e2e.yaml down --volumes

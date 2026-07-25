@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate and verify local evidence for the test-only Feldera overlay."""
 
 from __future__ import annotations

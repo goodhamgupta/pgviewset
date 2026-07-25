@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Fail closed on malformed or incomplete pgviewkit wheel/sdist artifacts."""
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
 EXPECTED_NAME = "pgviewkit"
-EXPECTED_VERSION = "0.1.0a1"
+EXPECTED_VERSION = "0.2.0a1"
 EXPECTED_SOURCE_DATE_EPOCH = 1_784_937_600
 EXPECTED_SDIST_ROOT = f"{EXPECTED_NAME}-{EXPECTED_VERSION}"
 EXPECTED_SDIST_FILENAME = f"{EXPECTED_SDIST_ROOT}.tar.gz"

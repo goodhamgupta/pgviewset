@@ -79,7 +79,7 @@ and read-only commands already present in the image; it does not download or
 trust a third-party scanner:
 
 ```sh
-python3 tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py sbom \
+uv run --locked python tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py sbom \
   --engine podman \
   --image localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1 \
   --output /path/to/pgviewkit-feldera-overlay.cdx.json
@@ -91,7 +91,7 @@ one executed test, no errors, and no failures. All-skipped or partial/count-
 inconsistent reports are rejected:
 
 ```sh
-python3 tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py generate \
+uv run --locked python tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py generate \
   --engine podman \
   --image localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1 \
   --test-result passed \
@@ -105,7 +105,7 @@ Re-observe the image and build inputs, regenerate the expected inventory, and
 rehash and structurally validate both supplied evidence files:
 
 ```sh
-python3 tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py verify \
+uv run --locked python tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py verify \
   --engine podman \
   --attestation /path/to/pgviewkit-feldera-attestation.json \
   --test-report /path/to/verified-positive-e2e.xml \

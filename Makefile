@@ -1,6 +1,6 @@
 RELEASE_SOURCE_DATE_EPOCH := 1784937600
 
-.PHONY: format lint typecheck test test-integration test-e2e test-e2e-stock test-e2e-verified test-e2e-overlay-build test-e2e-overlay spec spec-simulate spec-check release-build check
+.PHONY: format lint typecheck audit test test-integration test-e2e test-e2e-stock test-e2e-verified test-e2e-overlay-build test-e2e-overlay spec spec-simulate spec-check release-build check
 
 format:
 	uv run ruff format .
@@ -12,6 +12,18 @@ lint:
 
 typecheck:
 	uv run mypy
+
+audit:
+	@requirements_file="$$(mktemp)"; \
+	trap 'rm -f -- "$$requirements_file"' 0 1 2 3 15; \
+	uv export --quiet --locked --all-extras --all-groups --no-emit-project \
+		--format requirements.txt --output-file "$$requirements_file"; \
+	uv run --locked pip-audit \
+		--requirement "$$requirements_file" \
+		--require-hashes \
+		--disable-pip \
+		--strict \
+		--progress-spinner off
 
 test:
 	uv run pytest -m "not integration and not e2e"
@@ -71,4 +83,4 @@ spec-simulate:
 release-build:
 	SOURCE_DATE_EPOCH=$(RELEASE_SOURCE_DATE_EPOCH) uv run --locked python scripts/repro_build.py
 
-check: lint typecheck test spec-check
+check: lint typecheck audit test spec-check
