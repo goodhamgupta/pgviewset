@@ -1293,6 +1293,24 @@ class _AsyncExecute:
         return self.result
 
 
+class _TrackingAsyncExecute(_AsyncExecute):
+    def __init__(self, result: object, *, active: bool = False):
+        super().__init__(result)
+        self.active = active
+        self.rollback_count = 0
+
+    def in_transaction(self) -> bool:
+        return self.active
+
+    async def execute(self, _sql: str) -> object:
+        self.active = True
+        return await super().execute(_sql)
+
+    async def rollback(self) -> None:
+        self.rollback_count += 1
+        self.active = False
+
+
 class _AsyncDriverSQL:
     def __init__(self, result: object):
         self.result = result
@@ -1343,6 +1361,32 @@ async def test_async_validator_supports_driver_sql_execute_engine_and_dbapi_shap
     engine = inputs[2]
     assert isinstance(engine, _AsyncConnect)
     assert engine.connect_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_async_validator_restores_only_its_implicit_borrowed_transaction() -> None:
+    idle = _TrackingAsyncExecute(_MappingsResult(_healthy_row()))
+    report = await validate_logical_replication_async(
+        idle,
+        _config(),
+        raise_on_error=True,
+    )
+    assert report.ok
+    assert idle.in_transaction() is False
+    assert idle.rollback_count == 1
+
+    caller_transaction = _TrackingAsyncExecute(
+        _MappingsResult(_healthy_row()),
+        active=True,
+    )
+    report = await validate_logical_replication_async(
+        caller_transaction,
+        _config(),
+        raise_on_error=True,
+    )
+    assert report.ok
+    assert caller_transaction.in_transaction() is True
+    assert caller_transaction.rollback_count == 0
 
 
 @pytest.mark.asyncio

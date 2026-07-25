@@ -151,8 +151,7 @@ class _AsyncStateTransaction:
 
     async def rollback(self) -> None:
         self.store.rows = {
-            relation: dict(relation_rows)
-            for relation, relation_rows in self.rows_before.items()
+            relation: dict(relation_rows) for relation, relation_rows in self.rows_before.items()
         }
         # Replication slot deletion remains nontransactional after rollback.
         self.rolled_back = True
@@ -177,6 +176,28 @@ class _SQLAlchemyAsyncConnection:
 
     async def close(self) -> None:
         self.close_count += 1
+
+
+class _TrackingReadConnection:
+    def __init__(self, store: _AsyncStateStore, *, active: bool = False):
+        self.store = store
+        self.active = active
+        self.rollback_count = 0
+
+    def in_transaction(self) -> bool:
+        return self.active
+
+    async def execute(
+        self,
+        statement: object,
+        parameters: Mapping[str, object] | None = None,
+    ) -> _AsyncScalarResult:
+        self.active = True
+        return await self.store.run(str(statement), parameters or {})
+
+    async def rollback(self) -> None:
+        self.rollback_count += 1
+        self.active = False
 
 
 class _AsyncEngineContext:
@@ -267,6 +288,27 @@ async def test_async_state_check_supports_asyncpg_and_borrows_caller_connection(
     assert any("$1" in sql and ":apply_slot" not in sql for sql, _ in connection.store.executions)
 
 
+async def test_async_state_check_restores_only_its_implicit_borrowed_transaction() -> None:
+    idle = _TrackingReadConnection(_AsyncStateStore())
+    assert await postgres_cdc_state_is_reset_async(idle, [_config()]) is True
+    assert idle.in_transaction() is False
+    assert idle.rollback_count == 1
+
+    caller_transaction = _TrackingReadConnection(
+        _AsyncStateStore(),
+        active=True,
+    )
+    assert (
+        await postgres_cdc_state_is_reset_async(
+            caller_transaction,
+            [_config()],
+        )
+        is True
+    )
+    assert caller_transaction.in_transaction() is True
+    assert caller_transaction.rollback_count == 0
+
+
 @pytest.mark.parametrize(
     "configs",
     [
@@ -294,9 +336,7 @@ async def test_async_state_operations_reject_invalid_groups_before_database_acce
 
 
 async def test_async_state_check_redacts_and_detaches_database_failures() -> None:
-    connection = _SQLAlchemyAsyncConnection(
-        _AsyncStateStore(fail_on_sql="to_regclass")
-    )
+    connection = _SQLAlchemyAsyncConnection(_AsyncStateStore(fail_on_sql="to_regclass"))
 
     with pytest.raises(PostgresConfigurationError, match="details redacted") as raised:
         await postgres_cdc_state_is_reset_async(connection, [_config()])
@@ -385,10 +425,7 @@ async def test_async_reset_is_exact_commits_verifies_and_preserves_unrelated_sta
     store = _AsyncStateStore(
         rows=_state_rows([*target_signed_ids, unrelated_id]),
         slots={
-            **{
-                f"supabase_etl_apply_{pipeline_id}": False
-                for pipeline_id in target_unsigned_ids
-            },
+            **{f"supabase_etl_apply_{pipeline_id}": False for pipeline_id in target_unsigned_ids},
             **{
                 f"supabase_etl_table_sync_{pipeline_id}_{index}": False
                 for index, pipeline_id in enumerate(target_unsigned_ids, start=10)

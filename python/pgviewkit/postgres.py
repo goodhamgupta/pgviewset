@@ -18,9 +18,10 @@ import hashlib
 import inspect
 import json
 import re
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from types import TracebackType
 from typing import Any, Literal, NoReturn, cast
 from urllib.parse import unquote, urlsplit
 
@@ -943,6 +944,41 @@ async def _await_if_needed(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+async def _complete_async_operation(
+    operation: Callable[[], Awaitable[Any]],
+) -> Any:
+    """Finish one cleanup operation before surfacing direct task cancellation."""
+
+    completed = anyio.Event()
+    outcome: list[tuple[bool, Any, TracebackType | None]] = []
+
+    async def invoke() -> None:
+        try:
+            with anyio.CancelScope(shield=True):
+                value = await operation()
+        except BaseException as exc:
+            outcome.append((False, exc, exc.__traceback__))
+        else:
+            outcome.append((True, value, None))
+        finally:
+            completed.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(invoke)
+        try:
+            await completed.wait()
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await completed.wait()
+            raise
+
+    succeeded, value, traceback = outcome[0]
+    if not succeeded:
+        error = cast(BaseException, value)
+        raise error.with_traceback(traceback)
+    return value
+
+
 class _AsyncPostgresShapeError(TypeError):
     """A safe, package-authored diagnostic for unsupported async driver shapes."""
 
@@ -1044,14 +1080,61 @@ async def _async_connectable_context(connectable: Any) -> AsyncIterator[Any]:
         body_failed = False
     finally:
         try:
-            with anyio.CancelScope(shield=True):
-                if context_exit is not None:
-                    await context_exit(None, None, None)
-                else:
-                    await _close_async_resource(connection)
+            if context_exit is not None:
+                await _complete_async_operation(
+                    lambda: context_exit(None, None, None),
+                )
+            else:
+                await _complete_async_operation(
+                    lambda: _close_async_resource(connection),
+                )
         except BaseException:
             if not body_failed:
                 raise
+
+
+@asynccontextmanager
+async def _async_read_connectable_context(connectable: Any) -> AsyncIterator[Any]:
+    """Restore only an implicit transaction created by this package's reads."""
+
+    async with _async_connectable_context(connectable) as connection:
+        in_transaction = getattr(connection, "in_transaction", None)
+        rollback = getattr(connection, "rollback", None)
+        invalidate = getattr(connection, "invalidate", None)
+        transaction_probe = (
+            cast(Callable[[], Any], in_transaction) if callable(in_transaction) else None
+        )
+        rollback_call = cast(Callable[[], Any], rollback) if callable(rollback) else None
+        restore_idle = (
+            transaction_probe is not None
+            and rollback_call is not None
+            and not bool(transaction_probe())
+        )
+        body_error: BaseException | None = None
+        try:
+            yield connection
+        except BaseException as exc:
+            body_error = exc
+            raise
+        finally:
+            if (
+                restore_idle
+                and transaction_probe is not None
+                and rollback_call is not None
+                and bool(transaction_probe())
+            ):
+                try:
+                    await _complete_async_operation(
+                        lambda: _await_if_needed(rollback_call()),
+                    )
+                except BaseException:
+                    if callable(invalidate):
+                        with suppress(BaseException):
+                            await _complete_async_operation(
+                                lambda: _await_if_needed(invalidate()),
+                            )
+                    if body_error is None:
+                        raise
 
 
 def _new_async_state_transaction(connection: Any) -> Any:
@@ -1088,9 +1171,10 @@ async def _finish_async_state_transaction(transaction: Any, operation: str) -> N
 
 
 async def _rollback_async_state_transaction(transaction: Any) -> None:
-    with anyio.CancelScope(shield=True):
-        with suppress(BaseException):
-            await _finish_async_state_transaction(transaction, "rollback")
+    with suppress(BaseException):
+        await _complete_async_operation(
+            lambda: _finish_async_state_transaction(transaction, "rollback"),
+        )
 
 
 async def postgres_cdc_state_is_reset_async(
@@ -1105,7 +1189,7 @@ async def postgres_cdc_state_is_reset_async(
 
     pipeline_ids = _state_store_group(configs)
     try:
-        async with _async_connectable_context(connectable) as connection:
+        async with _async_read_connectable_context(connectable) as connection:
             relation_presence = {
                 relation: bool(
                     await _async_state_scalar(
@@ -1146,9 +1230,7 @@ async def postgres_cdc_state_is_reset_async(
         raise
     except Exception:
         _raise_detached_postgres_error(
-            PostgresConfigurationError(
-                "Feldera connector state check failed (details redacted)"
-            )
+            PostgresConfigurationError("Feldera connector state check failed (details redacted)")
         )
     return True
 
@@ -2082,7 +2164,7 @@ async def validate_logical_replication_async(
         # Physical identity and privilege evidence must come from one session.
         # In particular, an AsyncEngine contributes exactly one temporary
         # checkout rather than a different connection for each query.
-        async with _async_connectable_context(connection) as session:
+        async with _async_read_connectable_context(connection) as session:
             access = await _execute_readonly_async(
                 session,
                 _control_function_access_query(),
