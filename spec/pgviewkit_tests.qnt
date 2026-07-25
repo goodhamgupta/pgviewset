@@ -92,6 +92,279 @@ module PgViewKitTests {
       .then(startControlBackend)
       .then(releaseExclusiveMutationLease)
 
+  run syncAndAsyncPublicModesCannotMixTest =
+    init
+      .then(selectSyncApi)
+      .then(rejectAsyncApiFromSyncMode)
+      .then(check(and {
+        state.asyncSystem.apiMode == ApiSync,
+        state.asyncSystem.mixedModeRejected,
+        not(state.asyncSystem.connectableAdmitted),
+        state.asyncSystem.felderaMutationDispatches == 0,
+        state.asyncSystem.databaseWorkerThreads == 0,
+        safety,
+      }))
+
+  run asyncModeRejectsSynchronousCounterpartsTest =
+    init
+      .then(selectAsyncApi)
+      .then(rejectSyncApiFromAsyncMode)
+      .then(check(and {
+        state.asyncSystem.apiMode == ApiAsync,
+        state.asyncSystem.mixedModeRejected,
+        state.asyncSystem.felderaMutationDispatches == 0,
+        safety,
+      }))
+
+  run borrowedActiveAsyncConnectionTransactionFailsBeforeIoTest =
+    init
+      .then(selectAsyncApi)
+      .then(rejectBorrowedAsyncConnectionWithTransaction)
+      .then(check(and {
+        state.asyncSystem.connectableOwnership
+          == BorrowedAsyncConnection,
+        state.asyncSystem.callerTransactionPresent,
+        state.asyncSystem.callerTransactionRejected,
+        not(state.asyncSystem.connectableAdmitted),
+        not(state.asyncSystem.nativeAsyncDbAwaited),
+        state.asyncSystem.controlCheckouts == 0,
+        not(state.asyncSystem.connectableClosedByWrapper),
+        safety,
+      }))
+
+  run nativeAsyncControlUsesOneSessionAndCleansBorrowedConnectionTest =
+    init
+      .then(selectAsyncApi)
+      .then(admitBorrowedIdleAsyncConnection)
+      .then(beginAsyncMutation)
+      .then(acquireAsyncMutationLock)
+      .then(rejectSecondSameConnectableCheckout)
+      .then(check(and {
+        state.asyncSystem.nativeAsyncDbAwaited,
+        state.asyncSystem.databaseWorkerThreads == 0,
+        state.asyncSystem.controlCheckouts == 1,
+        state.asyncSystem.lockSession
+          == state.asyncSystem.controlSession,
+        state.asyncSystem.ledgerSession
+          == state.asyncSystem.controlSession,
+        state.asyncSystem.schemaSession
+          == state.asyncSystem.controlSession,
+        state.asyncSystem.preflightSession
+          == state.asyncSystem.controlSession,
+        state.asyncSystem.stateReadSession
+          == state.asyncSystem.controlSession,
+        state.asyncSystem.secondCheckoutRejected,
+        not(state.asyncSystem.poolDeadlocked),
+        safety,
+      }))
+      .then(dispatchAsyncFelderaMutation)
+      .then(completeAsyncFelderaMutation)
+      .then(completeAsyncPostVerification)
+      .then(finalizeAsyncLedger)
+      .then(cleanupAsyncMutation)
+      .then(check(and {
+        state.asyncSystem.phase == AsyncCompleted,
+        state.asyncSystem.unlockCompleted,
+        state.asyncSystem.implicitTransactionCleaned,
+        not(state.asyncSystem.implicitTransactionOpen),
+        state.asyncSystem.controlCheckouts == 0,
+        not(state.asyncSystem.connectableClosedByWrapper),
+        state.asyncSystem.felderaMutationDispatches == 1,
+        safety,
+      }))
+
+  run cancellationBeforeAsyncAcquireDispatchesNothingTest =
+    init
+      .then(selectAsyncApi)
+      .then(admitBorrowedAsyncEngine)
+      .then(beginAsyncMutation)
+      .then(cancelAsyncMutationBeforeAcquire)
+      .then(check(and {
+        state.asyncSystem.phase
+          == AsyncCancellationSurfaced,
+        state.asyncSystem.cancellationSurfaced,
+        not(state.asyncSystem.cancellationAfterAcquire),
+        not(state.asyncSystem.advisoryLockHeld),
+        state.asyncSystem.felderaMutationDispatches == 0,
+        state.asyncSystem.felderaWorkers == 0,
+        state.asyncSystem.implicitTransactionCleaned,
+        safety,
+      }))
+
+  run cancellationAfterAcquireWaitsForWorkerLedgerAndUnlockTest =
+    init
+      .then(selectAsyncApi)
+      .then(admitBorrowedAsyncEngine)
+      .then(beginAsyncMutation)
+      .then(acquireAsyncMutationLock)
+      .then(requestAsyncCancellationAfterAcquire)
+      .then(dispatchAsyncFelderaMutation)
+      .then(check(and {
+        state.asyncSystem.felderaWorkers == 1,
+        state.asyncSystem.cancellationRequested,
+        not(state.asyncSystem.cancellationSurfaced),
+        state.asyncSystem.advisoryLockHeld,
+        safety,
+      }))
+      .then(completeAsyncFelderaMutation)
+      .then(completeAsyncPostVerification)
+      .then(finalizeAsyncLedger)
+      .then(check(and {
+        state.asyncSystem.ledgerFinalized,
+        not(state.asyncSystem.cancellationSurfaced),
+        state.asyncSystem.advisoryLockHeld,
+        state.asyncSystem.implicitTransactionOpen,
+        safety,
+      }))
+      .then(cleanupAsyncMutation)
+      .then(check(and {
+        state.asyncSystem.phase
+          == AsyncCancellationSurfaced,
+        state.asyncSystem.cancellationSurfaced,
+        state.asyncSystem.felderaWorkerCompleted,
+        state.asyncSystem.postVerificationCompleted,
+        state.asyncSystem.ledgerFinalized,
+        state.asyncSystem.unlockCompleted,
+        not(state.asyncSystem.advisoryLockHeld),
+        not(state.asyncSystem.implicitTransactionOpen),
+        state.asyncSystem.felderaWorkers == 0,
+        safety,
+      }))
+
+  run uncertainAsyncMutationReconcilesWithoutSecondDispatchTest =
+    init
+      .then(selectAsyncApi)
+      .then(admitOwnedAsyncEngine)
+      .then(beginAsyncMutation)
+      .then(acquireAsyncMutationLock)
+      .then(dispatchAsyncFelderaMutation)
+      .then(requestAsyncCancellationAfterAcquire)
+      .then(completeAsyncFelderaMutationUncertain)
+      .then(completeAsyncPostVerification)
+      .then(finalizeAsyncLedger)
+      .then(cleanupAsyncMutation)
+      .then(reconcileUncertainAsyncMutation)
+      .then(check(and {
+        state.asyncSystem.externalMutationUncertain,
+        state.asyncSystem.reconciliationCompleted,
+        state.asyncSystem.felderaMutationDispatches == 1,
+        state.asyncSystem.nativeAsyncDbAwaited,
+        not(state.asyncSystem.advisoryLockHeld),
+        state.asyncSystem.cancellationSurfaced,
+        safety,
+      }))
+      .then(closeOwnedAsyncEngine)
+      .then(check(and {
+        state.asyncSystem.connectableOwnership
+          == OwnedAsyncEngine,
+        state.asyncSystem.connectableClosedByWrapper,
+        safety,
+      }))
+
+  run serviceDrainTimeoutStaysDrainingAndRejectsNewWorkTest =
+    init
+      .then(admitAsyncServiceUnary)
+      .then(admitAsyncServiceSubscription)
+      .then(reachAsyncSubscriptionProbe)
+      .then(beginAsyncServiceDrain)
+      .then(rejectNewAsyncServiceAdmission)
+      .then(timeoutAsyncServiceDrain)
+      .then(check(and {
+        state.asyncSystem.serviceLifecycle == ServiceDraining,
+        state.asyncSystem.newAdmissionRejected,
+        state.asyncSystem.subscriptionStopSignalled,
+        state.asyncSystem.drainTimedOut,
+        state.asyncSystem.unaryActive == 1,
+        state.asyncSystem.subscriptionsActive == 1,
+        safety,
+      }))
+      .then(completeAsyncServiceUnary)
+      .then(stopAsyncSubscriptionAtBoundary)
+      .then(beginAsyncServiceClose)
+      .then(finishAsyncServiceClose)
+      .then(check(and {
+        state.asyncSystem.serviceLifecycle == ServiceClosed,
+        state.asyncSystem.unaryActive == 0,
+        state.asyncSystem.subscriptionsActive == 0,
+        not(state.asyncSystem.subscriptionWorkerActive),
+        safety,
+      }))
+
+  run consumerOwnedSuspendedYieldDelaysServiceCloseTest =
+    init
+      .then(admitAsyncServiceSubscription)
+      .then(reachAsyncSubscriptionYield)
+      .then(suspendAsyncConsumerAtYield)
+      .then(beginAsyncServiceClose)
+      .then(timeoutAsyncServiceDrain)
+      .then(check(and {
+        state.asyncSystem.serviceLifecycle == ServiceDraining,
+        state.asyncSystem.subscriptionBoundary
+          == SubscriptionConsumerSuspendedYield,
+        state.asyncSystem.subscriptionsActive == 1,
+        state.asyncSystem.subscriptionWorkerActive,
+        state.asyncSystem.drainTimedOut,
+        safety,
+      }))
+      .then(resumeAsyncConsumerFromYield)
+      .then(stopAsyncSubscriptionAtBoundary)
+      .then(finishAsyncServiceClose)
+      .then(check(and {
+        state.asyncSystem.serviceLifecycle == ServiceClosed,
+        state.asyncSystem.subscriptionsActive == 0,
+        safety,
+      }))
+
+  run serviceStopSignalIsObservedAtPermitBoundaryTest =
+    init
+      .then(admitAsyncServiceSubscription)
+      .then(beginAsyncServiceClose)
+      .then(stopAsyncSubscriptionAtBoundary)
+      .then(finishAsyncServiceClose)
+      .then(check(and {
+        state.asyncSystem.serviceLifecycle == ServiceClosed,
+        state.asyncSystem.subscriptionStopSignalled,
+        state.asyncSystem.subscriptionsActive == 0,
+        not(state.asyncSystem.subscriptionWorkerActive),
+        safety,
+      }))
+
+  run serviceStopSignalIsObservedAfterBlockingNextTest =
+    init
+      .then(admitAsyncServiceSubscription)
+      .then(reachAsyncSubscriptionPostNext)
+      .then(beginAsyncServiceClose)
+      .then(stopAsyncSubscriptionAtBoundary)
+      .then(finishAsyncServiceClose)
+      .then(check(and {
+        state.asyncSystem.serviceLifecycle == ServiceClosed,
+        state.asyncSystem.subscriptionStopSignalled,
+        state.asyncSystem.subscriptionsActive == 0,
+        not(state.asyncSystem.subscriptionWorkerActive),
+        safety,
+      }))
+
+  run fastApiAwaitsAsyncProviderAndPreservesPrimaryLifespanErrorTest =
+    init
+      .then(selectAsyncApi)
+      .then(awaitFastApiAsyncProvider)
+      .then(enterFastApiLifespan)
+      .then(raiseFastApiLifespanBodyError)
+      .then(beginFastApiLifespanShutdown)
+      .then(finishAsyncServiceClose)
+      .then(raiseFastApiServiceCloseError)
+      .then(finishFastApiLifespan)
+      .then(check(and {
+        state.asyncSystem.fastApiAsyncProviderAwaited,
+        not(state.asyncSystem.fastApiProviderWorkerUsed),
+        state.asyncSystem.lifespanPhase == LifespanExited,
+        state.asyncSystem.lifespanPrimaryError,
+        state.asyncSystem.lifespanCloseError,
+        state.asyncSystem.lifespanPrimaryErrorPreserved,
+        state.asyncSystem.serviceLifecycle == ServiceClosed,
+        safety,
+      }))
+
   run customOwnershipTableIsForwardedToInspectionReaderTest =
     init
       .then(configureCustomOwnershipTable(2))

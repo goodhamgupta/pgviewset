@@ -76,6 +76,8 @@ spec-simulate:
 		planningInspectionInvariant sourceContractInvariant \
 		observerSafetyInvariant e2eDatabaseSafetyInvariant \
 		lifecycleInvariant controllerLifecycleInvariant \
+		asyncArchitectureInvariant asyncServiceLifecycleInvariant \
+		fastApiAsyncInvariant \
 		vNextControlInvariant backendExecutableInvariant \
 		subscriptionReadInvariant subscriberInvariant \
 		upstreamSenderInvariant queryInvariant quiescentEquivalence \

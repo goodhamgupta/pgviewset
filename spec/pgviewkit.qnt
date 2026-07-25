@@ -91,6 +91,106 @@ module PgViewKit {
     | TruncatedChunk
     | SenderEviction
 
+  // The gated 0.3.0a1 async refinement is kept orthogonal to the relation
+  // model. It makes public-mode purity, database/worker placement, resource
+  // ownership, cancellation, service drain, and FastAPI lifespan ordering
+  // executable without changing the PostgreSQL -> Feldera/DBSP data plane.
+  type ApiExecutionMode =
+    | ApiModeUnset
+    | ApiSync
+    | ApiAsync
+
+  type AsyncConnectableOwnership =
+    | OwnedAsyncEngine
+    | BorrowedAsyncEngine
+    | BorrowedAsyncConnection
+
+  type AsyncOperationPhase =
+    | AsyncIdle
+    | AsyncWaitingForLock
+    | AsyncFencedPreflight
+    | AsyncFelderaDispatched
+    | AsyncPostVerify
+    | AsyncLedgerFinalize
+    | AsyncUnlockCleanup
+    | AsyncCompleted
+    | AsyncCancellationSurfaced
+
+  type AsyncServiceLifecycle =
+    | ServiceOpen
+    | ServiceDraining
+    | ServiceClosed
+
+  type AsyncSubscriptionBoundary =
+    | SubscriptionAtPermit
+    | SubscriptionAtProbe
+    | SubscriptionAtPostNext
+    | SubscriptionAtYield
+    | SubscriptionConsumerSuspendedYield
+
+  type FastApiLifespanPhase =
+    | LifespanNotEntered
+    | LifespanServing
+    | LifespanClosing
+    | LifespanExited
+
+  type AsyncSystem = {
+    apiMode: ApiExecutionMode,
+    mixedModeRejected: bool,
+    connectableOwnership: AsyncConnectableOwnership,
+    connectableAdmitted: bool,
+    callerTransactionPresent: bool,
+    callerTransactionRejected: bool,
+    connectableClosedByWrapper: bool,
+    nativeAsyncDbAwaited: bool,
+    databaseWorkerThreads: int,
+    felderaWorkers: int,
+    maxFelderaWorkers: int,
+    sameConnectable: bool,
+    poolCapacity: int,
+    controlCheckouts: int,
+    secondCheckoutRejected: bool,
+    poolDeadlocked: bool,
+    controlSession: int,
+    lockSession: int,
+    ledgerSession: int,
+    schemaSession: int,
+    preflightSession: int,
+    stateReadSession: int,
+    implicitTransactionOpen: bool,
+    implicitTransactionCleaned: bool,
+    advisoryLockHeld: bool,
+    phase: AsyncOperationPhase,
+    cancellationRequested: bool,
+    cancellationAfterAcquire: bool,
+    felderaWorkerDispatched: bool,
+    felderaWorkerCompleted: bool,
+    postVerificationCompleted: bool,
+    ledgerFinalized: bool,
+    unlockCompleted: bool,
+    cancellationSurfaced: bool,
+    externalMutationUncertain: bool,
+    reconciliationCompleted: bool,
+    felderaMutationDispatches: int,
+    serviceLifecycle: AsyncServiceLifecycle,
+    serviceCloseRequested: bool,
+    unaryActive: int,
+    maxUnary: int,
+    subscriptionsActive: int,
+    maxSubscriptions: int,
+    newAdmissionRejected: bool,
+    subscriptionStopSignalled: bool,
+    subscriptionBoundary: AsyncSubscriptionBoundary,
+    subscriptionWorkerActive: bool,
+    drainTimedOut: bool,
+    fastApiAsyncProviderAwaited: bool,
+    fastApiProviderWorkerUsed: bool,
+    lifespanPhase: FastApiLifespanPhase,
+    lifespanPrimaryError: bool,
+    lifespanCloseError: bool,
+    lifespanPrimaryErrorPreserved: bool,
+  }
+
   // Feldera's public egress does not identify the last snapshot record. V1
   // therefore refuses to invent a true/false snapshot boundary marker.
   type SnapshotMarker =
@@ -578,7 +678,65 @@ module PgViewKit {
     }),
   }
 
+  pure val INITIAL_ASYNC_SYSTEM: AsyncSystem = {
+    apiMode: ApiModeUnset,
+    mixedModeRejected: false,
+    connectableOwnership: BorrowedAsyncEngine,
+    connectableAdmitted: false,
+    callerTransactionPresent: false,
+    callerTransactionRejected: false,
+    connectableClosedByWrapper: false,
+    nativeAsyncDbAwaited: false,
+    databaseWorkerThreads: 0,
+    felderaWorkers: 0,
+    maxFelderaWorkers: 2,
+    sameConnectable: true,
+    poolCapacity: 1,
+    controlCheckouts: 0,
+    secondCheckoutRejected: false,
+    poolDeadlocked: false,
+    controlSession: 1,
+    lockSession: 0,
+    ledgerSession: 0,
+    schemaSession: 0,
+    preflightSession: 0,
+    stateReadSession: 0,
+    implicitTransactionOpen: false,
+    implicitTransactionCleaned: true,
+    advisoryLockHeld: false,
+    phase: AsyncIdle,
+    cancellationRequested: false,
+    cancellationAfterAcquire: false,
+    felderaWorkerDispatched: false,
+    felderaWorkerCompleted: false,
+    postVerificationCompleted: false,
+    ledgerFinalized: false,
+    unlockCompleted: false,
+    cancellationSurfaced: false,
+    externalMutationUncertain: false,
+    reconciliationCompleted: false,
+    felderaMutationDispatches: 0,
+    serviceLifecycle: ServiceOpen,
+    serviceCloseRequested: false,
+    unaryActive: 0,
+    maxUnary: 2,
+    subscriptionsActive: 0,
+    maxSubscriptions: 1,
+    newAdmissionRejected: false,
+    subscriptionStopSignalled: false,
+    subscriptionBoundary: SubscriptionAtPermit,
+    subscriptionWorkerActive: false,
+    drainTimedOut: false,
+    fastApiAsyncProviderAwaited: false,
+    fastApiProviderWorkerUsed: false,
+    lifespanPhase: LifespanNotEntered,
+    lifespanPrimaryError: false,
+    lifespanCloseError: false,
+    lifespanPrimaryErrorPreserved: true,
+  }
+
   type System = {
+    asyncSystem: AsyncSystem,
     status: RuntimeStatus,
     deployed: bool,
     deploymentEnabled: bool,
@@ -831,6 +989,7 @@ module PgViewKit {
     SUBSCRIBERS.mapBy(_ => false)
 
   pure val INITIAL_SYSTEM: System = {
+    asyncSystem: INITIAL_ASYNC_SYSTEM,
     status: NotFound,
     deployed: false,
     deploymentEnabled: false,
@@ -2018,6 +2177,26 @@ module PgViewKit {
   }
 
   val TypeOK = and {
+    state.asyncSystem.databaseWorkerThreads == 0,
+    state.asyncSystem.maxFelderaWorkers == 2,
+    state.asyncSystem.felderaWorkers >= 0,
+    state.asyncSystem.felderaWorkers
+      <= state.asyncSystem.maxFelderaWorkers,
+    state.asyncSystem.poolCapacity == 1,
+    state.asyncSystem.controlCheckouts.in(Set(0, 1)),
+    state.asyncSystem.controlSession.in(Set(1)),
+    state.asyncSystem.lockSession.in(Set(0, 1)),
+    state.asyncSystem.ledgerSession.in(Set(0, 1)),
+    state.asyncSystem.schemaSession.in(Set(0, 1)),
+    state.asyncSystem.preflightSession.in(Set(0, 1)),
+    state.asyncSystem.stateReadSession.in(Set(0, 1)),
+    state.asyncSystem.felderaMutationDispatches.in(Set(0, 1)),
+    state.asyncSystem.maxUnary == 2,
+    state.asyncSystem.unaryActive >= 0,
+    state.asyncSystem.unaryActive
+      <= state.asyncSystem.maxUnary,
+    state.asyncSystem.maxSubscriptions == 1,
+    state.asyncSystem.subscriptionsActive.in(Set(0, 1)),
     state.sourceSchemaVersion.in(Set(0, 1)),
     state.compiledSchemaVersion.in(Set(0, 1)),
     state.desiredCompiledSchemaVersion.in(Set(0, 1)),
@@ -2213,6 +2392,174 @@ module PgViewKit {
           QUERY_AFTER_KEYS
         ),
       }
+    ),
+  }
+
+  val asyncArchitectureInvariant = and {
+    state.asyncSystem.databaseWorkerThreads == 0,
+    state.asyncSystem.felderaWorkers
+      <= state.asyncSystem.maxFelderaWorkers,
+    state.asyncSystem.connectableAdmitted.implies(and {
+      state.asyncSystem.apiMode == ApiAsync,
+      not(state.asyncSystem.callerTransactionPresent),
+      not(state.asyncSystem.callerTransactionRejected),
+    }),
+    and {
+      state.asyncSystem.connectableOwnership
+        == BorrowedAsyncConnection,
+      state.asyncSystem.callerTransactionPresent,
+    }.implies(and {
+      state.asyncSystem.callerTransactionRejected,
+      not(state.asyncSystem.connectableAdmitted),
+      not(state.asyncSystem.advisoryLockHeld),
+      state.asyncSystem.felderaMutationDispatches == 0,
+    }),
+    state.asyncSystem.connectableOwnership
+      .in(Set(BorrowedAsyncEngine, BorrowedAsyncConnection))
+      .implies(
+        not(state.asyncSystem.connectableClosedByWrapper)
+      ),
+    state.asyncSystem.advisoryLockHeld.implies(and {
+      state.asyncSystem.apiMode == ApiAsync,
+      state.asyncSystem.connectableAdmitted,
+      state.asyncSystem.controlCheckouts == 1,
+      state.asyncSystem.implicitTransactionOpen,
+      not(state.asyncSystem.implicitTransactionCleaned),
+      state.asyncSystem.phase.in(Set(
+        AsyncFencedPreflight,
+        AsyncFelderaDispatched,
+        AsyncPostVerify,
+        AsyncLedgerFinalize,
+        AsyncUnlockCleanup
+      )),
+    }),
+    not(state.asyncSystem.advisoryLockHeld).implies(and {
+      state.asyncSystem.controlCheckouts == 0,
+      not(state.asyncSystem.implicitTransactionOpen),
+      state.asyncSystem.implicitTransactionCleaned,
+    }),
+    and {
+      state.asyncSystem.sameConnectable,
+      state.asyncSystem.advisoryLockHeld,
+    }.implies(and {
+      state.asyncSystem.lockSession
+        == state.asyncSystem.controlSession,
+      state.asyncSystem.ledgerSession
+        == state.asyncSystem.controlSession,
+      state.asyncSystem.schemaSession
+        == state.asyncSystem.controlSession,
+      state.asyncSystem.preflightSession
+        == state.asyncSystem.controlSession,
+      state.asyncSystem.stateReadSession
+        == state.asyncSystem.controlSession,
+      state.asyncSystem.controlCheckouts
+        <= state.asyncSystem.poolCapacity,
+      not(state.asyncSystem.poolDeadlocked),
+    }),
+    state.asyncSystem.secondCheckoutRejected.implies(and {
+      state.asyncSystem.sameConnectable,
+      not(state.asyncSystem.poolDeadlocked),
+    }),
+    (state.asyncSystem.felderaWorkers > 0).implies(and {
+      state.asyncSystem.felderaWorkerDispatched,
+      not(state.asyncSystem.felderaWorkerCompleted),
+      state.asyncSystem.phase == AsyncFelderaDispatched,
+    }),
+    state.asyncSystem.felderaWorkerCompleted.implies(
+      state.asyncSystem.felderaWorkers == 0
+    ),
+    state.asyncSystem.cancellationAfterAcquire.implies(
+      state.asyncSystem.cancellationRequested
+    ),
+    and {
+      state.asyncSystem.cancellationAfterAcquire,
+      not(state.asyncSystem.unlockCompleted),
+    }.implies(
+      not(state.asyncSystem.cancellationSurfaced)
+    ),
+    and {
+      state.asyncSystem.cancellationAfterAcquire,
+      state.asyncSystem.cancellationSurfaced,
+    }.implies(and {
+      state.asyncSystem.felderaWorkerDispatched,
+      state.asyncSystem.felderaWorkerCompleted,
+      state.asyncSystem.postVerificationCompleted,
+      state.asyncSystem.ledgerFinalized,
+      state.asyncSystem.unlockCompleted,
+      not(state.asyncSystem.advisoryLockHeld),
+      not(state.asyncSystem.implicitTransactionOpen),
+      state.asyncSystem.felderaWorkers == 0,
+    }),
+    state.asyncSystem.externalMutationUncertain.implies(and {
+      state.asyncSystem.felderaWorkerCompleted,
+      state.asyncSystem.felderaMutationDispatches == 1,
+    }),
+    state.asyncSystem.reconciliationCompleted.implies(and {
+      state.asyncSystem.externalMutationUncertain,
+      state.asyncSystem.unlockCompleted,
+      state.asyncSystem.felderaMutationDispatches == 1,
+      not(state.asyncSystem.advisoryLockHeld),
+    }),
+  }
+
+  val asyncServiceLifecycleInvariant = and {
+    (state.asyncSystem.serviceLifecycle == ServiceOpen)
+      .implies(and {
+        not(state.asyncSystem.serviceCloseRequested),
+        not(state.asyncSystem.newAdmissionRejected),
+        not(state.asyncSystem.subscriptionStopSignalled),
+        not(state.asyncSystem.drainTimedOut),
+      }),
+    (state.asyncSystem.serviceLifecycle == ServiceDraining)
+      .implies(state.asyncSystem.newAdmissionRejected),
+    (state.asyncSystem.serviceLifecycle == ServiceClosed)
+      .implies(and {
+        state.asyncSystem.serviceCloseRequested,
+        state.asyncSystem.newAdmissionRejected,
+        state.asyncSystem.subscriptionStopSignalled,
+        state.asyncSystem.unaryActive == 0,
+        state.asyncSystem.subscriptionsActive == 0,
+        not(state.asyncSystem.subscriptionWorkerActive),
+      }),
+    state.asyncSystem.drainTimedOut.implies(
+      state.asyncSystem.serviceLifecycle == ServiceDraining
+    ),
+    (state.asyncSystem.subscriptionsActive > 0).implies(
+      state.asyncSystem.subscriptionWorkerActive
+    ),
+    (state.asyncSystem.subscriptionsActive == 0).implies(
+      not(state.asyncSystem.subscriptionWorkerActive)
+    ),
+    (state.asyncSystem.subscriptionBoundary
+      == SubscriptionConsumerSuspendedYield).implies(and {
+        state.asyncSystem.subscriptionsActive == 1,
+        state.asyncSystem.subscriptionWorkerActive,
+      }),
+    state.asyncSystem.subscriptionStopSignalled.implies(
+      state.asyncSystem.serviceLifecycle
+        .in(Set(ServiceDraining, ServiceClosed))
+    ),
+  }
+
+  val fastApiAsyncInvariant = and {
+    state.asyncSystem.fastApiAsyncProviderAwaited.implies(and {
+      state.asyncSystem.apiMode == ApiAsync,
+      not(state.asyncSystem.fastApiProviderWorkerUsed),
+    }),
+    state.asyncSystem.lifespanPhase
+      .in(Set(LifespanClosing, LifespanExited))
+      .implies(state.asyncSystem.serviceCloseRequested),
+    and {
+      state.asyncSystem.lifespanPrimaryError,
+      state.asyncSystem.lifespanCloseError,
+    }.implies(
+      state.asyncSystem.lifespanPrimaryErrorPreserved
+    ),
+    and {
+      state.asyncSystem.lifespanPhase == LifespanExited,
+      not(state.asyncSystem.lifespanCloseError),
+    }.implies(
+      state.asyncSystem.serviceLifecycle == ServiceClosed
     ),
   }
 
@@ -2930,6 +3277,9 @@ module PgViewKit {
 
   val safety = and {
     TypeOK,
+    asyncArchitectureInvariant,
+    asyncServiceLifecycleInvariant,
+    fastApiAsyncInvariant,
     transactionInvariant,
     connectorInvariant,
     viewInvariant,
@@ -2974,6 +3324,622 @@ module PgViewKit {
   action check(condition) = all {
     assert(condition),
     state' = state,
+  }
+
+  action selectAsyncApi = all {
+    state.asyncSystem.apiMode == ApiModeUnset,
+    state' = {
+      asyncSystem: {
+        apiMode: ApiAsync,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action selectSyncApi = all {
+    state.asyncSystem.apiMode == ApiModeUnset,
+    state' = {
+      asyncSystem: {
+        apiMode: ApiSync,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action rejectAsyncApiFromSyncMode = all {
+    state.asyncSystem.apiMode == ApiSync,
+    state' = {
+      asyncSystem: {
+        mixedModeRejected: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action rejectSyncApiFromAsyncMode = all {
+    state.asyncSystem.apiMode == ApiAsync,
+    state' = {
+      asyncSystem: {
+        mixedModeRejected: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action admitBorrowedAsyncEngine = all {
+    state.asyncSystem.apiMode == ApiAsync,
+    state.asyncSystem.phase == AsyncIdle,
+    state' = {
+      asyncSystem: {
+        connectableOwnership: BorrowedAsyncEngine,
+        connectableAdmitted: true,
+        callerTransactionPresent: false,
+        callerTransactionRejected: false,
+        connectableClosedByWrapper: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action admitOwnedAsyncEngine = all {
+    state.asyncSystem.apiMode == ApiAsync,
+    state.asyncSystem.phase == AsyncIdle,
+    state' = {
+      asyncSystem: {
+        connectableOwnership: OwnedAsyncEngine,
+        connectableAdmitted: true,
+        callerTransactionPresent: false,
+        callerTransactionRejected: false,
+        connectableClosedByWrapper: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action admitBorrowedIdleAsyncConnection = all {
+    state.asyncSystem.apiMode == ApiAsync,
+    state.asyncSystem.phase == AsyncIdle,
+    state' = {
+      asyncSystem: {
+        connectableOwnership: BorrowedAsyncConnection,
+        connectableAdmitted: true,
+        callerTransactionPresent: false,
+        callerTransactionRejected: false,
+        connectableClosedByWrapper: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action rejectBorrowedAsyncConnectionWithTransaction = all {
+    state.asyncSystem.apiMode == ApiAsync,
+    state.asyncSystem.phase == AsyncIdle,
+    state' = {
+      asyncSystem: {
+        connectableOwnership: BorrowedAsyncConnection,
+        connectableAdmitted: false,
+        callerTransactionPresent: true,
+        callerTransactionRejected: true,
+        connectableClosedByWrapper: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action beginAsyncMutation = all {
+    state.asyncSystem.apiMode == ApiAsync,
+    state.asyncSystem.connectableAdmitted,
+    state.asyncSystem.phase == AsyncIdle,
+    state' = {
+      asyncSystem: {
+        nativeAsyncDbAwaited: false,
+        phase: AsyncWaitingForLock,
+        cancellationRequested: false,
+        cancellationAfterAcquire: false,
+        felderaWorkerDispatched: false,
+        felderaWorkerCompleted: false,
+        postVerificationCompleted: false,
+        ledgerFinalized: false,
+        unlockCompleted: false,
+        cancellationSurfaced: false,
+        externalMutationUncertain: false,
+        reconciliationCompleted: false,
+        felderaMutationDispatches: 0,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action cancelAsyncMutationBeforeAcquire = all {
+    state.asyncSystem.phase == AsyncWaitingForLock,
+    not(state.asyncSystem.advisoryLockHeld),
+    state' = {
+      asyncSystem: {
+        cancellationRequested: true,
+        cancellationAfterAcquire: false,
+        cancellationSurfaced: true,
+        phase: AsyncCancellationSurfaced,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action acquireAsyncMutationLock = all {
+    state.asyncSystem.phase == AsyncWaitingForLock,
+    not(state.asyncSystem.advisoryLockHeld),
+    state.asyncSystem.controlCheckouts == 0,
+    state' = {
+      asyncSystem: {
+        nativeAsyncDbAwaited: true,
+        controlCheckouts: 1,
+        lockSession: state.asyncSystem.controlSession,
+        ledgerSession: state.asyncSystem.controlSession,
+        schemaSession: state.asyncSystem.controlSession,
+        preflightSession: state.asyncSystem.controlSession,
+        stateReadSession: state.asyncSystem.controlSession,
+        implicitTransactionOpen: true,
+        implicitTransactionCleaned: false,
+        advisoryLockHeld: true,
+        phase: AsyncFencedPreflight,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action rejectSecondSameConnectableCheckout = all {
+    state.asyncSystem.sameConnectable,
+    state.asyncSystem.advisoryLockHeld,
+    state.asyncSystem.controlCheckouts
+      == state.asyncSystem.poolCapacity,
+    state' = {
+      asyncSystem: {
+        secondCheckoutRejected: true,
+        poolDeadlocked: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action requestAsyncCancellationAfterAcquire = all {
+    state.asyncSystem.advisoryLockHeld,
+    state.asyncSystem.phase.in(Set(
+      AsyncFencedPreflight,
+      AsyncFelderaDispatched,
+      AsyncPostVerify,
+      AsyncLedgerFinalize,
+      AsyncUnlockCleanup
+    )),
+    state' = {
+      asyncSystem: {
+        cancellationRequested: true,
+        cancellationAfterAcquire: true,
+        cancellationSurfaced: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action dispatchAsyncFelderaMutation = all {
+    state.asyncSystem.phase == AsyncFencedPreflight,
+    state.asyncSystem.nativeAsyncDbAwaited,
+    state.asyncSystem.felderaWorkers
+      < state.asyncSystem.maxFelderaWorkers,
+    state.asyncSystem.felderaMutationDispatches == 0,
+    state' = {
+      asyncSystem: {
+        felderaWorkers: state.asyncSystem.felderaWorkers + 1,
+        felderaWorkerDispatched: true,
+        felderaWorkerCompleted: false,
+        felderaMutationDispatches: 1,
+        phase: AsyncFelderaDispatched,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action completeAsyncFelderaMutation = all {
+    state.asyncSystem.phase == AsyncFelderaDispatched,
+    state.asyncSystem.felderaWorkers == 1,
+    state' = {
+      asyncSystem: {
+        felderaWorkers: 0,
+        felderaWorkerCompleted: true,
+        phase: AsyncPostVerify,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action completeAsyncFelderaMutationUncertain = all {
+    state.asyncSystem.phase == AsyncFelderaDispatched,
+    state.asyncSystem.felderaWorkers == 1,
+    state' = {
+      asyncSystem: {
+        felderaWorkers: 0,
+        felderaWorkerCompleted: true,
+        externalMutationUncertain: true,
+        phase: AsyncPostVerify,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action completeAsyncPostVerification = all {
+    state.asyncSystem.phase == AsyncPostVerify,
+    state.asyncSystem.felderaWorkerCompleted,
+    state' = {
+      asyncSystem: {
+        nativeAsyncDbAwaited: true,
+        postVerificationCompleted: true,
+        phase: AsyncLedgerFinalize,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action finalizeAsyncLedger = all {
+    state.asyncSystem.phase == AsyncLedgerFinalize,
+    state.asyncSystem.postVerificationCompleted,
+    state' = {
+      asyncSystem: {
+        nativeAsyncDbAwaited: true,
+        ledgerFinalized: true,
+        phase: AsyncUnlockCleanup,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action cleanupAsyncMutation = all {
+    state.asyncSystem.phase == AsyncUnlockCleanup,
+    state.asyncSystem.ledgerFinalized,
+    state.asyncSystem.advisoryLockHeld,
+    state' = {
+      asyncSystem: {
+        controlCheckouts: 0,
+        implicitTransactionOpen: false,
+        implicitTransactionCleaned: true,
+        advisoryLockHeld: false,
+        unlockCompleted: true,
+        cancellationSurfaced:
+          state.asyncSystem.cancellationRequested,
+        phase:
+          if (state.asyncSystem.cancellationRequested)
+            AsyncCancellationSurfaced
+          else
+            AsyncCompleted,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action closeOwnedAsyncEngine = all {
+    state.asyncSystem.connectableOwnership
+      == OwnedAsyncEngine,
+    not(state.asyncSystem.advisoryLockHeld),
+    state.asyncSystem.controlCheckouts == 0,
+    state.asyncSystem.phase.in(Set(
+      AsyncCompleted,
+      AsyncCancellationSurfaced
+    )),
+    state' = {
+      asyncSystem: {
+        connectableClosedByWrapper: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action reconcileUncertainAsyncMutation = all {
+    state.asyncSystem.externalMutationUncertain,
+    not(state.asyncSystem.reconciliationCompleted),
+    state.asyncSystem.unlockCompleted,
+    not(state.asyncSystem.advisoryLockHeld),
+    state.asyncSystem.felderaMutationDispatches == 1,
+    state' = {
+      asyncSystem: {
+        nativeAsyncDbAwaited: true,
+        reconciliationCompleted: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action admitAsyncServiceUnary = all {
+    state.asyncSystem.serviceLifecycle == ServiceOpen,
+    state.asyncSystem.unaryActive
+      < state.asyncSystem.maxUnary,
+    state' = {
+      asyncSystem: {
+        unaryActive: state.asyncSystem.unaryActive + 1,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action completeAsyncServiceUnary = all {
+    state.asyncSystem.unaryActive > 0,
+    state' = {
+      asyncSystem: {
+        unaryActive: state.asyncSystem.unaryActive - 1,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action admitAsyncServiceSubscription = all {
+    state.asyncSystem.serviceLifecycle == ServiceOpen,
+    state.asyncSystem.subscriptionsActive
+      < state.asyncSystem.maxSubscriptions,
+    state' = {
+      asyncSystem: {
+        subscriptionsActive:
+          state.asyncSystem.subscriptionsActive + 1,
+        subscriptionBoundary: SubscriptionAtPermit,
+        subscriptionWorkerActive: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action reachAsyncSubscriptionProbe = all {
+    state.asyncSystem.subscriptionsActive == 1,
+    state' = {
+      asyncSystem: {
+        subscriptionBoundary: SubscriptionAtProbe,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action reachAsyncSubscriptionPostNext = all {
+    state.asyncSystem.subscriptionsActive == 1,
+    state' = {
+      asyncSystem: {
+        subscriptionBoundary: SubscriptionAtPostNext,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action reachAsyncSubscriptionYield = all {
+    state.asyncSystem.subscriptionsActive == 1,
+    state' = {
+      asyncSystem: {
+        subscriptionBoundary: SubscriptionAtYield,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action suspendAsyncConsumerAtYield = all {
+    state.asyncSystem.subscriptionsActive == 1,
+    state.asyncSystem.subscriptionBoundary
+      == SubscriptionAtYield,
+    state' = {
+      asyncSystem: {
+        subscriptionBoundary:
+          SubscriptionConsumerSuspendedYield,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action resumeAsyncConsumerFromYield = all {
+    state.asyncSystem.subscriptionBoundary
+      == SubscriptionConsumerSuspendedYield,
+    state' = {
+      asyncSystem: {
+        subscriptionBoundary: SubscriptionAtYield,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action beginAsyncServiceDrain = all {
+    state.asyncSystem.serviceLifecycle == ServiceOpen,
+    state' = {
+      asyncSystem: {
+        serviceLifecycle: ServiceDraining,
+        newAdmissionRejected: true,
+        subscriptionStopSignalled: true,
+        drainTimedOut: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action beginAsyncServiceClose = all {
+    state.asyncSystem.serviceLifecycle
+      .in(Set(ServiceOpen, ServiceDraining)),
+    state' = {
+      asyncSystem: {
+        serviceLifecycle: ServiceDraining,
+        serviceCloseRequested: true,
+        newAdmissionRejected: true,
+        subscriptionStopSignalled: true,
+        drainTimedOut: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action rejectNewAsyncServiceAdmission = all {
+    state.asyncSystem.serviceLifecycle
+      .in(Set(ServiceDraining, ServiceClosed)),
+    state' = {
+      asyncSystem: {
+        newAdmissionRejected: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action timeoutAsyncServiceDrain = all {
+    state.asyncSystem.serviceLifecycle == ServiceDraining,
+    or {
+      state.asyncSystem.unaryActive > 0,
+      state.asyncSystem.subscriptionsActive > 0,
+    },
+    state' = {
+      asyncSystem: {
+        drainTimedOut: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action stopAsyncSubscriptionAtBoundary = all {
+    state.asyncSystem.subscriptionStopSignalled,
+    state.asyncSystem.subscriptionsActive == 1,
+    state.asyncSystem.subscriptionBoundary.in(Set(
+      SubscriptionAtPermit,
+      SubscriptionAtProbe,
+      SubscriptionAtPostNext,
+      SubscriptionAtYield
+    )),
+    state' = {
+      asyncSystem: {
+        subscriptionsActive: 0,
+        subscriptionWorkerActive: false,
+        subscriptionBoundary: SubscriptionAtPermit,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action finishAsyncServiceClose = all {
+    state.asyncSystem.serviceLifecycle == ServiceDraining,
+    state.asyncSystem.serviceCloseRequested,
+    state.asyncSystem.unaryActive == 0,
+    state.asyncSystem.subscriptionsActive == 0,
+    not(state.asyncSystem.subscriptionWorkerActive),
+    state' = {
+      asyncSystem: {
+        serviceLifecycle: ServiceClosed,
+        drainTimedOut: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action awaitFastApiAsyncProvider = all {
+    state.asyncSystem.apiMode == ApiAsync,
+    state' = {
+      asyncSystem: {
+        fastApiAsyncProviderAwaited: true,
+        fastApiProviderWorkerUsed: false,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action enterFastApiLifespan = all {
+    state.asyncSystem.lifespanPhase == LifespanNotEntered,
+    state.asyncSystem.serviceLifecycle == ServiceOpen,
+    state' = {
+      asyncSystem: {
+        lifespanPhase: LifespanServing,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action raiseFastApiLifespanBodyError = all {
+    state.asyncSystem.lifespanPhase == LifespanServing,
+    state' = {
+      asyncSystem: {
+        lifespanPrimaryError: true,
+        lifespanPrimaryErrorPreserved: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action beginFastApiLifespanShutdown = all {
+    state.asyncSystem.lifespanPhase == LifespanServing,
+    state.asyncSystem.serviceLifecycle
+      .in(Set(ServiceOpen, ServiceDraining)),
+    state' = {
+      asyncSystem: {
+        lifespanPhase: LifespanClosing,
+        serviceLifecycle: ServiceDraining,
+        serviceCloseRequested: true,
+        newAdmissionRejected: true,
+        subscriptionStopSignalled: true,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action raiseFastApiServiceCloseError = all {
+    state.asyncSystem.lifespanPhase == LifespanClosing,
+    state' = {
+      asyncSystem: {
+        lifespanCloseError: true,
+        lifespanPrimaryErrorPreserved:
+          state.asyncSystem.lifespanPrimaryError,
+        ...state.asyncSystem
+      },
+      ...state
+    },
+  }
+
+  action finishFastApiLifespan = all {
+    state.asyncSystem.lifespanPhase == LifespanClosing,
+    or {
+      state.asyncSystem.serviceLifecycle == ServiceClosed,
+      state.asyncSystem.lifespanCloseError,
+    },
+    state' = {
+      asyncSystem: {
+        lifespanPhase: LifespanExited,
+        lifespanPrimaryErrorPreserved:
+          not(state.asyncSystem.lifespanPrimaryError)
+            or state.asyncSystem.lifespanPrimaryErrorPreserved,
+        ...state.asyncSystem
+      },
+      ...state
+    },
   }
 
   // Shared leases fence one synchronous prepared read. Exclusive leases fence
@@ -6368,6 +7334,47 @@ module PgViewKit {
   }
 
   action step = any {
+    selectAsyncApi,
+    selectSyncApi,
+    rejectAsyncApiFromSyncMode,
+    rejectSyncApiFromAsyncMode,
+    admitBorrowedAsyncEngine,
+    admitOwnedAsyncEngine,
+    admitBorrowedIdleAsyncConnection,
+    rejectBorrowedAsyncConnectionWithTransaction,
+    beginAsyncMutation,
+    cancelAsyncMutationBeforeAcquire,
+    acquireAsyncMutationLock,
+    rejectSecondSameConnectableCheckout,
+    requestAsyncCancellationAfterAcquire,
+    dispatchAsyncFelderaMutation,
+    completeAsyncFelderaMutation,
+    completeAsyncFelderaMutationUncertain,
+    completeAsyncPostVerification,
+    finalizeAsyncLedger,
+    cleanupAsyncMutation,
+    closeOwnedAsyncEngine,
+    reconcileUncertainAsyncMutation,
+    admitAsyncServiceUnary,
+    completeAsyncServiceUnary,
+    admitAsyncServiceSubscription,
+    reachAsyncSubscriptionProbe,
+    reachAsyncSubscriptionPostNext,
+    reachAsyncSubscriptionYield,
+    suspendAsyncConsumerAtYield,
+    resumeAsyncConsumerFromYield,
+    beginAsyncServiceDrain,
+    beginAsyncServiceClose,
+    rejectNewAsyncServiceAdmission,
+    timeoutAsyncServiceDrain,
+    stopAsyncSubscriptionAtBoundary,
+    finishAsyncServiceClose,
+    awaitFastApiAsyncProvider,
+    enterFastApiLifespan,
+    raiseFastApiLifespanBodyError,
+    beginFastApiLifespanShutdown,
+    raiseFastApiServiceCloseError,
+    finishFastApiLifespan,
     acquireSharedReadLease,
     releaseSharedReadLease,
     acquireExclusiveMutationLease,
