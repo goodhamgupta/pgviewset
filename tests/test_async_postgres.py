@@ -157,6 +157,22 @@ class _AsyncStateTransaction:
         self.rolled_back = True
 
 
+class _AwaitableStateTransaction(_AsyncStateTransaction):
+    """Model SQLAlchemy's awaitable-but-unstarted AsyncTransaction object."""
+
+    def __init__(self, store: _AsyncStateStore):
+        super().__init__(store)
+        self.awaited = False
+
+    def __await__(self):  # type: ignore[no-untyped-def]
+        self.awaited = True
+
+        async def unexpected_await() -> _AwaitableStateTransaction:
+            raise AssertionError("the transaction object must be started through start()")
+
+        return unexpected_await().__await__()
+
+
 class _SQLAlchemyAsyncConnection:
     def __init__(self, store: _AsyncStateStore):
         self.store = store
@@ -176,6 +192,13 @@ class _SQLAlchemyAsyncConnection:
 
     async def close(self) -> None:
         self.close_count += 1
+
+
+class _AwaitableTransactionConnection(_SQLAlchemyAsyncConnection):
+    def begin(self) -> _AwaitableStateTransaction:
+        transaction = _AwaitableStateTransaction(self.store)
+        self.store.transactions.append(transaction)
+        return transaction
 
 
 class _TrackingReadConnection:
@@ -448,6 +471,25 @@ async def test_async_reset_is_exact_commits_verifies_and_preserves_unrelated_sta
     assert store.transactions[0].rolled_back is False
     assert all(rows == {unrelated_id: 1} for rows in store.rows.values())
     assert store.slots == {f"supabase_etl_apply_{unrelated_id}": False}
+
+
+async def test_async_reset_accepts_sqlalchemy_awaitable_transaction_object() -> None:
+    config = _config()
+    signed_id = _signed_pipeline_id(config)
+    store = _AsyncStateStore(rows=_state_rows([signed_id]))
+    connection = _AwaitableTransactionConnection(store)
+
+    assert await reset_postgres_cdc_state_async(
+        connection,
+        [config],
+        destructive_acknowledged=True,
+    ) == (postgres_cdc_pipeline_id(config),)
+
+    transaction = store.transactions[0]
+    assert isinstance(transaction, _AwaitableStateTransaction)
+    assert transaction.awaited is False
+    assert transaction.started is True
+    assert transaction.committed is True
 
 
 async def test_asyncpg_reset_uses_positional_queries_commits_and_borrows_connection() -> None:

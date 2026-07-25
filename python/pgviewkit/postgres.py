@@ -1148,9 +1148,20 @@ def _new_async_state_transaction(connection: Any) -> Any:
                 "SQLAlchemy AsyncConnection or asyncpg connection must expose a transaction"
             )
         transaction = transaction_factory()
-    if inspect.isawaitable(transaction):
+    # SQLAlchemy's AsyncTransaction is intentionally awaitable because it is a
+    # StartableContext, even though AsyncConnection.begin() returns the
+    # transaction object synchronously.  Detect the transaction protocol rather
+    # than classifying the object by awaitability; a bare coroutine still fails
+    # closed here before any destructive state-store statements execute.
+    missing_operations = tuple(
+        operation
+        for operation in ("start", "commit", "rollback")
+        if not callable(getattr(transaction, operation, None))
+    )
+    if missing_operations:
         raise _AsyncPostgresShapeError(
-            "PostgreSQL async transaction factories must return a transaction object"
+            "PostgreSQL async transaction object is missing required operations: "
+            + ", ".join(missing_operations)
         )
     return transaction
 
