@@ -579,6 +579,9 @@ async def test_async_reset_rejects_sync_transaction_protocol_before_state_sql() 
             self.execute_calls += 1
             raise AssertionError("state SQL executed with a sync transaction")
 
+        async def close(self) -> None:
+            return None
+
     connection = Connection()
     with pytest.raises(TypeError, match="missing required operations"):
         await reset_postgres_cdc_state_async(
@@ -587,6 +590,32 @@ async def test_async_reset_rejects_sync_transaction_protocol_before_state_sql() 
             destructive_acknowledged=True,
         )
     assert connection.transaction.calls == 0
+    assert connection.execute_calls == 0
+
+
+async def test_async_reset_requires_poison_capability_before_transaction_or_sql() -> None:
+    class Connection:
+        def __init__(self) -> None:
+            self.begin_calls = 0
+            self.execute_calls = 0
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def begin(self) -> None:
+            self.begin_calls += 1
+
+        async def execute(self, *_args: object, **_kwargs: object) -> object:
+            self.execute_calls += 1
+
+    connection = Connection()
+    with pytest.raises(TypeError, match="connection that can be poisoned"):
+        await reset_postgres_cdc_state_async(
+            connection,
+            [_config()],
+            destructive_acknowledged=True,
+        )
+    assert connection.begin_calls == 0
     assert connection.execute_calls == 0
 
 

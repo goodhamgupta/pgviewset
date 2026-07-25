@@ -1314,10 +1314,14 @@ async def _finish_async_state_transaction(transaction: Any, operation: str) -> N
 
 
 async def _invalidate_async_state_connection(connection: Any) -> None:
+    failure: BaseException | None = None
     invalidate = getattr(connection, "invalidate", None)
     if callable(invalidate) and _is_native_async_method(invalidate):
-        await invalidate()
-        return
+        try:
+            await invalidate()
+            return
+        except BaseException as exc:
+            failure = exc
 
     terminate = getattr(connection, "terminate", None)
     if callable(terminate):
@@ -1327,19 +1331,47 @@ async def _invalidate_async_state_connection(connection: Any) -> None:
             is_asyncpg = False
         else:
             is_asyncpg = isinstance(connection, asyncpg.Connection)
-        if is_asyncpg:
-            terminate()
-            return
-        if _is_native_async_method(terminate):
-            await terminate()
-            return
+        try:
+            if is_asyncpg:
+                terminate()
+                return
+            if _is_native_async_method(terminate):
+                await terminate()
+                return
+        except BaseException as exc:
+            failure = exc
 
     # Exceptional ownership rule: a borrowed connection remains caller-owned
     # on success, but after rollback failure or an uncertain commit it is safer
     # to close than return a potentially reusable poisoned session.
     close = getattr(connection, "close", None)
     if callable(close) and _is_native_async_method(close):
-        await close()
+        try:
+            await close()
+            return
+        except BaseException as exc:
+            failure = exc
+    if failure is not None:
+        raise failure
+
+
+def _require_async_state_poison_capability(connection: Any) -> None:
+    for method_name in ("invalidate", "terminate", "close"):
+        method = getattr(connection, method_name, None)
+        if callable(method) and _is_native_async_method(method):
+            return
+    try:
+        asyncpg = importlib.import_module("asyncpg")
+    except ImportError:  # pragma: no cover - optional downstream driver
+        pass
+    else:
+        terminate = getattr(connection, "terminate", None)
+        if isinstance(connection, asyncpg.Connection) and callable(terminate):
+            return
+    raise _AsyncPostgresShapeError(
+        "connector state reset requires a connection that can be poisoned "
+        "through native async invalidate(), terminate(), or close()"
+    )
 
 
 async def _rollback_async_state_transaction(
@@ -1465,6 +1497,7 @@ async def reset_postgres_cdc_state_async(
     try:
         async with _async_connectable_context(connectable) as connection:
             await _require_idle_async_state_connection(connection)
+            _require_async_state_poison_capability(connection)
             transaction = _new_async_state_transaction(connection)
             commit_started = False
             commit_completed = False
