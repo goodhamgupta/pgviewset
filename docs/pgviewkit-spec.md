@@ -1,9 +1,9 @@
 # PgViewKit: a literate contract for incremental PostgreSQL views
 
 Status: executable design specification<br>
-Current release target: `0.2.0a1`<br>
-Async release-candidate target: `0.3.0a1` (gated and unreleased; async support
-MUST NOT be claimed until every gate in this specification passes)<br>
+Current release target: `0.3.0a1`<br>
+Async support status: implemented and validated for alpha conformance; this
+does not claim production readiness<br>
 Release maturity: alpha; paired test-conformance gate, production gate closed<br>
 Normative package target: Python 3.11–3.13, SQLAlchemy 2.x, PostgreSQL, FastAPI, and a Feldera runtime backed by DBSP<br>
 Executable model target: Quint 0.32.0<br>
@@ -253,7 +253,7 @@ canonicalizes column types and ordering but never removes duplicates.
 The names in this section describe the behavioral surface. Concrete modules may
 split them into configuration models, manager objects, and backend protocols.
 
-Version `0.2.0a1` exposes one declarative native-PostgreSQL composition path:
+Version `0.3.0a1` exposes one declarative native-PostgreSQL composition path:
 
 - `NativePostgresSourceBinding` binds a live reflected relation and optional
   declared SQLAlchemy table/model to one named `PostgresCDCConfig`;
@@ -1011,14 +1011,14 @@ This boundary avoids undefined ordering between direct ingress and CDC and
 avoids implying transactional or exactly-once output behavior that the
 underlying open-source runtime contract does not provide.
 
-### 4.8 Gated async architecture for `0.3.0a1`
+### 4.8 Implemented async architecture for `0.3.0a1`
 
-The next release candidate adds a mode-pure async control plane. It remains
-**gated and unreleased**: the package and documentation MUST NOT claim complete
-async support until the unit, real-PostgreSQL, FastAPI, cancellation, Quint,
-and Podman E2E gates described below all pass. This design does not add Kafka,
-Debezium, polling, or any other CDC path. Native PostgreSQL logical replication
-through Feldera `postgres_cdc_input` and DBSP remains the only data plane.
+This alpha release adds a mode-pure async control plane. The implementation is
+validated by the unit, real-PostgreSQL, FastAPI, cancellation, Quint, and
+Podman E2E gates described below. This is alpha conformance evidence, not a
+claim of production readiness. This design does not add Kafka, Debezium,
+polling, or any other CDC path. Native PostgreSQL logical replication through
+Feldera `postgres_cdc_input` and DBSP remains the only data plane.
 
 The public pairs are deliberately explicit:
 
@@ -1901,7 +1901,7 @@ table/connector identity, opaque position when available, duration, and stable
 error code. They exclude secrets and row values by default.
 
 The dependency-free `OperationObserver` is invoked synchronously in the
-caller's control path. The `0.2.0a1` facade emits one field-bounded completion
+caller's control path. The `0.3.0a1` facade emits one field-bounded completion
 event for planning (`PREPARE`), inspect, apply, status, start, pause, resume, and
 shutdown, plus `RESET_RESNAPSHOT` and `DECOMMISSION`. The observer passed to `prepare()` is also installed on
 `PGViewService`: asynchronous status/readiness emits `STATUS`, snapshots emit
@@ -2225,7 +2225,7 @@ never download data at run time.
 
 ### 18.2 Reference-query scope and current live conformance
 
-The `0.2.0a1` positive catalogue reflects and registers all eleven live tables
+The `0.3.0a1` positive catalogue reflects and registers all eleven live tables
 and binds one strict native PostgreSQL CDC connector per table. Generation one
 maintains these ten views over the complete 198-row baseline:
 
@@ -2671,7 +2671,7 @@ module PgViewKit {
     | TruncatedChunk
     | SenderEviction
 
-  // The gated 0.3.0a1 async refinement is kept orthogonal to the relation
+  // The implemented 0.3.0a1 async refinement is kept orthogonal to the relation
   // model. It makes public-mode purity, database/worker placement, resource
   // ownership, cancellation, service drain, and FastAPI lifespan ordering
   // executable without changing the PostgreSQL -> Feldera/DBSP data plane.

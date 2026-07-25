@@ -44,7 +44,7 @@ jobs:
       - run: uv sync --locked --all-extras --dev
       - run: make audit
       - run: make release-build
-      - run: uv run --isolated --no-project --python 3.13 --with ./dist/pgviewkit-0.2.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.2.0a1'"
+      - run: uv run --isolated --no-project --python 3.13 --with ./dist/pgviewkit-0.3.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.3.0a1'"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pgviewkit-dist

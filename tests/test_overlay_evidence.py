@@ -519,7 +519,7 @@ def test_ci_workflow_is_least_privilege_and_stock_e2e_is_native_arm64() -> None:
     assert workflow.count("actions/checkout@") == workflow.count("persist-credentials: false")
     assert "docker compose" not in workflow
     assert workflow.count("podman compose") >= 6
-    assert "pgviewkit.__version__ == '0.2.0a1'" in workflow
+    assert "pgviewkit.__version__ == '0.3.0a1'" in workflow
     feldera_job = workflow.split("  feldera-e2e:", 1)[1]
     assert "runs-on: ubuntu-24.04-arm" in feldera_job
 

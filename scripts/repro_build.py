@@ -11,8 +11,8 @@ from pathlib import Path
 
 SOURCE_DATE_EPOCH = "1784937600"
 ARTIFACT_NAMES = (
-    "pgviewkit-0.2.0a1-py3-none-any.whl",
-    "pgviewkit-0.2.0a1.tar.gz",
+    "pgviewkit-0.3.0a1-py3-none-any.whl",
+    "pgviewkit-0.3.0a1.tar.gz",
 )
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"

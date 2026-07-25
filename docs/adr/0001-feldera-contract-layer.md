@@ -126,7 +126,7 @@ remains in inspected upstream `main` and all inspected releases. At
 provenance-lock time the PR is open, unmerged, and has red CI, so it is
 change provenance rather than upstream approval. Accordingly:
 
-- the current release remains alpha (`0.2.0a1`) and is not production-ready;
+- the current release remains alpha (`0.3.0a1`) and is not production-ready;
 - the stock image is retained as a passing negative conformance target;
 - PgViewKit probes only `validate_program` connector endpoint generation and
   admits only `VERIFIED`; this observation does not attest full Rust

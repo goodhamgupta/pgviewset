@@ -43,9 +43,9 @@ The live workload feeds these tables through Feldera's native
 `postgres_cdc_input` connector. It never stages the fixture in Kafka, never
 starts Debezium, and has no alternate polling/dual-transport success path.
 
-## Full 0.2 differential catalogue
+## Full 0.3 differential catalogue
 
-Version `0.2.0a1` treats the complete 11-table, 198-row fixture as one
+Version `0.3.0a1` treats the complete 11-table, 198-row fixture as one
 application-level conformance dataset. Every table is reflected, registered as
 one native PostgreSQL CDC source, included in the source-contract fingerprint,
 and loaded before the initial snapshot:

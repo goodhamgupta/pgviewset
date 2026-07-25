@@ -13,7 +13,7 @@ CDC, lifecycle management, HTTP APIs, and the supported Python SDK.
 
 ## Status
 
-> **Alpha (`0.2.0a1`); test conformance enabled, production gate closed.**
+> **Alpha (`0.3.0a1`); test conformance enabled, production gate closed.**
 >
 > The pinned official Feldera `0.324.0` image remains a mandatory negative
 > conformance target: its pipeline-manager connector classifier omits the
@@ -76,10 +76,10 @@ FastAPI integration:
 
 ```console
 # Choose one dependency shape in the consuming uv project:
-uv add "pgviewkit==0.2.0a1"
-uv add "pgviewkit[feldera]==0.2.0a1"
-uv add "pgviewkit[postgres]==0.2.0a1"
-uv add "pgviewkit[all]==0.2.0a1"
+uv add "pgviewkit==0.3.0a1"
+uv add "pgviewkit[feldera]==0.3.0a1"
+uv add "pgviewkit[postgres]==0.3.0a1"
+uv add "pgviewkit[all]==0.3.0a1"
 ```
 
 `feldera` adds the pinned official Feldera SDK, `postgres` adds the Psycopg
@@ -191,7 +191,7 @@ allowlist, keyset-paginated snapshots, SSE, and WebSocket change streams under
 
 ### Declarative native-PostgreSQL facade
 
-Version `0.2.0a1` adds one high-level composition path without replacing the
+Version `0.3.0a1` adds one high-level composition path without replacing the
 lower-level compiler, controller, service, or FastAPI APIs:
 
 - `NativePostgresSourceBinding` binds either a declared SQLAlchemy table/model
@@ -654,7 +654,7 @@ isolation.
 
 | Component or lane | Pinned/tested identity | Required alpha result |
 |---|---|---|
-| PgViewKit | `0.2.0a1` | Alpha; declarative facade and inspection are non-authoritative; production gate closed |
+| PgViewKit | `0.3.0a1` | Alpha; declarative facade and inspection are non-authoritative; production gate closed |
 | Python | 3.11–3.13 | Unit/type checks pass |
 | Feldera Python SDK | `0.324.0` | Adapter contract passes |
 | Official Feldera negative lane | `0.324.0`; revision `79b56b76bc4f23b7d518ce5d48c6f5b21b269214`; image-index digest `sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48`; resolved `linux/arm64` manifest `sha256:6832945b559795936d3051dd610618f2d0b716117ad3bb95cecf2028479e7ae5` | Capability `UNSUPPORTED`; no mutation |

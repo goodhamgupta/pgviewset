@@ -20,11 +20,11 @@ from scripts import check_dist
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "scripts" / "check_dist.py"
-WHEEL_NAME = "pgviewkit-0.2.0a1-py3-none-any.whl"
-SDIST_NAME = "pgviewkit-0.2.0a1.tar.gz"
-DIST_INFO = "pgviewkit-0.2.0a1.dist-info"
+WHEEL_NAME = "pgviewkit-0.3.0a1-py3-none-any.whl"
+SDIST_NAME = "pgviewkit-0.3.0a1.tar.gz"
+DIST_INFO = "pgviewkit-0.3.0a1.dist-info"
 RECORD_NAME = f"{DIST_INFO}/RECORD"
-SDIST_ROOT = "pgviewkit-0.2.0a1"
+SDIST_ROOT = "pgviewkit-0.3.0a1"
 
 
 @dataclass(frozen=True)
@@ -391,7 +391,7 @@ def test_rejects_metadata_version_mismatch(baseline_dist: Path, tmp_path: Path) 
     entries = _wheel_entries(wheel)
     name = f"{DIST_INFO}/METADATA"
     info, metadata = entries[name]
-    mutated = metadata.replace(b"Version: 0.2.0a1\n", b"Version: 9.9.9\n", 1)
+    mutated = metadata.replace(b"Version: 0.3.0a1\n", b"Version: 9.9.9\n", 1)
     assert mutated != metadata
     entries[name] = (info, mutated)
     _refresh_record(entries)

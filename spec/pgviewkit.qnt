@@ -91,7 +91,7 @@ module PgViewKit {
     | TruncatedChunk
     | SenderEviction
 
-  // The gated 0.3.0a1 async refinement is kept orthogonal to the relation
+  // The implemented 0.3.0a1 async refinement is kept orthogonal to the relation
   // model. It makes public-mode purity, database/worker placement, resource
   // ownership, cancellation, service drain, and FastAPI lifespan ordering
   // executable without changing the PostgreSQL -> Feldera/DBSP data plane.

@@ -56,9 +56,9 @@ redacted operational diagnostics, and tests that compare incremental results wit
 PostgreSQL. Executable connector SQL contains the injected PostgreSQL URI and is
 therefore secret material; this package does not claim otherwise.
 
-### Version 0.2 composition and reconciliation boundary
+### Version 0.3 composition and reconciliation boundary
 
-`0.2.0a1` adds a declarative facade over the same compiler/controller/service
+`0.3.0a1` adds a declarative facade over the same compiler/controller/service
 path. It is intentionally composition, not a second deployment engine:
 
 ```text
@@ -542,7 +542,7 @@ inspected upstream main branch and all inspected releases.
 
 That finding changes the release posture:
 
-- PgViewKit is versioned `0.2.0a1`;
+- PgViewKit is versioned `0.3.0a1`;
 - stock `0.324.0` is a required negative conformance target;
 - a fail-closed, lockfile-constrained `linux/arm64` test overlay extracts only
   the one-line classifier hunk whose provenance is unmerged upstream
@@ -770,7 +770,7 @@ Current reference tuple:
 
 | Component or lane | Identity | Required result |
 |---|---|---|
-| PgViewKit | `0.2.0a1` | alpha; declarative planning/inspection are read-only; production gate closed |
+| PgViewKit | `0.3.0a1` | alpha; declarative planning/inspection are read-only; production gate closed |
 | Python | 3.11–3.13 | unit/type checks pass |
 | `feldera` Python SDK | 0.324.0 | adapter contract passes |
 | Official negative lane | `0.324.0`; revision `79b56b76…69214`; build ID `feldera-official-0.324.0-arm64`; platform `linux/arm64`; index `sha256:7eb67e48…50ea48`; platform manifest `sha256:6832945b…e7ae5` | capability `UNSUPPORTED`, no mutation |
