@@ -6,21 +6,26 @@ import base64
 import binascii
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import secrets
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from functools import partial
+from threading import Event as ThreadEvent
 from typing import Any, TypeVar, cast
 from uuid import UUID
 
 import anyio
 
+from ._async import BoundedSyncRunner
 from .backend import Backend
 from .compiler import quote_identifier, quote_sql_string
-from .errors import InvalidPipelineStateError
+from .errors import InvalidPipelineStateError, ServiceLifecycleError
 from .models import (
     CompiledProgram,
     PipelineState,
@@ -34,6 +39,45 @@ T = TypeVar("T")
 _END = object()
 _CURSOR_VERSION = 1
 _MAX_CURSOR_LENGTH = 4_096
+
+
+def _is_async_callable(function: Callable[..., Any]) -> bool:
+    """Return whether ``function`` has a native async call boundary."""
+
+    if inspect.iscoroutinefunction(function):
+        return True
+    return inspect.iscoroutinefunction(type(function).__call__)
+
+
+def _require_sync_result(value: T, *, operation: str) -> T:
+    """Reject and dispose of awaitables returned through a synchronous API."""
+
+    if not inspect.isawaitable(value):
+        return value
+    close = getattr(value, "close", None)
+    cancel = getattr(value, "cancel", None)
+    if callable(close):
+        close()
+    elif callable(cancel):
+        cancel()
+    raise TypeError(f"{operation} returned an awaitable through a synchronous callback")
+
+
+def _invoke_sync(
+    function: Callable[..., T],
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> T:
+    return _require_sync_result(
+        function(*args, **kwargs),
+        operation="synchronous service operation",
+    )
+
+
+class PGViewServiceState(StrEnum):
+    OPEN = "open"
+    DRAINING = "draining"
+    CLOSED = "closed"
 
 
 class _PaginationInvariantError(RuntimeError):
@@ -318,6 +362,8 @@ class PGViewService:
         observer: ObserverCallback | None = None,
         deployment_verifier: Callable[[], PipelineStatus] | None = None,
         deployment_executor: Callable[[Callable[[], Any]], Any] | None = None,
+        async_deployment_verifier: Callable[[], Awaitable[PipelineStatus]] | None = None,
+        async_deployment_executor: (Callable[[Callable[[], Any]], Awaitable[Any]] | None) = None,
         cursor_signing_key: bytes | None = None,
         cursor_namespace: str | None = None,
     ) -> None:
@@ -325,6 +371,32 @@ class PGViewService:
             raise ValueError("max_concurrency must be positive")
         if max_subscription_concurrency < 1:
             raise ValueError("max_subscription_concurrency must be positive")
+        if deployment_verifier is not None and async_deployment_verifier is not None:
+            raise ValueError("sync and async deployment verifiers are mutually exclusive")
+        if deployment_executor is not None and async_deployment_executor is not None:
+            raise ValueError("sync and async deployment executors are mutually exclusive")
+        if async_deployment_executor is not None and deployment_verifier is not None:
+            raise ValueError("an async executor cannot use a synchronous verifier")
+        if deployment_executor is not None and async_deployment_verifier is not None:
+            raise ValueError("a synchronous executor cannot use an async verifier")
+        if deployment_verifier is not None and _is_async_callable(deployment_verifier):
+            raise TypeError(
+                "deployment_verifier must be synchronous; "
+                "use async_deployment_verifier for an async callback"
+            )
+        if deployment_executor is not None and _is_async_callable(deployment_executor):
+            raise TypeError(
+                "deployment_executor must be synchronous; "
+                "use async_deployment_executor for an async callback"
+            )
+        if async_deployment_verifier is not None and not _is_async_callable(
+            async_deployment_verifier
+        ):
+            raise TypeError("async_deployment_verifier must be an async callable")
+        if async_deployment_executor is not None and not _is_async_callable(
+            async_deployment_executor
+        ):
+            raise TypeError("async_deployment_executor must be an async callable")
         normalized = frozenset(view_names)
         if not normalized:
             raise ValueError("at least one exposed view name is required")
@@ -351,7 +423,9 @@ class PGViewService:
         self._observer = observer
         self._deployment_verifier = deployment_verifier
         self._deployment_executor = deployment_executor
-        self._limiter = anyio.CapacityLimiter(max_concurrency)
+        self._async_deployment_verifier = async_deployment_verifier
+        self._async_deployment_executor = async_deployment_executor
+        self._runner = BoundedSyncRunner(max_concurrency)
         # A subscription permit spans the complete iterator lifetime, including
         # backend construction and close. A semaphore is deliberately used
         # here because an async generator may be resumed or closed by a task
@@ -360,19 +434,102 @@ class PGViewService:
         self._subscription_limiter = anyio.Semaphore(max_subscription_concurrency)
         # Subscription SDK calls use their own worker pool so a blocked stream
         # cannot consume capacity reserved for unary status/query operations.
-        self._subscription_worker_limiter = anyio.CapacityLimiter(max_subscription_concurrency)
+        self._subscription_runner = BoundedSyncRunner(max_subscription_concurrency)
+        self._lifecycle = PGViewServiceState.OPEN
+        self._lifecycle_condition = anyio.Condition()
+        self._active_unary = 0
+        self._active_subscriptions = 0
+        self._subscription_stop_signals: set[ThreadEvent] = set()
+
+    @property
+    def state(self) -> PGViewServiceState:
+        return self._lifecycle
+
+    @property
+    def active_operations(self) -> int:
+        return self._active_unary + self._active_subscriptions
+
+    @asynccontextmanager
+    async def _admit(
+        self,
+        *,
+        subscription_stop_signal: ThreadEvent | None = None,
+    ) -> AsyncIterator[None]:
+        async with self._lifecycle_condition:
+            if self._lifecycle is not PGViewServiceState.OPEN:
+                raise ServiceLifecycleError(
+                    f"pgviewkit service is {self._lifecycle.value} and rejects new work"
+                )
+            if subscription_stop_signal is None:
+                self._active_unary += 1
+            else:
+                self._active_subscriptions += 1
+                self._subscription_stop_signals.add(subscription_stop_signal)
+        try:
+            yield
+        finally:
+            with anyio.CancelScope(shield=True):
+                async with self._lifecycle_condition:
+                    if subscription_stop_signal is None:
+                        self._active_unary -= 1
+                    else:
+                        self._active_subscriptions -= 1
+                        self._subscription_stop_signals.discard(subscription_stop_signal)
+                    self._lifecycle_condition.notify_all()
+
+    async def _wait_until_idle(self) -> None:
+        async with self._lifecycle_condition:
+            while self.active_operations:
+                await self._lifecycle_condition.wait()
+
+    async def drain(self, *, timeout_s: float | None = None) -> None:
+        """Reject new work and wait for every already-admitted operation."""
+
+        if timeout_s is not None and timeout_s <= 0:
+            raise ValueError("timeout_s must be positive")
+        async with self._lifecycle_condition:
+            if self._lifecycle is PGViewServiceState.CLOSED:
+                return
+            self._lifecycle = PGViewServiceState.DRAINING
+            self._lifecycle_condition.notify_all()
+        if timeout_s is None:
+            await self._wait_until_idle()
+        else:
+            with anyio.fail_after(timeout_s):
+                await self._wait_until_idle()
+
+    async def aclose(self, *, timeout_s: float | None = None) -> None:
+        """Drain unary work, cancel streams, and close only after workers exit.
+
+        A timeout leaves the service in ``DRAINING``.  Caller-owned backend and
+        database resources are never closed by this service.
+        """
+
+        if timeout_s is not None and timeout_s <= 0:
+            raise ValueError("timeout_s must be positive")
+        async with self._lifecycle_condition:
+            if self._lifecycle is PGViewServiceState.CLOSED:
+                return
+            self._lifecycle = PGViewServiceState.DRAINING
+            stop_signals = tuple(self._subscription_stop_signals)
+            self._lifecycle_condition.notify_all()
+        for stop_signal in stop_signals:
+            stop_signal.set()
+        if timeout_s is None:
+            await self._wait_until_idle()
+        else:
+            with anyio.fail_after(timeout_s):
+                await self._wait_until_idle()
+        with anyio.CancelScope(shield=True):
+            async with self._lifecycle_condition:
+                if self.active_operations:
+                    raise RuntimeError("service close lost its drain invariant")
+                self._lifecycle = PGViewServiceState.CLOSED
+                self._lifecycle_condition.notify_all()
 
     async def _call(self, function: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
-        operation = partial(function, *args, **kwargs)
-        return await anyio.to_thread.run_sync(
-            operation,
-            limiter=self._limiter,
-            # Retain the limiter token until the synchronous SDK call really
-            # returns. Otherwise repeated request cancellation could abandon
-            # live workers while admitting replacements past the configured
-            # concurrency bound.
-            abandon_on_cancel=False,
-        )
+        operation = partial(_invoke_sync, function, args, kwargs)
+        return await self._runner.run(operation)
 
     async def _subscription_call(
         self,
@@ -381,15 +538,8 @@ class PGViewService:
         *args: Any,
         **kwargs: Any,
     ) -> T:
-        operation = partial(function, *args, **kwargs)
-        return await anyio.to_thread.run_sync(
-            operation,
-            limiter=self._subscription_worker_limiter,
-            # Keep the limiter token until the synchronous SDK call finishes.
-            # Abandoning a blocked ``next()`` would let ``close()`` race the
-            # still-running generator and would defeat the subscription bound.
-            abandon_on_cancel=False,
-        )
+        operation = partial(_invoke_sync, function, args, kwargs)
+        return await self._subscription_runner.run(operation)
 
     def _guarded_sync_call(
         self,
@@ -400,17 +550,41 @@ class PGViewService:
     ) -> T:
         operation = partial(function, *args, **kwargs)
         if self._deployment_executor is not None:
-            return cast(T, self._deployment_executor(operation))
+            return _require_sync_result(
+                cast(T, self._deployment_executor(operation)),
+                operation="deployment_executor",
+            )
         if self._deployment_verifier is not None:
-            self._deployment_verifier()
-        return operation()
+            _require_sync_result(
+                self._deployment_verifier(),
+                operation="deployment_verifier",
+            )
+        return _require_sync_result(operation(), operation="backend operation")
 
-    def _guarded_subscription_probe(self) -> PipelineStatus:
+    async def _guarded_call(
+        self,
+        function: Callable[..., T],
+        /,
+        *args: Any,
+        subscription: bool = False,
+        **kwargs: Any,
+    ) -> T:
+        operation = partial(function, *args, **kwargs)
+        if self._async_deployment_executor is not None:
+            return _require_sync_result(
+                cast(T, await self._async_deployment_executor(operation)),
+                operation="async_deployment_executor",
+            )
+        runner = self._subscription_call if subscription else self._call
+        return await runner(self._guarded_sync_call, function, *args, **kwargs)
+
+    async def _guarded_subscription_probe(self) -> PipelineStatus:
         """Linearize one subscription boundary against the exact deployment."""
 
-        status = self._guarded_sync_call(
+        status = await self._guarded_call(
             self.backend.status,
             self.program.name,
+            subscription=True,
         )
         if status.state is not PipelineState.RUNNING:
             raise InvalidPipelineStateError(
@@ -427,18 +601,23 @@ class PGViewService:
         return view_name
 
     async def status(self) -> PipelineStatus:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self.program.name,
-            action=OperationAction.STATUS,
-        ) as span:
-            result = (
-                await self._call(self.backend.status, self.program.name)
-                if self._deployment_verifier is None
-                else await self._call(self._deployment_verifier)
-            )
-            span.annotate(state=result.state.value)
-            return result
+        async with self._admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self.program.name,
+                action=OperationAction.STATUS,
+            ) as span:
+                if self._async_deployment_verifier is not None:
+                    result = _require_sync_result(
+                        await self._async_deployment_verifier(),
+                        operation="async_deployment_verifier",
+                    )
+                elif self._deployment_verifier is not None:
+                    result = await self._call(self._deployment_verifier)
+                else:
+                    result = await self._call(self.backend.status, self.program.name)
+                span.annotate(state=result.state.value)
+                return result
 
     async def ready(self) -> bool:
         status = await self.status()
@@ -452,7 +631,8 @@ class PGViewService:
         network read itself is deliberately outside the PostgreSQL lease.
         """
 
-        await self._call(self._guarded_subscription_probe)
+        async with self._admit():
+            await self._guarded_subscription_probe()
 
     async def snapshot(
         self,
@@ -468,60 +648,60 @@ class PGViewService:
         and deletes can appear, disappear, or move between pages.
         """
 
-        with observe_operation(
-            self._observer,
-            pipeline_name=self.program.name,
-            action=OperationAction.QUERY,
-        ) as span:
-            view = self._view(view_name)
-            if not 1 <= limit <= 10_000:
-                raise ValueError("limit must be between 1 and 10000")
-            keys = self._view_keys[view]
-            values = (
-                ()
-                if cursor is None
-                else _decode_cursor(
-                    cursor,
-                    cursor_key=self._cursor_key,
-                    cursor_namespace=self._cursor_namespace,
-                    view_name=view,
-                    keys=keys,
+        async with self._admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self.program.name,
+                action=OperationAction.QUERY,
+            ) as span:
+                view = self._view(view_name)
+                if not 1 <= limit <= 10_000:
+                    raise ValueError("limit must be between 1 and 10000")
+                keys = self._view_keys[view]
+                values = (
+                    ()
+                    if cursor is None
+                    else _decode_cursor(
+                        cursor,
+                        cursor_key=self._cursor_key,
+                        cursor_namespace=self._cursor_namespace,
+                        view_name=view,
+                        keys=keys,
+                    )
                 )
-            )
-            where = "" if not values else f" WHERE {_keyset_predicate(keys, values)}"
-            order_by = ", ".join(f"{quote_identifier(key)} ASC" for key in keys)
-            sql = (
-                f"SELECT * FROM {quote_identifier(view)}{where} "
-                f"ORDER BY {order_by} LIMIT {int(limit) + 1}"
-            )
-            result = cast(
-                QueryResult,
-                await self._call(
-                    self._guarded_sync_call,
-                    self.backend.query,
-                    self.program.name,
-                    sql,
-                ),
-            )
-            if result.observed_state is not None:
-                span.annotate(state=result.observed_state.value)
-            visible_rows = result.rows[:limit]
-            next_cursor = None
-            if len(result.rows) > limit:
-                next_cursor = _encode_cursor(
-                    cursor_key=self._cursor_key,
-                    cursor_namespace=self._cursor_namespace,
-                    view_name=view,
-                    keys=keys,
-                    row=visible_rows[-1],
+                where = "" if not values else f" WHERE {_keyset_predicate(keys, values)}"
+                order_by = ", ".join(f"{quote_identifier(key)} ASC" for key in keys)
+                sql = (
+                    f"SELECT * FROM {quote_identifier(view)}{where} "
+                    f"ORDER BY {order_by} LIMIT {int(limit) + 1}"
                 )
-            return result.model_copy(
-                update={
-                    "rows": visible_rows,
-                    "row_count": len(visible_rows),
-                    "next_cursor": next_cursor,
-                }
-            )
+                result = cast(
+                    QueryResult,
+                    await self._guarded_call(
+                        self.backend.query,
+                        self.program.name,
+                        sql,
+                    ),
+                )
+                if result.observed_state is not None:
+                    span.annotate(state=result.observed_state.value)
+                visible_rows = result.rows[:limit]
+                next_cursor = None
+                if len(result.rows) > limit:
+                    next_cursor = _encode_cursor(
+                        cursor_key=self._cursor_key,
+                        cursor_namespace=self._cursor_namespace,
+                        view_name=view,
+                        keys=keys,
+                        row=visible_rows[-1],
+                    )
+                return result.model_copy(
+                    update={
+                        "rows": visible_rows,
+                        "row_count": len(visible_rows),
+                        "next_cursor": next_cursor,
+                    }
+                )
 
     async def subscribe(
         self,
@@ -534,59 +714,61 @@ class PGViewService:
     ) -> AsyncIterator[SubscriptionBatch]:
         """Yield normalized change batches without blocking the event loop."""
 
-        with observe_operation(
-            self._observer,
-            pipeline_name=self.program.name,
-            action=OperationAction.SUBSCRIBE,
-        ):
-            view = self._view(view_name)
-            async with self._subscription_limiter:
-                iterator = await self._subscription_call(
-                    self._guarded_sync_call,
-                    self.backend.subscribe,
-                    self.program.name,
-                    view,
-                    include_snapshot=include_snapshot,
-                    backpressure=reliable,
-                    timeout_s=timeout_s,
-                    max_batches=max_batches,
-                )
-                primary_failure = False
-                try:
-                    while True:
-                        # Do not retain a PostgreSQL shared advisory lease while
-                        # the SDK blocks on an HTTP socket.  The pre/post probes
-                        # are the linearization points: an exclusive lifecycle
-                        # mutation can proceed during the read, and a batch from
-                        # the old generation is discarded if that mutation wins.
-                        await self._subscription_call(self._guarded_subscription_probe)
-                        item = await self._subscription_call(
-                            _next_or_end,
-                            iterator,
-                        )
-                        if item is _END:
-                            return
-                        if not isinstance(item, SubscriptionBatch):
-                            raise TypeError("backend subscription yielded an invalid batch")
-                        await self._subscription_call(self._guarded_subscription_probe)
-                        yield item
-                except BaseException:
-                    primary_failure = True
-                    raise
-                finally:
-                    close = getattr(iterator, "close", None)
-                    if callable(close):
-                        # Client disconnect/cancellation must release the SDK HTTP
-                        # stream before its lifetime permit is made available.
-                        try:
-                            with anyio.CancelScope(shield=True):
-                                await self._subscription_call(close)
-                        except BaseException:
-                            # A close failure is actionable when it is the only
-                            # failure. If iteration/cancellation already failed,
-                            # preserve that primary exception rather than masking it.
-                            if not primary_failure:
-                                raise
+        stop_signal = ThreadEvent()
+        async with self._admit(subscription_stop_signal=stop_signal):
+            with observe_operation(
+                self._observer,
+                pipeline_name=self.program.name,
+                action=OperationAction.SUBSCRIBE,
+            ):
+                view = self._view(view_name)
+                async with self._subscription_limiter:
+                    iterator = await self._guarded_call(
+                        self.backend.subscribe,
+                        self.program.name,
+                        view,
+                        include_snapshot=include_snapshot,
+                        backpressure=reliable,
+                        timeout_s=timeout_s,
+                        max_batches=max_batches,
+                        subscription=True,
+                    )
+                    primary_failure = False
+                    try:
+                        while True:
+                            if stop_signal.is_set():
+                                return
+                            # Never retain a shared PostgreSQL lease while the
+                            # SDK blocks on an HTTP socket. The pre/post probes
+                            # discard a batch when lifecycle or drain wins.
+                            await self._guarded_subscription_probe()
+                            item = await self._subscription_call(
+                                _next_or_end,
+                                iterator,
+                            )
+                            if item is _END or stop_signal.is_set():
+                                return
+                            if not isinstance(item, SubscriptionBatch):
+                                raise TypeError("backend subscription yielded an invalid batch")
+                            await self._guarded_subscription_probe()
+                            if stop_signal.is_set():
+                                return
+                            yield item
+                    except BaseException:
+                        primary_failure = True
+                        raise
+                    finally:
+                        close = getattr(iterator, "close", None)
+                        if callable(close):
+                            # Client disconnect/cancellation must release the
+                            # public SDK stream before its lifetime permit
+                            # becomes available.
+                            try:
+                                with anyio.CancelScope(shield=True):
+                                    await self._subscription_call(close)
+                            except BaseException:
+                                if not primary_failure:
+                                    raise
 
 
-__all__ = ["PGViewService"]
+__all__ = ["PGViewService", "PGViewServiceState"]

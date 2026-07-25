@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
 
-import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from ._async import BoundedSyncRunner
 from .controller import (
     ControllerCompatibilityError,
     ControllerDriftError,
@@ -26,10 +26,16 @@ from .errors import (
     PipelineConflictError,
     PipelineNotFoundError,
     QueryExecutionError,
+    ServiceLifecycleError,
 )
 from .inspection import DeploymentInspection
 from .models import PipelineState, PipelineStatus, QueryResult, SubscriptionBatch
-from .service import PGViewService, _PaginationInvariantError
+from .service import (
+    PGViewService,
+    _is_async_callable,
+    _PaginationInvariantError,
+    _require_sync_result,
+)
 
 
 class HealthResponse(BaseModel):
@@ -86,6 +92,14 @@ def _service_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status_code=503,
             detail={"code": "PGVK_BACKEND_UNAVAILABLE", "message": "backend is unavailable"},
+        )
+    if isinstance(exc, ServiceLifecycleError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "PGVK_SERVICE_DRAINING",
+                "message": "pgviewkit service is shutting down",
+            },
         )
     if isinstance(exc, BackendAuthenticationError):
         return HTTPException(
@@ -183,14 +197,23 @@ def create_router(
     *,
     prefix: str = "/pgviewkit",
     inspection_provider: Callable[[], DeploymentInspection] | None = None,
+    async_inspection_provider: (Callable[[], Awaitable[DeploymentInspection]] | None) = None,
 ) -> APIRouter:
     """Create stateless routes. No route deploys or mutates a pipeline.
 
-    When supplied, ``inspection_provider`` adds a read-only, non-authoritative
-    deployment observation. It is executed in a bounded worker thread because
-    PostgreSQL and Feldera SDK inspection calls are synchronous.
+    A synchronous inspection provider is isolated in a bounded worker.  A
+    native async provider is awaited directly; the two modes are exclusive.
     """
 
+    if inspection_provider is not None and async_inspection_provider is not None:
+        raise ValueError("sync and async inspection providers are mutually exclusive")
+    if inspection_provider is not None and _is_async_callable(inspection_provider):
+        raise TypeError(
+            "inspection_provider must be synchronous; "
+            "use async_inspection_provider for an async callback"
+        )
+    if async_inspection_provider is not None and not _is_async_callable(async_inspection_provider):
+        raise TypeError("async_inspection_provider must be an async callable")
     unsafe_view_names = sorted(
         name for name in service.view_names if name in {".", ".."} or "/" in name or "\\" in name
     )
@@ -198,7 +221,7 @@ def create_router(
         raise ValueError("FastAPI-exposed view names must be unambiguous single path segments")
 
     router = APIRouter(prefix=prefix, tags=["pgviewkit"])
-    inspection_limiter = anyio.CapacityLimiter(4)
+    inspection_runner = BoundedSyncRunner(4)
 
     @router.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse | JSONResponse:
@@ -227,15 +250,22 @@ def create_router(
             views=tuple(sorted(service.view_names)),
         )
 
-    if inspection_provider is not None:
+    if inspection_provider is not None or async_inspection_provider is not None:
 
         @router.get("/deployment", response_model=DeploymentInspection)
         async def deployment() -> DeploymentInspection:
             try:
-                return await anyio.to_thread.run_sync(
-                    inspection_provider,
-                    limiter=inspection_limiter,
-                    abandon_on_cancel=False,
+                if async_inspection_provider is not None:
+                    return _require_sync_result(
+                        await async_inspection_provider(),
+                        operation="async_inspection_provider",
+                    )
+                assert inspection_provider is not None
+                return await inspection_runner.run(
+                    lambda: _require_sync_result(
+                        inspection_provider(),
+                        operation="inspection_provider",
+                    ),
                 )
             except Exception as exc:
                 _raise_service_error(exc)
@@ -325,15 +355,22 @@ def create_lifespan(
     service: PGViewService,
     *,
     require_ready: bool = False,
+    shutdown_timeout_s: float | None = 30.0,
 ) -> Any:
-    """Return a read-only lifespan hook; it never deploys or starts a pipeline."""
+    """Return a read-only lifespan hook with deterministic service draining."""
+
+    if shutdown_timeout_s is not None and shutdown_timeout_s <= 0:
+        raise ValueError("shutdown_timeout_s must be positive")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pgviewkit = service
-        if require_ready and not await service.ready():
-            raise RuntimeError(f"pipeline {service.program.name!r} is not running or paused")
-        yield
+        try:
+            if require_ready and not await service.ready():
+                raise RuntimeError(f"pipeline {service.program.name!r} is not running or paused")
+            yield
+        finally:
+            await service.aclose(timeout_s=shutdown_timeout_s)
 
     return lifespan
 

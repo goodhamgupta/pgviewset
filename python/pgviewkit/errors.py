@@ -22,6 +22,7 @@ __all__ = [
     "PipelineConflictError",
     "PipelineNotFoundError",
     "QueryExecutionError",
+    "ServiceLifecycleError",
     "SpecificationError",
     "SubscriptionError",
     "SubscriptionOverflowError",
@@ -113,6 +114,10 @@ class InvalidPipelineStateError(BackendError):
 
 class QueryExecutionError(BackendError):
     """Feldera rejected or failed an ad-hoc query."""
+
+
+class ServiceLifecycleError(PGViewKitError, RuntimeError):
+    """The async service is draining or closed and cannot admit new work."""
 
 
 class SubscriptionError(BackendError):

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import gc
 import hashlib
 import hmac
 import json
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -32,6 +34,7 @@ from pgviewkit.errors import (
     InvalidPipelineStateError,
     PipelineConflictError,
     PipelineNotFoundError,
+    ServiceLifecycleError,
 )
 from pgviewkit.fastapi import _raise_service_error, create_lifespan, create_router
 from pgviewkit.inspection import (
@@ -57,7 +60,7 @@ from pgviewkit.observer import (
     OperationEvent,
     OperationOutcome,
 )
-from pgviewkit.service import PGViewService
+from pgviewkit.service import PGViewService, PGViewServiceState
 
 _CURSOR_SIGNING_KEY = b"pgviewkit-service-test-signing-key-v1"
 _ROTATED_CURSOR_SIGNING_KEY = b"pgviewkit-service-test-signing-key-v2"
@@ -245,6 +248,49 @@ class _BlockingStatusBackend(_Backend):
                 self.active_status_calls -= 1
 
 
+class _BlockingCloseIterator(Iterator[SubscriptionBatch]):
+    def __init__(self) -> None:
+        self._remaining = 1
+        self.close_entered = threading.Event()
+        self.close_release = threading.Event()
+        self.closed = False
+
+    def __next__(self) -> SubscriptionBatch:
+        if self._remaining == 0:
+            raise StopIteration
+        self._remaining -= 1
+        return _batch()
+
+    def close(self) -> None:
+        self.close_entered.set()
+        if not self.close_release.wait(timeout=5):
+            raise RuntimeError("test close was not released")
+        self.closed = True
+
+
+@dataclass
+class _BlockingCloseBackend(_Backend):
+    iterator: _BlockingCloseIterator = field(default_factory=_BlockingCloseIterator)
+
+    def subscribe(
+        self,
+        pipeline_name: str,
+        relation_name: str,
+        **kwargs: Any,
+    ) -> Iterator[SubscriptionBatch]:
+        self.subscription_calls.append((pipeline_name, relation_name, kwargs))
+        return self.iterator
+
+
+@dataclass
+class _CallerOwnedBackend(_Backend):
+    close_calls: int = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+        raise AssertionError("the service must not close a caller-owned backend")
+
+
 def _service(
     backend: _Backend | None = None,
     *,
@@ -252,6 +298,8 @@ def _service(
     cursor_signing_key: bytes = _CURSOR_SIGNING_KEY,
     deployment_verifier: Callable[[], PipelineStatus] | None = None,
     deployment_executor: Callable[[Callable[[], Any]], Any] | None = None,
+    async_deployment_verifier: Callable[[], Awaitable[PipelineStatus]] | None = None,
+    async_deployment_executor: (Callable[[Callable[[], Any]], Awaitable[Any]] | None) = None,
 ) -> PGViewService:
     return PGViewService(
         backend or _Backend(),  # type: ignore[arg-type]
@@ -263,6 +311,8 @@ def _service(
         cursor_signing_key=cursor_signing_key,
         deployment_verifier=deployment_verifier,
         deployment_executor=deployment_executor,
+        async_deployment_verifier=async_deployment_verifier,
+        async_deployment_executor=async_deployment_executor,
     )
 
 
@@ -270,9 +320,16 @@ def _client(
     service: PGViewService,
     *,
     inspection_provider: Callable[[], DeploymentInspection] | None = None,
+    async_inspection_provider: (Callable[[], Awaitable[DeploymentInspection]] | None) = None,
 ) -> TestClient:
     app = FastAPI()
-    app.include_router(create_router(service, inspection_provider=inspection_provider))
+    app.include_router(
+        create_router(
+            service,
+            inspection_provider=inspection_provider,
+            async_inspection_provider=async_inspection_provider,
+        )
+    )
     return TestClient(app)
 
 
@@ -310,6 +367,95 @@ def test_optional_deployment_route_is_read_only_bounded_and_non_authoritative() 
     assert "desired_program_hash" not in response.json()
     assert provider_threads and provider_threads[0] != caller_thread
     assert _client(_service()).get("/pgviewkit/deployment").status_code == 404
+
+
+def test_async_deployment_route_awaits_provider_directly() -> None:
+    provider_calls = 0
+
+    async def provider() -> DeploymentInspection:
+        nonlocal provider_calls
+        provider_calls += 1
+        await anyio.lowlevel.checkpoint()
+        return _inspection()
+
+    response = _client(
+        _service(),
+        async_inspection_provider=provider,
+    ).get("/pgviewkit/deployment")
+
+    assert response.status_code == 200
+    assert response.json()["disposition"] == "apply"
+    assert provider_calls == 1
+
+
+def test_deployment_provider_modes_are_exclusive_and_explicit() -> None:
+    calls = 0
+
+    def sync_provider() -> DeploymentInspection:
+        nonlocal calls
+        calls += 1
+        return _inspection()
+
+    async def async_provider() -> DeploymentInspection:
+        nonlocal calls
+        calls += 1
+        return _inspection()
+
+    service = _service()
+    with pytest.raises(ValueError, match="providers are mutually exclusive"):
+        create_router(
+            service,
+            inspection_provider=sync_provider,
+            async_inspection_provider=async_provider,
+        )
+    with pytest.raises(TypeError, match="inspection_provider must be synchronous"):
+        create_router(service, inspection_provider=async_provider)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="async_inspection_provider must be an async"):
+        create_router(
+            service,
+            async_inspection_provider=sync_provider,  # type: ignore[arg-type]
+        )
+    assert calls == 0
+
+
+def test_dynamic_sync_inspection_provider_closes_returned_coroutine(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    returned_coroutines: list[Any] = []
+
+    async def accidental_async_result() -> DeploymentInspection:
+        return _inspection()
+
+    def disguised_provider() -> Any:
+        result = accidental_async_result()
+        returned_coroutines.append(result)
+        return result
+
+    response = _client(
+        _service(),
+        inspection_provider=disguised_provider,
+    ).get("/pgviewkit/deployment")
+
+    async def nested_async_provider() -> Any:
+        result = accidental_async_result()
+        returned_coroutines.append(result)
+        return result
+
+    async_response = _client(
+        _service(),
+        async_inspection_provider=nested_async_provider,
+    ).get("/pgviewkit/deployment")
+
+    gc.collect()
+    assert response.status_code == 500
+    assert async_response.status_code == 500
+    assert returned_coroutines
+    assert all(coroutine.cr_frame is None for coroutine in returned_coroutines)
+    assert not [
+        warning
+        for warning in recwarn
+        if warning.category is RuntimeWarning and "was never awaited" in str(warning.message)
+    ]
 
 
 def test_deployment_route_redacts_provider_failures() -> None:
@@ -404,6 +550,118 @@ def test_service_construction_validates_bounded_worker_and_allowlist() -> None:
     assert not hasattr(service, "deploy")
     assert not hasattr(service, "start")
     assert not hasattr(service, "delete")
+
+
+def test_service_rejects_sync_async_callback_mode_mixes_at_construction() -> None:
+    def sync_verifier() -> PipelineStatus:
+        raise AssertionError("constructor validation must not call callbacks")
+
+    def sync_executor(_operation: Callable[[], Any]) -> Any:
+        raise AssertionError("constructor validation must not call callbacks")
+
+    async def async_verifier() -> PipelineStatus:
+        raise AssertionError("constructor validation must not call callbacks")
+
+    async def async_executor(_operation: Callable[[], Any]) -> Any:
+        raise AssertionError("constructor validation must not call callbacks")
+
+    with pytest.raises(TypeError, match="deployment_verifier must be synchronous"):
+        _service(deployment_verifier=async_verifier)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="deployment_executor must be synchronous"):
+        _service(deployment_executor=async_executor)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="async_deployment_verifier must be an async"):
+        _service(async_deployment_verifier=sync_verifier)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="async_deployment_executor must be an async"):
+        _service(async_deployment_executor=sync_executor)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="verifiers are mutually exclusive"):
+        _service(
+            deployment_verifier=sync_verifier,
+            async_deployment_verifier=async_verifier,
+        )
+    with pytest.raises(ValueError, match="executors are mutually exclusive"):
+        _service(
+            deployment_executor=sync_executor,
+            async_deployment_executor=async_executor,
+        )
+    with pytest.raises(ValueError, match="async executor cannot use a synchronous verifier"):
+        _service(
+            deployment_verifier=sync_verifier,
+            async_deployment_executor=async_executor,
+        )
+    with pytest.raises(ValueError, match="synchronous executor cannot use an async verifier"):
+        _service(
+            deployment_executor=sync_executor,
+            async_deployment_verifier=async_verifier,
+        )
+
+
+@pytest.mark.asyncio
+async def test_dynamic_sync_callback_mode_errors_close_returned_coroutines(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    backend = _Backend()
+    returned_coroutines: list[Any] = []
+
+    async def accidental_async_result() -> PipelineStatus:
+        return PipelineStatus(pipeline_name="chinook", state=PipelineState.RUNNING)
+
+    def disguised_verifier() -> Any:
+        result = accidental_async_result()
+        returned_coroutines.append(result)
+        return result
+
+    with pytest.raises(TypeError, match="returned an awaitable"):
+        await _service(backend, deployment_verifier=disguised_verifier).status()
+
+    def disguised_executor(_operation: Callable[[], Any]) -> Any:
+        result = accidental_async_result()
+        returned_coroutines.append(result)
+        return result
+
+    with pytest.raises(TypeError, match="returned an awaitable"):
+        await _service(backend, deployment_executor=disguised_executor).snapshot("artist_sales")
+
+    gc.collect()
+    assert returned_coroutines
+    assert all(coroutine.cr_frame is None for coroutine in returned_coroutines)
+    assert not [
+        warning
+        for warning in recwarn
+        if warning.category is RuntimeWarning and "was never awaited" in str(warning.message)
+    ]
+    assert backend.query_calls == []
+
+
+@pytest.mark.asyncio
+async def test_async_deployment_callbacks_are_awaited_on_loop_and_sdk_stays_off_loop() -> None:
+    loop_thread = threading.get_ident()
+    backend = _Backend()
+    verifier_threads: list[int] = []
+    executor_threads: list[int] = []
+
+    async def verifier() -> PipelineStatus:
+        verifier_threads.append(threading.get_ident())
+        await anyio.lowlevel.checkpoint()
+        return PipelineStatus(pipeline_name="chinook", state=PipelineState.RUNNING)
+
+    async def executor(operation: Callable[[], Any]) -> Any:
+        executor_threads.append(threading.get_ident())
+        await anyio.lowlevel.checkpoint()
+        return await anyio.to_thread.run_sync(operation)
+
+    service = _service(
+        backend,
+        async_deployment_verifier=verifier,
+        async_deployment_executor=executor,
+    )
+
+    assert (await service.status()).state is PipelineState.RUNNING
+    assert (await service.snapshot("artist_sales")).row_count == 1
+
+    assert verifier_threads == [loop_thread]
+    assert executor_threads == [loop_thread]
+    assert backend.worker_threads
+    assert all(thread != loop_thread for thread in backend.worker_threads)
 
 
 @pytest.mark.asyncio
@@ -1039,6 +1297,307 @@ async def test_repeated_cancellation_does_not_abandon_unary_worker_capacity() ->
     assert backend.active_status_calls == 0
 
 
+@pytest.mark.asyncio
+async def test_direct_task_cancellation_waits_for_unary_worker_and_drain() -> None:
+    backend = _BlockingStatusBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_concurrency=1,
+    )
+    status_task = asyncio.create_task(service.status())
+
+    entered = await anyio.to_thread.run_sync(backend.status_entered.wait, 2)
+    assert entered is True
+    status_task.cancel()
+    await anyio.sleep(0.02)
+
+    assert status_task.done() is False
+    assert service.active_operations == 1
+    close_task = asyncio.create_task(service.aclose())
+    await anyio.sleep(0.02)
+    assert close_task.done() is False
+    assert service.state is PGViewServiceState.DRAINING
+
+    backend.status_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await status_task
+    await close_task
+
+    assert backend.active_status_calls == 0
+    assert service.active_operations == 0
+    assert service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_direct_task_cancellation_waits_before_closing_subscription() -> None:
+    backend = _BlockingSubscriptionBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_subscription_concurrency=1,
+    )
+    subscription = service.subscribe("artist_sales")
+    next_task = asyncio.create_task(anext(subscription))
+
+    entered = await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+    assert entered is True
+    next_task.cancel()
+    await anyio.sleep(0.02)
+
+    assert next_task.done() is False
+    assert backend.stream_closed is False
+    assert service.active_operations == 1
+
+    backend.next_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await next_task
+
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+    await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_drain_is_monotonic_rejects_new_work_and_waits_admitted_unary() -> None:
+    backend = _BlockingStatusBackend()
+    service = _service(backend)
+    drained = anyio.Event()
+    statuses: list[PipelineStatus] = []
+
+    async def read_status() -> None:
+        statuses.append(await service.status())
+
+    async def drain() -> None:
+        await service.drain()
+        drained.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(read_status)
+        entered = await anyio.to_thread.run_sync(backend.status_entered.wait, 2)
+        assert entered is True
+        task_group.start_soon(drain)
+        with anyio.fail_after(1):
+            while service.state is PGViewServiceState.OPEN:
+                await anyio.lowlevel.checkpoint()
+
+        assert service.state is PGViewServiceState.DRAINING
+        assert service.active_operations == 1
+        assert drained.is_set() is False
+        with pytest.raises(ServiceLifecycleError, match="draining"):
+            await service.status()
+        with pytest.raises(ServiceLifecycleError, match="draining"):
+            await service.snapshot("artist_sales")
+        rejected_subscription = service.subscribe("artist_sales")
+        with pytest.raises(ServiceLifecycleError, match="draining"):
+            await anext(rejected_subscription)
+
+        backend.status_release.set()
+        with anyio.fail_after(1):
+            await drained.wait()
+
+    assert statuses[0].state is PipelineState.RUNNING
+    assert service.state is PGViewServiceState.DRAINING
+    assert service.active_operations == 0
+    await service.drain()
+    assert service.state is PGViewServiceState.DRAINING
+    await service.aclose()
+    assert service.state is PGViewServiceState.CLOSED
+    await service.drain()
+    assert service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_aclose_signals_blocked_stream_discards_batch_and_retains_permit() -> None:
+    backend = _BlockingSubscriptionBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_subscription_concurrency=1,
+    )
+    received: list[SubscriptionBatch] = []
+    close_finished = anyio.Event()
+    heartbeat_stop = anyio.Event()
+    heartbeats = 0
+
+    async def consume() -> None:
+        received.extend([batch async for batch in service.subscribe("artist_sales")])
+
+    async def close() -> None:
+        await service.aclose()
+        close_finished.set()
+
+    async def heartbeat() -> None:
+        nonlocal heartbeats
+        while not heartbeat_stop.is_set():
+            heartbeats += 1
+            await anyio.lowlevel.checkpoint()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume)
+        entered = await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+        assert entered is True
+        task_group.start_soon(heartbeat)
+        task_group.start_soon(close)
+        with anyio.fail_after(1):
+            while service.state is PGViewServiceState.OPEN or heartbeats < 10:
+                await anyio.lowlevel.checkpoint()
+
+        assert service.state is PGViewServiceState.DRAINING
+        assert service.active_operations == 1
+        assert close_finished.is_set() is False
+        with pytest.raises(anyio.WouldBlock):
+            service._subscription_limiter.acquire_nowait()
+
+        backend.next_release.set()
+        with anyio.fail_after(1):
+            await close_finished.wait()
+        heartbeat_stop.set()
+
+    assert heartbeats >= 10
+    assert received == []
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+    assert service.state is PGViewServiceState.CLOSED
+    service._subscription_limiter.acquire_nowait()
+    service._subscription_limiter.release()
+
+
+@pytest.mark.asyncio
+async def test_subscription_close_is_shielded_until_blocking_sdk_close_returns() -> None:
+    backend = _BlockingCloseBackend()
+    service = _service(backend)
+    subscription = service.subscribe("artist_sales")
+    assert await anext(subscription) == _batch()
+    cancel_scope = anyio.CancelScope()
+    close_finished = anyio.Event()
+
+    async def close_subscription() -> None:
+        with cancel_scope:
+            await subscription.aclose()
+        close_finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(close_subscription)
+        entered = await anyio.to_thread.run_sync(backend.iterator.close_entered.wait, 2)
+        assert entered is True
+        cancel_scope.cancel()
+        await anyio.sleep(0.02)
+        assert close_finished.is_set() is False
+        assert backend.iterator.closed is False
+        assert service.active_operations == 1
+
+        backend.iterator.close_release.set()
+        with anyio.fail_after(1):
+            await close_finished.wait()
+
+    assert backend.iterator.closed is True
+    assert service.active_operations == 0
+
+
+@pytest.mark.asyncio
+async def test_subscription_can_resume_and_close_from_different_tasks() -> None:
+    backend = _Backend(batches=(_batch(sequence=1), _batch(sequence=2)))
+    service = _service(backend)
+    subscription = service.subscribe("artist_sales")
+    observed: list[int] = []
+    first_finished = anyio.Event()
+    close_finished = anyio.Event()
+
+    async def consume_first() -> None:
+        observed.append((await anext(subscription)).sequence)
+        first_finished.set()
+
+    async def close_from_third_task() -> None:
+        await subscription.aclose()
+        close_finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume_first)
+        await first_finished.wait()
+        observed.append((await anext(subscription)).sequence)
+        task_group.start_soon(close_from_third_task)
+        await close_finished.wait()
+
+    assert observed == [1, 2]
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+
+
+@pytest.mark.asyncio
+async def test_aclose_timeout_leaves_draining_and_can_be_completed_later() -> None:
+    backend = _BlockingStatusBackend()
+    service = _service(backend)
+    status_finished = anyio.Event()
+
+    async def read_status() -> None:
+        await service.status()
+        status_finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(read_status)
+        entered = await anyio.to_thread.run_sync(backend.status_entered.wait, 2)
+        assert entered is True
+
+        with pytest.raises(TimeoutError):
+            await service.aclose(timeout_s=0.01)
+        assert service.state is PGViewServiceState.DRAINING
+        assert service.active_operations == 1
+        assert status_finished.is_set() is False
+        with pytest.raises(ServiceLifecycleError):
+            await service.status()
+
+        backend.status_release.set()
+        with anyio.fail_after(1):
+            await status_finished.wait()
+
+    assert service.state is PGViewServiceState.DRAINING
+    await service.aclose(timeout_s=1)
+    assert service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_concurrent_aclose_is_idempotent_and_never_closes_caller_backend() -> None:
+    backend = _BlockingStatusBackend()
+    service = _service(backend)
+    closed_callers = 0
+    status_finished = anyio.Event()
+
+    async def read_status() -> None:
+        await service.status()
+        status_finished.set()
+
+    async def close() -> None:
+        nonlocal closed_callers
+        await service.aclose()
+        closed_callers += 1
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(read_status)
+        entered = await anyio.to_thread.run_sync(backend.status_entered.wait, 2)
+        assert entered is True
+        for _ in range(8):
+            task_group.start_soon(close)
+        with anyio.fail_after(1):
+            while service.state is PGViewServiceState.OPEN:
+                await anyio.lowlevel.checkpoint()
+        assert service.active_operations == 1
+        backend.status_release.set()
+        await status_finished.wait()
+
+    assert closed_callers == 8
+    assert service.state is PGViewServiceState.CLOSED
+    await service.aclose()
+
+    caller_owned_backend = _CallerOwnedBackend()
+    caller_owned_service = _service(caller_owned_backend)
+    await caller_owned_service.aclose()
+    assert caller_owned_backend.close_calls == 0
+
+
 def test_http_health_readiness_views_and_snapshot_routes() -> None:
     backend = _Backend()
     client = _client(_service(backend))
@@ -1470,8 +2029,58 @@ def test_read_only_lifespan_can_gate_startup_without_mutating_pipeline() -> None
     ready_app = FastAPI(lifespan=create_lifespan(ready_service, require_ready=True))
     with TestClient(ready_app) as client:
         assert client.app.state.pgviewkit is ready_service
+        assert ready_service.state is PGViewServiceState.OPEN
+    assert ready_service.state is PGViewServiceState.CLOSED
 
     stopped_service = _service(_Backend(state=PipelineState.STOPPED))
     stopped_app = FastAPI(lifespan=create_lifespan(stopped_service, require_ready=True))
     with pytest.raises(RuntimeError, match="not running or paused"), TestClient(stopped_app):
         pytest.fail("startup should have failed")
+    assert stopped_service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_lifespan_closes_after_body_failure_without_masking_primary_error() -> None:
+    service = _service()
+    app = FastAPI()
+
+    with pytest.raises(RuntimeError, match="application failure"):
+        async with create_lifespan(service)(app):
+            raise RuntimeError("application failure")
+
+    assert app.state.pgviewkit is service
+    assert service.state is PGViewServiceState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_lifespan_surfaces_shutdown_timeout_and_leaves_service_draining() -> None:
+    backend = _BlockingStatusBackend()
+    service = _service(backend)
+    status_finished = anyio.Event()
+
+    async def read_status() -> None:
+        await service.status()
+        status_finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(read_status)
+        entered = await anyio.to_thread.run_sync(backend.status_entered.wait, 2)
+        assert entered is True
+
+        with pytest.raises(TimeoutError):
+            async with create_lifespan(service, shutdown_timeout_s=0.01)(FastAPI()):
+                pass
+
+        assert service.state is PGViewServiceState.DRAINING
+        assert service.active_operations == 1
+        backend.status_release.set()
+        with anyio.fail_after(1):
+            await status_finished.wait()
+
+    await service.aclose()
+    assert service.state is PGViewServiceState.CLOSED
+
+
+def test_lifespan_rejects_nonpositive_shutdown_timeout() -> None:
+    with pytest.raises(ValueError, match="shutdown_timeout_s"):
+        create_lifespan(_service(), shutdown_timeout_s=0)
