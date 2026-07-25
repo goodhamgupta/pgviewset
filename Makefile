@@ -72,10 +72,13 @@ spec-simulate:
 		--main PgViewKit \
 		--verbosity=1 \
 		--invariants TypeOK transactionInvariant connectorInvariant viewInvariant \
-			runtimeAdmissionInvariant generationLedgerInvariant \
-			sourceContractInvariant e2eDatabaseSafetyInvariant \
-			lifecycleInvariant subscriberInvariant \
-			queryInvariant quiescentEquivalence \
+		runtimeAdmissionInvariant generationLedgerInvariant \
+		planningInspectionInvariant sourceContractInvariant \
+		observerSafetyInvariant e2eDatabaseSafetyInvariant \
+		lifecycleInvariant controllerLifecycleInvariant \
+		vNextControlInvariant backendExecutableInvariant \
+		subscriptionReadInvariant subscriberInvariant \
+		upstreamSenderInvariant queryInvariant quiescentEquivalence \
 		--max-steps=20 \
 		--max-samples=10000 \
 		--seed=0x5eed

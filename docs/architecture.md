@@ -56,6 +56,190 @@ redacted operational diagnostics, and tests that compare incremental results wit
 PostgreSQL. Executable connector SQL contains the injected PostgreSQL URI and is
 therefore secret material; this package does not claim otherwise.
 
+### Version 0.2 composition and reconciliation boundary
+
+`0.2.0a1` adds a declarative facade over the same compiler/controller/service
+path. It is intentionally composition, not a second deployment engine:
+
+```text
+NativePostgresPipeline
+  |
+  +-- plan(backend, generation, expected identity,
+  |        postgres_connection_resolver)
+  |     +-- reflect every live relation
+  |     +-- compare optional declared SQLAlchemy shape
+  |     +-- compile deterministic Feldera SQL
+  |     +-- compile secret-free source contracts
+  |     +-- probe runtime capability
+  |     +-- run read-only PostgreSQL preflight
+  |     `-- return secret-bearing NativePostgresPlan
+  |           `-- safe NativePostgresPreparationReport
+  |
+  `-- prepare(... existing lock + ledger ...)
+        `-- PreparedNativePostgresPipeline
+              +-- inspect() -> advisory DeploymentInspection
+              +-- reset_for_resnapshot(prior, destructive acknowledgement)
+              |      -> opaque prior/target-bound token
+              +-- apply(token)/start(acknowledgement, token)
+              |      -> exclusive mutation lease
+              +-- pause/resume/shutdown/decommission
+              |      -> exclusive mutation lease
+              `-- service   -> existing PGViewService
+                    `-- status/snapshot/subscribe -> shared read lease
+```
+
+`NativePostgresPreparationReport` is a deliberately separate public projection.
+It contains normalized source contracts, stable blocker/check codes, reviewed
+setup statements, operator-safe source-contract and runtime-identity
+fingerprints, and explicit `resnapshot_required` and
+`resnapshot_acknowledged` flags. It has no program-hash or spec-hash field.
+Its source-schema fingerprint and strict preflight fingerprints use
+`exclude=True`; they remain available to trusted in-process controller code but are absent from `model_dump()` and JSON.
+The public projection also contains no connector URI, credential, TLS content,
+compiled SQL, source rows, cursor, or raw exception. The internal
+`NativePostgresPlan` retains secret-bearing connector/program material and has a
+redacted representation.
+
+Neither `plan()` nor `inspect()` mutates PostgreSQL or Feldera. They do not
+execute setup SQL, create/alter the ledger, acquire the deployment lock, create
+or replace a pipeline, or start a runtime. Generated source/publication,
+replica-identity, optional truncate-guard, and shared state-store statements
+remain output-only until an operator explicitly executes a reviewed migration.
+
+Every facade generation greater than one is conservatively treated as a
+replacement/resnapshot boundary. Both `plan()` and `prepare()` require
+`resnapshot_acknowledged=True` when `generation > 1`; the acknowledgement is
+caller intent, not proof of completed resnapshot and not mutation authority.
+For a native transition, the prepared target calls
+`reset_for_resnapshot(prior=old, destructive_acknowledged=True)` and receives an
+opaque, immutable, process-local `PostgresResnapshotToken`. It binds the exact
+pipeline name, prior generation/manifest/program/physical IDs, and target
+generation/manifest/program/physical IDs. A domain-separated HMAC under the
+deployment-identity key covers every one of those bindings and the prior
+compiled program's name/spec/program hashes. Validation reconstructs the prior
+`CompiledProgram`, recomputes its keyed identity, and uses constant-time tag
+comparison, so bypassing immutability with `object.__setattr__` still fails
+closed. Both generation-greater-than-one `apply()`
+and `start()` require that matching token. Every start independently requires
+`resnapshot_acknowledged=True`, including generation one; every
+generation-greater-than-one attempt authenticates the exact target token.
+Connector state and replication slots must be clean immediately before an
+actual stopped-to-target mutation. No boolean acknowledgement is proof of a
+reset.
+
+A start response can be lost after the server changes state and begins
+consuming. An exact retry still validates acknowledgement, target-bound token,
+ledger, and keyed backend identity under the exclusive fence. If the observed
+state already equals the requested target—`running` for start or `paused` for
+start-paused—the controller returns `changed=false` without reissuing start or
+requiring connector state to remain pristine. Clean target connector state is
+required immediately before an actual start mutation.
+The backend adapter applies the same exact-target rule to lifecycle retries:
+usable `running`, `paused`, and `stopped` targets return `changed=false`
+without repeating their SDK action.
+
+The reset accepts only an absent backend or an exact stopped prior/pending
+target program. It deletes the prior generation's physical identities, using
+target credentials when an ID is shared. A changed target identity is never
+deleted implicitly and must already be clean. Since replication-slot deletion
+is not transactional, a failure after slot drops may roll back ETL-row deletes
+without restoring the slots. The backend stays stopped and the exact reset is
+retried idempotently to mint a new token. This also reconstructs authority after
+a process crash: if target deployment succeeded but ledger commit did not, the
+durable ledger remains prior, the backend may be exact stopped target, a repeat
+reset remints a token. Apply then causally reasserts the complete target body
+with an exact PUT and commits only the immutable Feldera UUIDv7 and monotonic
+core version returned directly by that attempt; it never adopts the observed
+target as authority.
+
+Connector reset commits externally before the logical ledger records any
+transition. There is no durable `resetting` or `decommissioning` marker. A
+crash after reset but before target apply, backend deletion, or tombstone commit
+leaves the old admission active and the exact backend stopped; prepared status
+can still verify that tuple although its connector state has been destroyed.
+Prepared data execution independently requires `running` or `paused`, so a
+snapshot/query/subscription SDK callback is not invoked against that stopped
+backend. The only recovery is to keep it stopped and retry the exact operation.
+A durable transition/poison phase that excludes ordinary reads is required
+before production admission despite this serving-state check.
+
+`DeploymentInspector` reads desired manifest state, runtime identity and
+capability, live source schema, complete PostgreSQL preflight, the deployment
+ledger, its sorted physical-ID ownership rows, backend status, and the two-part
+deployed keyed program identity plus the durable/live UUIDv7 and core version.
+Its result is point-in-time evidence with
+`authoritative=false`:
+
+| Disposition | Meaning | Representative stable reasons |
+|---|---|---|
+| `APPLY` | No tracked deployment exists, or a newer generation is eligible after current checks. | `APPLY_ABSENT` |
+| `NOOP` | Ledger generation/keyed manifest identity, exact sorted physical-ID ownership set, usable backend, deployed keyed program identity, immutable UUIDv7, and core version exactly match. | `EXACT_DEPLOYMENT` |
+| `BLOCKED` | Current evidence is unavailable, unverifiable, unsupported, or inconsistent with the desired runtime/source. | `LEDGER_UNAVAILABLE`, `RUNTIME_AUTH_FAILED`, `RUNTIME_CAPABILITY_UNKNOWN`, `RUNTIME_CAPABILITY_UNSUPPORTED`, `RUNTIME_IDENTITY_MISMATCH`, `SCHEMA_INSPECTION_FAILED`, `SCHEMA_DRIFT`, `PREFLIGHT_FAILED`, `PREFLIGHT_DRIFT`, `BACKEND_UNAVAILABLE` |
+| `DRIFT` | Ledger/backend existence, physical ownership, usability, or keyed program identity disagree. | `BACKEND_UNTRACKED`, `BACKEND_MISSING`, `BACKEND_PROGRAM_DRIFT`, `BACKEND_STATE_UNUSABLE`, `LEDGER_BACKEND_DRIFT`, `CDC_OWNERSHIP_DRIFT` |
+| `STALE` | Desired generation is below the durable generation, or the logical name is permanently decommissioned. | `GENERATION_STALE`, `PIPELINE_DECOMMISSIONED` |
+| `CONFLICT` | Desired and durable generations match but keyed manifest identities differ. | `GENERATION_CONFLICT` |
+
+Reason codes, failed preflight check codes, normalized lifecycle states,
+booleans, and operator-safe structural/runtime fingerprints are bounded and
+safe to serialize. Desired/ledger manifest identities and
+desired/backend program identities are excluded from inspection serialization.
+URI/role details, raw SQL,
+backend error text, and raw catalog messages are absent. Connector cursor, lag,
+and snapshot progress are explicitly `None`; no synthetic freshness signal is
+inferred from pipeline status.
+
+Inspection never becomes mutation authority. `PreparedNativePostgresPipeline`
+delegates apply to the existing controller, which takes its per-pipeline lock
+and then re-observes capability/runtime identity, live reflected schema,
+logical-replication preflight, ledger generation/keyed identity, backend
+status, and keyed-identity tags. Apply, reset-for-resnapshot, start, and resume
+perform their applicable live runtime/capability observation as the first work
+inside the exclusive fence; pause, shutdown, and decommission do not require a
+live CDC-capability observation. An `APPLY` inspection may be stale immediately
+after return; the in-lock observations decide whether create-or-replace can
+proceed.
+Program-validation and source-contract-diff endpoints are useful future typed
+dry-run evidence, but they likewise must never be accepted as mutation tokens.
+
+`CompiledSourceContract` normalizes only structural identity: source and
+connector names, a SHA-256 fingerprint of the effective PostgreSQL host/port,
+database/schema/table/publication, materialization, ordered columns, SQL types,
+nullability, key positions, and a `has_default` boolean. It excludes connector
+URIs, endpoint text, and default expressions. SQLAlchemy
+registration/reflection deliberately omits server defaults because CDC receives
+already-materialized values, so live facade contracts carry
+`has_default=false` and do not claim to detect server-default drift.
+`diff_source_contracts()` sorts changes deterministically and never infers a
+rename:
+
+- identical contracts need no new generation;
+- additions require recompile and a newer generation;
+- a change between default-present and default-absent requires recompile and a
+  newer generation; changing one expression to another while both remain
+  present is intentionally not observable;
+- `ENDPOINT_CHANGED`, removals,
+  source/relation/connector/publication/materialization rebinding,
+  type/nullability/key changes, and column or primary-key reordering require
+  a newer generation plus rebuild/resnapshot.
+
+`OperationObserver` is dependency-free but is invoked synchronously in the
+caller's control path. The facade emits one field-bounded event after planning
+(`PREPARE`), inspect, apply, reset-for-resnapshot, decommission, status, start,
+pause, resume, and shutdown completion. `prepare()` passes the same observer
+into `PGViewService`, whose
+asynchronous status/readiness, snapshot, and whole-subscription-lifetime
+operations emit `STATUS`, `QUERY`, and `SUBSCRIBE`. FastAPI uses those read-only
+service paths and may expose advisory inspection, but it adds no lifecycle
+mutation route. Event dimensions are pipeline name, optional positive
+generation, action, outcome, bounded duration, normalized
+state/disposition/reason, and an optional runtime identity fingerprint. It
+never receives SQL, connector configuration, row data, cursor values, or raw
+exception text. An observer can delay caller completion and stream teardown, so
+implementations must be nonblocking, return promptly, and offload export
+asynchronously themselves. Callback exceptions—including `BaseException`—are
+swallowed and cannot replace the operation result or original failure; no
+latency or liveness isolation is claimed.
+
 Every immutable deployment manifest explicitly accepts the alpha gate and binds
 the compiler's connector-secret-free source-schema fingerprint. For native CDC,
 that fingerprint includes the Feldera source name and PostgreSQL
@@ -66,8 +250,9 @@ drift aborts before backend mutation or ledger admission.
 
 Every native connector also requires one secret-free
 `PostgresPreflightEvidence`, created from a successful
-`validate_logical_replication()` report. The manifest hash covers both the
-evidence's connector-identity fingerprint and complete report fingerprint. On
+`validate_logical_replication()` report. The keyed manifest identity
+authenticates both the evidence's connector-identity fingerprint and complete
+report fingerprint. On
 every apply—including an idempotent generation retry—the controller calls the
 package validator again through a trusted connection resolver after schema
 inspection and before ledger admission. Callers may select a real connection;
@@ -80,6 +265,130 @@ Raw `SourceTable.ddl` that embeds native PostgreSQL CDC is rejected because it
 has no structured schema metadata or connector identity to inspect independently.
 Controller deployments are synchronous create-or-replace operations
 (`replace=True`, `wait=True`) only.
+
+### Physical PostgreSQL CDC identity and global ownership
+
+Feldera `0.324.0` embeds Supabase ETL and identifies a connector with unsigned
+XXH3-64 over these exact UTF-8 bytes:
+
+```text
+host ":" decimal_port "/" database_path NUL publication NUL normalized_source_table
+```
+
+The port defaults to `5432`. URI scheme, username, password, role, and TLS
+material do not participate. The unsigned value names the exact apply slot
+`supabase_etl_apply_<id>` and every table-snapshot slot beginning
+`supabase_etl_table_sync_<id>_`; its two's-complement signed `BIGINT` value is
+stored in `etl.replication_state`, `etl.table_schemas`,
+`etl.destination_tables_metadata`, and `etl.replication_progress`. PgViewKit
+uses `xxhash.xxh3_64_intdigest` to reproduce this pinned formula and rejects a
+duplicate physical ID in a reset group, facade, manifest, or ledger admission.
+
+This destructive identity calculation is defined only for a strict canonical
+URI subset: exact lower-case `postgres` or `postgresql`; nonempty unescaped ASCII
+username and optional unescaped ASCII password; lower-case ASCII DNS labels or
+canonical four-part decimal IPv4; optional canonical unsigned-decimal port in
+`1..65535`; and one nonempty unescaped ASCII database path segment other than
+`.` or `..`. Query parameters, fragments, IPv6, Unicode/IDN hosts, percent
+escapes, upper-case DNS, empty/overlong/hyphen-edge DNS labels, abbreviated or
+integer-form IPv4, leading-zero IPv4/ports, numeric-final-label DNS names, and
+multi-segment database paths fail construction. This prevents Python URL
+canonicalization from selecting different state than the pinned Rust parser.
+
+The resulting endpoint fingerprint hashes normalized host and port. Strict
+preflight additionally observes PostgreSQL `system_identifier`, current
+`timeline_id`, database OID, source-table OID, and publication OID, alongside
+role, database/schema/table/publication names, server version, WAL mode, and
+the mandatory checks. The five positive integer identity fields are
+secret-free and fingerprint-bound into immutable manifest evidence. The
+connector login therefore needs `EXECUTE` on `pg_control_system()` and
+`pg_control_checkpoint()`; inability to observe either identity fails closed.
+Validation uses a read-only privilege query followed by a read-only
+catalog/identity query and reports the five mandatory stable checks
+`control_system_identity`, `control_checkpoint_identity`,
+`database_oid_identity`, `source_table_oid_identity`, and
+`publication_oid_identity`. The second query conditionally calls only control
+functions authorized by the first; a privilege race still fails closed.
+Apply, reset-for-resnapshot, start, resume, and decommission re-observe the
+complete identity inside the exclusive mutation/destructive fence. A DNS
+retarget, failover, restore, database recreation, relation replacement, or
+publication replacement that changes any bound value is rejected before
+backend or connector-state mutation.
+
+`PostgresDeploymentLedger` is the authoritative compare-and-set for both the
+logical name and physical IDs. Its reviewed migration creates
+`pgviewkit_control.deployment_ledger` and
+`pgviewkit_control.cdc_source_ownership`; setup is never implicit. Admission
+row-locks the logical pipeline and owned rows, takes transaction advisory locks
+for the union of old and target physical IDs, rejects orphaned or mismatched
+ownership, rejects any target owned by a different pipeline, and atomically
+claims the target/releases removed IDs only after backend success. A
+pipeline-name advisory lock alone cannot provide this global property. Every
+controller that could address overlapping sources MUST use the same ledger
+database, schema, and ownership table. When facade preparation derives its
+read-only inspector from `PostgresDeploymentLedger`, it forwards the writer's
+exact connectable, schema, logical table, and `ownership_table`; a custom
+ownership table is never replaced by the default reader setting.
+
+Deployment identities are authenticated separately from physical CDC IDs.
+`DeploymentManifest.create(deployment_identity_key=...)` and facade preparation
+require an application-owned byte key of at least 32 bytes. Domain-separated
+HMAC-SHA256 derives `program_identity` from the pipeline name and internal
+compiled-program hash, and `manifest_identity` from the complete immutable
+manifest. Only those keyed identities are written to Feldera
+`pgviewkit.di1`/`pgviewkit.di2` tags, durable ledger rows, reset tokens,
+inspections, and deployment results. Raw secret-derived compiler/manifest
+hashes never cross into durable or public artifacts. Every controller that
+shares a deployment domain must use the same key; using or rotating to another
+key fails authentication/reconciliation closed and requires an explicit
+migration or decommission/recreate plan. The deployment key is independent of
+the HMAC cursor-signing key.
+
+The two Feldera deployment-identity tags remain replayable metadata. A single
+`selector=all` backend observation must additionally compare every executable
+input—SQL, Rust UDF, UDF TOML, program configuration, and runtime
+configuration—plus the immutable Feldera pipeline UUIDv7 and monotonic core
+version against the immutable compiled program and durable admission for every
+inspection, lifecycle/read/reset/decommission fence, and post-data-callback
+verification. Reading those properties in separate refreshes would permit a
+mixed observation and is outside the contract.
+
+PgViewKit locally derives the complete normalized Feldera 0.324
+`runtime_config`, materializing every pinned default, and submits that full root
+explicitly. The same root returned by `selector=all` must compare by exact
+equality; an extra, missing, or changed default is drift. The pinned program
+configuration must likewise equal exactly `cache=true`, the requested profile,
+`runtime_version=null`, and `use_platform_compiler=false`. SDK builder
+environment overrides that populate
+`runtime_version` or enable `use_platform_compiler` are rejected before
+deployment, because their compiler inputs are absent from the authenticated
+manifest.
+
+Every successful exact PUT returns a Feldera-generated immutable UUIDv7 and
+positive core version. The core version is monotonic for that UUID. The ledger
+stores the pair from the causal create/update response, never from a later GET.
+An exact first-create or transition retry may observe an exact stopped target,
+but observation is not authority: retry reasserts the entire desired PUT body
+and binds the new direct response before the transaction may commit. A changed
+UUID detects delete/recreate; a changed version under the same UUID detects
+mutate/restore even when tags and content were restored.
+
+Legacy ledger rows without a trusted UUID/version pair fail closed
+unconditionally, including for a newer requested generation. They require an
+explicit operator maintenance migration/reset that establishes a fresh trusted
+admission; PgViewKit never auto-adopts or guesses identity.
+
+Successful decommission requires the exact stopped program (or absence on a
+retry), resets the full connector state, deletes backend storage, removes
+physical ownership, and sets `decommissioned=true` on the durable logical row.
+The pipeline name is a permanent tombstone and can never be recreated; the
+released physical IDs may be claimed by another name. If backend deletion
+succeeds but ledger release fails, retry sees the backend absent and completes
+the same tombstone transaction. A release-commit error is indeterminate: the
+retry first reads the exact ledger and ownership state. An unchanged active
+admission is completed idempotently, while an exact ownership-free tombstone
+with no backend is accepted as already complete. Any other combination,
+including a backend beside the tombstone, is drift.
 
 PostgreSQL CDC is the sole v1 input path. The backend deliberately omits
 Feldera's direct HTTP-ingress API so a source table cannot receive changes from
@@ -105,7 +414,7 @@ inspected upstream main branch and all inspected releases.
 
 That finding changes the release posture:
 
-- PgViewKit is versioned `0.1.0a1`;
+- PgViewKit is versioned `0.2.0a1`;
 - stock `0.324.0` is a required negative conformance target;
 - a fail-closed, lockfile-constrained `linux/arm64` test overlay extracts only
   the one-line classifier hunk whose provenance is unmerged upstream
@@ -119,8 +428,10 @@ That finding changes the release posture:
   test are both mandatory alpha conformance gates;
 - the overlay is never a production candidate, default runtime, upstream
   support claim, or artifact bundled in the Python distribution;
-- production readiness is not claimed. The positive gate is not reported as
-  passed until its complete attestation and E2E report exist.
+- a controlled local positive run completed on 2026-07-25 with complete JUnit,
+  CycloneDX, and in-toto evidence accepted by `verify --require-passed`;
+- production readiness remains unclaimed because that pass is test-only
+  evidence for the patched diagnostic build.
 
 ## Test-only overlay, identity, and attestation boundary
 
@@ -162,7 +473,11 @@ container conformance lanes. The stock lane uses build ID
 `feldera-official-0.324.0-arm64`; the overlay uses
 `pgviewkit-test-postgres-cdc-classifier-v1`; both use platform `linux/arm64` and
 may honestly share the upstream version and revision. A different build ID
-prevents the patched executable from impersonating the official one.
+prevents the patched executable from impersonating the official one. Admission
+compares every required field exactly. It compares a digest only when the
+manifest supplies an expected digest, so an observed digest is accepted when
+the expectation omits one; supplying an expectation makes exact digest equality
+mandatory.
 
 Every overlay run must retain a machine-readable provenance record containing:
 
@@ -178,7 +493,27 @@ Every overlay run must retain a machine-readable provenance record containing:
 - deterministic CycloneDX 1.6 SBOM and complete JUnit XML;
 - in-toto attestation whose subject is that manifest digest (with the config
   digest auxiliary) and whose predicate binds and revalidates the SBOM/JUnit
-  hashes plus capability, stock-negative, overlay-positive, and cleanup results.
+  hashes and the positive profile's complete JUnit result. The stock-negative
+  lane is a separate gate result; Compose/volume teardown occurs after
+  attestation verification and is not an attested predicate.
+
+The retained local run has subject manifest
+`sha256:129d28cd13159bdbd627177e9a6ff5a7cb0760dd8c4f321466577fd6c84bd6d3`.
+The runner completed in `216.38` seconds with one pass, one expected profile
+skip, 685 deselections, and one third-party Starlette warning. JUnit records
+`tests=2`, `passed=1`, `skipped=1`, `failures=0`, `errors=0`, and suite time
+`216.375` seconds, with SHA-256
+`244a9c03b372f1aae66624c8f3daac5f229599292c7acb19db70340c82ce0ac7`.
+The CycloneDX SHA-256 is
+`873687bd84822aa4be783ce5571ecc175ec3b1d1c9e8518c5423d2dfd602fd12`;
+the in-toto attestation SHA-256 is
+`5b709c7fe26eb33f7900fb572060aef9f11a342282976f4db189f4601a37f071`.
+The auxiliary image-config digest is
+`sha256:2602eac16a8defdcf6c2f8c3a36fd2a6c2a58db3288dcbebafb984be1c4ed343`,
+and the pipeline-manager binary SHA-256 is
+`967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
+Verification with `--require-passed` succeeded, while the attestation explicitly
+records the image as production-ineligible.
 
 PgViewKit compares identity values supplied by the operator/build system and
 reported server version/revision. It does not query a registry, verify a
@@ -203,15 +538,20 @@ occurs:
 
 If an official release contains a supported fix, the overlay is retired and
 the same positive suite is re-run against that unmodified release. If the
-one-patch overlay cannot pass, native CDC is not patched further here; a
-Debezium/Kafka or other execution path requires a separate architecture
-decision.
+one-patch overlay cannot pass, the package keeps native PostgreSQL CDC
+fail-closed and the positive execution path remains unavailable.
 
 Passing both alpha lanes proves a narrow fact: PgViewKit rejects the exact
 unmodified runtime cleanly, and the exact attested diagnostic build can compile,
-deploy, snapshot, process the declared Chinook insert/update/delete/rollback,
-preserve state across pause/write/resume, converge to PostgreSQL batch oracles,
-perform a terminal forced stop, and clean up its owned test pipeline. It does
+deploy generation one, snapshot ten views, process the declared Chinook
+insert/update/delete/rollback workload, preserve an unchanged deterministic
+32 KiB externally stored composer when another column changes under mandatory
+`REPLICA IDENTITY FULL`, preserve state across
+pause/write/resume, converge to PostgreSQL batch oracles, reject restart after a
+terminal forced stop while ETL state remains, reset all prior physical
+identities, apply/start a token-bound generation two with an eleventh
+`album_track_summary` view, fence the old service, and explicitly decommission
+the target while retaining its name tombstone. It does
 **not** prove checkpointed stop/restart, upstream support, production security
 or operability, other platforms, arbitrary SQL or data, cursor-vector
 quiescence, cross-table atomic visibility, exactly-once recovery, long-running
@@ -262,15 +602,15 @@ make test-e2e-overlay
 
 The wrapper validates the local artifact, supplies the Compose-provisioned
 sentinel and both acknowledgements, starts the already-built image with
-`podman compose`, and tears down its volumes by default. Docker CLI/Compose
-commands are not the documented local conformance path.
+`podman compose`, and tears down its volumes by default.
 
 ## Consistency contract
 
 CDC is asynchronous. A committed PostgreSQL transaction becomes visible in a view
 only after its WAL changes have been read and the corresponding DBSP transaction has
-completed. `pgviewkit` reports pipeline state and lag where upstream exposes them,
-but does not fabricate a globally portable commit-LSN barrier. The upstream
+completed. `pgviewkit` reports pipeline state but deliberately reports connector
+cursor, lag, and snapshot progress as unknown; it does not fabricate a globally
+portable commit-LSN barrier. The upstream
 connector does not document one atomic DBSP step for a PostgreSQL transaction that
 spans multiple source tables, so transient partial join states may be observable.
 
@@ -302,11 +642,11 @@ Current reference tuple:
 
 | Component or lane | Identity | Required result |
 |---|---|---|
-| PgViewKit | `0.1.0a1` | alpha; production gate closed |
+| PgViewKit | `0.2.0a1` | alpha; declarative planning/inspection are read-only; production gate closed |
 | Python | 3.11–3.13 | unit/type checks pass |
 | `feldera` Python SDK | 0.324.0 | adapter contract passes |
 | Official negative lane | `0.324.0`; revision `79b56b76…69214`; build ID `feldera-official-0.324.0-arm64`; platform `linux/arm64`; index `sha256:7eb67e48…50ea48`; platform manifest `sha256:6832945b…e7ae5` | capability `UNSUPPORTED`, no mutation |
-| One-patch positive lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; final manifest digest from attestation | capability `VERIFIED` and complete Chinook E2E; no pass claimed before the attested run |
+| One-patch positive lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; manifest `sha256:129d28cd…bd6d3` | local attested capability `VERIFIED` and complete 11-table, 198-row micro-Chinook E2E passed; test-only and production-ineligible |
 | PostgreSQL | 17.5, image-index digest `sha256:aadf2c06…9b302`; separately acknowledged disposable target with matching pre-existing guard row | preflight/integration and batch-oracle pass; positive runs serialized |
 | Quint | 0.32.0 | parse/typecheck/model tests and simulation pass |
 
@@ -339,9 +679,14 @@ generation but does not start it or connect to PostgreSQL.
 
 The CDC deployment preflight checks `wal_level = logical`, table primary keys,
 publication membership, replica identity, replication-slot/WAL-sender capacity,
-source access, row-level-security safety, and state-store DDL readiness.
+source access, row-level-security safety, state-store DDL readiness, and the
+positive PostgreSQL system/timeline/database/table/publication identity.
 It also proves that the validation session is the exact URI role/database and
-that each publication is dedicated to exactly one declared source table.
+that each publication is a dedicated explicit-table publication for exactly one
+declared source, not `FOR ALL TABLES`, and has zero
+`pg_publication_namespace` memberships. Thus a PostgreSQL 15+
+`FOR TABLES IN SCHEMA` publication cannot pass because its current expansion
+happens to contain one table.
 Updates/deletes require complete old-row data to produce correct retractions;
 `REPLICA IDENTITY FULL` is a hard condition, not a warning. Provisioning SQL is
 generated for an operator or migration to review and apply. Importing the package
@@ -388,19 +733,107 @@ surface. V1 exposes snapshots and change subscriptions only.
 ## FastAPI process model
 
 Each Uvicorn worker executes application lifespan independently. Pipeline
-deployment is therefore an operator/CLI concern or must be protected by a single
-deployment owner. Request workers may all use read/query APIs, but they do not race
-to modify a deployed program. Synchronous SDK calls run through AnyIO's bounded
-worker thread facility so the event loop remains responsive.
+deployment is therefore an operator concern and never a lifespan side effect.
+Every prepared service is wired to the exact immutable manifest. Status,
+snapshot callbacks, and subscription construction acquire the controller
+lock's shared advisory lease, verify the exact ledger generation/keyed manifest
+identity/physical ownership, keyed backend tag, one-observation executable
+content/full normalized runtime root, and exact durable/live UUIDv7/core
+version, then execute while mutations are excluded. Subscription network reads
+use the shorter two-probe protocol below. Mutations acquire the exclusive
+counterpart. Shared probes coexist; a shared lease and an exclusive lease never
+coexist. If the built-in lock and ledger share the same connectable object,
+the ledger check runs on the session that owns the shared lock. One concurrent
+prepared read therefore needs one pool checkout; independent concurrent reads
+each need their own checkout. Distinct connectables keep their lock and ledger
+pool ownership separate.
+
+Snapshot queries and subscription construction are separately fenced. For each
+synchronous iterator `next()`, a short shared lease performs an exact
+manifest/backend-`RUNNING` probe and is released before the SDK starts the
+blocking HTTP read. A second short lease repeats the exact probe after a batch
+returns. Exclusive mutation can therefore proceed while the socket read is
+blocked; when it changes generation, backend identity, executable content, or
+serving state—or exposes delete/recreate or mutate/restore ABA through the
+UUID/version tuple—the post-read probe fails and the buffered stale batch is
+discarded. Closing the iterator is not fenced, and no lease spans an entire
+async subscription or multipage keyset scan. Before
+response headers FastAPI maps controller ownership/compatibility/drift to HTTP
+503 `PGVK_DEPLOYMENT_UNAVAILABLE`; after SSE headers it emits one terminal
+redacted error, and an open WebSocket closes with code 1011. No mutation route
+is exposed. Synchronous SDK calls run through AnyIO's bounded worker thread
+facility so the event loop remains responsive.
+
+Snapshot reads accept `running` or `paused`. Subscription construction and
+every iterator advance require `running`; that rule is enforced in both the
+prepared/service fence and the direct backend adapter, so a paused pipeline
+cannot open or continue a live subscription.
+
+These prepared-read checks establish control-plane identity and backend serving
+state only. They do not continuously re-reflect the PostgreSQL source or rerun
+publication membership, ownership, privilege, and strict-preflight checks.
+Consequently an out-of-band source/publication change while the backend remains
+`running` can leave readiness green while a materialized view is stale or
+incomplete. Neither readiness nor a successful query proves source stability,
+connector continuity/catch-up, snapshot completion, or freshness. Explicit
+plan/apply/reset/start/resume work re-observes the relevant facts, and backend
+failure can surface a problem, but v1 installs no continuous or per-read source
+monitor. Inspection remains point-in-time and non-authoritative: source/runtime/
+preflight inconsistency is `BLOCKED` with `SCHEMA_DRIFT` or `PREFLIGHT_DRIFT`;
+ledger/backend/physical-ownership disagreement is `DRIFT`. A known or suspected
+source-contract violation invalidates the read surface: pause or shut down,
+reconcile with the operator, and perform a full resnapshot unless continuity is
+independently proven. Alpha deployments requiring prompt detection must
+schedule inspection and use an independent freshness signal.
+
+Advisory-lock and ledger connection/transaction lifecycle exceptions are
+translated to detached, bounded, redacted controller/ledger errors. If the
+controlled body has already raised any `BaseException`, a later unlock,
+rollback, connection-exit, or cleanup failure never replaces that primary
+exception. Its original traceback, cause, context, and suppress-context state
+are preserved, while the later cleanup exception is detached. A failed
+advisory acquire, failed unlock, failed scalar read, or
+false unlock result makes session lock state uncertain; the connection is
+invalidated before pool reuse, and best-effort invalidation itself cannot mask
+the primary failure. A known `pg_try_advisory_*` false result is ordinary lock
+contention and does not poison the session.
+Facade planning/reflection/preflight and connector-reset error translation
+likewise detaches the original PostgreSQL driver cause and context before a
+public error crosses the package boundary.
+
+Prepared construction requires an application-injected cursor signing key of at
+least 32 bytes. Every worker that should accept the same cursor must receive the
+same key. The canonical base64url JSON envelope is HMAC-SHA256 authenticated and
+binds version `1`, `pipeline_name + NUL + generation`, view name, ordered key
+names, and typed key values. Constant-time signature comparison detects
+tampering. Rotating the key invalidates outstanding cursors; changing
+generation invalidates them even if the key remains unchanged. A directly
+constructed bare service may create a process-local random key, but that path
+does not promise cross-worker portability. A keyset cursor orders pages; it is
+not cross-request snapshot isolation.
 
 Subscriptions use a separate bounded worker-thread pool so a blocked egress read
-cannot starve health or snapshot requests. Public SSE/WebSocket routes expose
-best-effort mode only. They emit a `resync_required` control record before any
-data and mark every batch `lossless=false`, because the SDK cannot report an
-exact dropped-batch count. Reliable upstream backpressure remains an internal
-service API for controlled consumers and is not a public HTTP promise. SDK
-timeouts are best effort because a silent transport read is not interruptible;
-deployments still need proxy/read timeouts and application-managed fan-out.
+cannot starve health or snapshot requests. The Feldera client must be
+constructed with finite positive HTTP connection and read timeouts (defaults:
+10 and 30 seconds); the listener timeout is an additional finite bound when
+used. Public SSE/WebSocket routes expose best-effort mode only. They emit a
+`resync_required` control record before any data and mark every batch
+`lossless=false`, because the SDK cannot report an exact dropped-batch count.
+Reliable upstream backpressure remains an internal service API for controlled
+consumers and is not a public HTTP promise.
+
+The pinned Feldera HTTP output endpoint supports one upstream sender. The alpha
+operator contract therefore permits exactly one live SDK listener per
+pipeline/view globally, not one per process or public client; applications fan
+out that single listener through bounded delivery machinery. Opening another
+listener can evict the first. Any unexpected iterator EOF, timeout, transport
+end, or eviction emits one terminal `resync_required` batch with
+`lossless=false`; every consumer must discard its delta assumption and obtain a
+fresh snapshot. Only reaching an explicit positive `max_batches` bound is
+normal iterator completion without that terminal record. Requests-layer
+timeouts, truncated chunked responses, and transport resets are translated into
+the same terminal non-lossless record as clean unexpected EOF; malformed data
+that is not a transport-continuity failure remains a typed stream error.
 
 ## V1 guarantees and non-guarantees
 
@@ -432,8 +865,10 @@ Feldera Community 0.324 returns HTTP 501 for graceful
 PgViewKit translates that response to `UnsupportedRuntimeCapabilityError` and
 does not retry with force. Forced shutdown creates no checkpoint; starting again
 can resume CDC offsets without the prior DBSP materialized state. The current
-positive lane therefore uses pause/write/resume for retained-state convergence
-and exercises forced shutdown only as a terminal action before cleanup.
+positive lane therefore uses pause/write/resume for retained-state convergence,
+proves that boolean-only restart is refused after forced shutdown while ETL
+state remains, performs a verified reset/token transition, and uses a second
+terminal forced shutdown only before decommission.
 
 ## Release and abandonment gates
 
@@ -442,16 +877,30 @@ Alpha conformance requires both of these exact, non-substitutable results:
 1. the official stock runtime returns `UNSUPPORTED` for the non-mutating probe,
    and PgViewKit performs no deployment or source mutation;
 2. the one-patch, provenance-complete overlay returns `VERIFIED`, passes strict
-   state-store/logical-replication preflight, and passes the full Chinook
-   snapshot/mutation/rollback/pause-resume differential suite, terminal forced
-   stop, and cleanup after both destructive acknowledgements and the independent
-   database sentinel admit a serialized run.
+   state-store/logical-replication preflight, and passes the complete 11-table,
+   198-row micro-Chinook snapshot/mutation/rollback/pause-resume differential
+   suite, restart refusal, full resnapshot, generation-two view expansion,
+   generation-fenced FastAPI reads, terminal forced stop, and decommission after both destructive
+   acknowledgements and the independent database sentinel admit a serialized
+   run.
 
 The production gate remains closed regardless of that paired result. A release
 beyond alpha requires an **unmodified, supportable upstream runtime** to pass
 the positive capability, preflight, differential, modeled-safety, identity, and
 provenance gates. It must have its version, revision, build ID, platform, and
 immutable image identity recorded.
+
+The full 11-table, 198-row Chinook lane improves application-level evidence but
+does not remove any production blocker. In particular, production still needs
+an unmodified supported runtime, an upstream-supported native PostgreSQL CDC
+path, a documented recovery/checkpoint contract, successful checkpointed
+stop/restart, trustworthy cursor/lag/snapshot observability or a precisely
+scoped alternative freshness contract, a durable read-excluding
+reset/decommission transition phase, continuous source/publication drift
+detection, sustained
+fault/upgrade/scale testing, and an operational security review.
+Planning, inspection, schema-diff, and
+observer APIs do not compensate for those missing runtime guarantees.
 
 The test overlay is abandoned immediately under the stop rules above. The
 native connector production path is abandoned or replaced by a separately
@@ -460,8 +909,8 @@ state/recovery contract, or if an unmodified release cannot satisfy quiescent
 equality. Positive checkpointed stop/restart is a future gate for an unmodified
 enterprise or otherwise supportable runtime; the classifier-only overlay cannot
 satisfy it because PR #6652's durability/shutdown hunks are deliberately absent.
-Pivoting to Debezium/Kafka is a new product boundary, not a silent implementation
-detail of this package.
+No alternate change transport is part of this architecture. The package remains
+native PostgreSQL CDC only; an unsupported or unverifiable runtime fails closed.
 
 ## Primary references
 
@@ -473,5 +922,5 @@ detail of this package.
 - [Broad PR-head provenance commit `19b8d33d8b9fc15049a4b78405e2877dc06cd235` (only its one-line classifier hunk is used)](https://github.com/feldera/feldera/commit/19b8d33d8b9fc15049a4b78405e2877dc06cd235)
 - [Exact upstream ETL state-store base migration](https://github.com/supabase/etl/blob/b2aab62db1830df5b72d1d09ad5c053ee8e44db2/crates/etl/migrations/postgres_store/20250827000000_base.up.sql)
 - [Feldera Python SDK package](https://pypi.org/project/feldera/)
-- [Quint te specifications](https://quint.sh/docs/literate)
+- [Quint literate specifications](https://quint.sh/docs/literate)
 - [Chinook v1.4.5](https://github.com/lerocha/chinook-database/releases/tag/v1.4.5)

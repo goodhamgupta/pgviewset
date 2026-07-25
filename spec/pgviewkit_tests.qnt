@@ -3,6 +3,14 @@ module PgViewKitTests {
 
   action recordVerifiedPostgresPreflight =
     recordSessionIdentity(FactVerified)
+      .then(recordPostgresObservedIdentity(
+        CUSTOMERS,
+        POSTGRES_IDENTITY_A
+      ))
+      .then(recordPostgresObservedIdentity(
+        ORDERS,
+        POSTGRES_IDENTITY_A
+      ))
       .then(recordTableReplicationPreflight(
         CUSTOMERS,
         FactVerified,
@@ -51,6 +59,842 @@ module PgViewKitTests {
       ))
       .then(commitTransaction(0))
 
+  action deployControlGenerationOneStopped =
+    acquireExclusiveMutationLease
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(deployControlTargetBackend)
+      .then(commitControlLedgerAndOwnership)
+      .then(releaseExclusiveMutationLease)
+
+  action startThenForceStopControlGenerationOne =
+    acquireExclusiveMutationLease
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(acknowledgeControlStartResnapshot)
+      .then(startControlBackend)
+      .then(forceStopControlBackend)
+      .then(releaseExclusiveMutationLease)
+
+  action startControlGenerationOneRunning =
+    deployControlGenerationOneStopped
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(requestControlStartRunning)
+      .then(acknowledgeControlStartResnapshot)
+      .then(startControlBackend)
+      .then(releaseExclusiveMutationLease)
+
+  action startControlGenerationOnePaused =
+    deployControlGenerationOneStopped
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(requestControlStartPaused)
+      .then(acknowledgeControlStartResnapshot)
+      .then(startControlBackend)
+      .then(releaseExclusiveMutationLease)
+
+  run customOwnershipTableIsForwardedToInspectionReaderTest =
+    init
+      .then(configureCustomOwnershipTable(2))
+      .then(check(and {
+        state.ledgerOwnershipTableId == 2,
+        state.inspectionReaderOwnershipTableId == 2,
+        state.inspectionReaderOwnershipTableId
+          == state.ledgerOwnershipTableId,
+        safety,
+      }))
+
+  run exclusiveControlRequiresInFenceRuntimeRevalidationTest =
+    init
+      .then(acquireExclusiveMutationLease)
+      .then(check(and {
+        state.controlLiveValidationRevision == -1,
+        not(controlApplyAdmissible(state)),
+        safety,
+      }))
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(check(and {
+        state.controlLiveValidationRevision
+          == state.controlObservationRevision,
+        controlApplyAdmissible(state),
+        safety,
+      }))
+
+  run postgresPhysicalIdentityDriftBlocksFencedMutationTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(observePostgresPhysicalIdentityDrift(CUSTOMERS))
+      .then(acquireExclusiveMutationLease)
+      .then(acknowledgeControlDecommissionDestruction)
+      .then(check(and {
+        not(postgresObservedIdentityMatchesManifest(state)),
+        not(controlLiveRevalidationAdmissible(state)),
+        state.controlLiveValidationRevision == -1,
+        not(controlApplyAdmissible(state)),
+        not(resetForResnapshotAdmissible(state)),
+        not(controlStartAdmissible(state)),
+        not(controlDecommissionAdmissible(state)),
+        state.controlBackendIdentity == ControlBackendPrior,
+        not(state.pipelineNameTombstoned),
+        state.physicalOwner.get(0)
+          == PhysicalOwnedByCurrent,
+        safety,
+      }))
+
+  run postgresPhysicalIdentityDriftBlocksFencedResumeTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(requestControlStartPaused)
+      .then(acknowledgeControlStartResnapshot)
+      .then(startControlBackend)
+      .then(releaseExclusiveMutationLease)
+      .then(observePostgresPhysicalIdentityDrift(ORDERS))
+      .then(acquireExclusiveMutationLease)
+      .then(check(and {
+        state.controlBackendPaused,
+        not(state.controlBackendRunning),
+        not(postgresObservedIdentityMatchesManifest(state)),
+        not(controlLiveRevalidationAdmissible(state)),
+        not(controlResumeAdmissible(state)),
+        state.controlLiveValidationRevision == -1,
+        safety,
+      }))
+
+  run uncertainPausedStartRetryReconcilesWithoutCleanStateTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(requestControlStartPaused)
+      .then(acknowledgeControlStartResnapshot)
+      .then(startControlBackend)
+      .then(loseControlStartResponseAfterApplied)
+      .then(check(and {
+        state.controlBackendPaused,
+        not(state.controlBackendRunning),
+        state.controlStartResponseUncertain,
+        not(physicalIdsClean(
+          state,
+          state.controlPriorPhysicalIds
+        )),
+        safety,
+      }))
+      .then(acknowledgeControlStartResnapshot)
+      .then(retryExactTargetControlStart)
+      .then(check(and {
+        state.controlBackendPaused,
+        state.controlStartRetryRecovered,
+        not(state.controlStartResponseUncertain),
+        safety,
+      }))
+
+  run keyedDeploymentIdentityFailsClosedOnRotationTest =
+    init
+      .then(check(and {
+        deploymentIdentitiesAdmissible(state),
+        not(state.rawCompilerHashPersisted),
+        safety,
+      }))
+      .then(rotateDeploymentIdentityKeyWithoutMigration)
+      .then(acquireExclusiveMutationLease)
+      .then(check(and {
+        not(deploymentIdentitiesAdmissible(state)),
+        not(controlApplyAdmissible(state)),
+        state.controlDurableGeneration == 0,
+        state.controlBackendIdentity == ControlBackendMissing,
+        safety,
+      }))
+      .then(releaseExclusiveMutationLease)
+      .then(restoreDeploymentIdentityKey)
+      .then(check(and {
+        deploymentIdentitiesAdmissible(state),
+        safety,
+      }))
+
+  run globalPhysicalOwnershipConflictFailsBeforeApplyTest =
+    init
+      .then(claimPhysicalIdForForeignPipeline(0))
+      .then(acquireExclusiveMutationLease)
+      .then(check(and {
+        not(targetOwnershipAvailable(state)),
+        not(controlApplyAdmissible(state)),
+        state.physicalOwner.get(0)
+          == PhysicalOwnedByForeign,
+        state.controlBackendIdentity == ControlBackendMissing,
+        state.controlDurableGeneration == 0,
+        safety,
+      }))
+
+  run firstCreateUncertainRetryCausallyReassertsBeforeCommitTest =
+    init
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(deployControlTargetBackend)
+      .then(check(and {
+        state.controlBackendIdentity == ControlBackendTarget,
+        state.controlDurableGeneration == 0,
+        not(state.pendingTargetBackendObservedBeforeReassert),
+        state.controlDeployResponseCausal,
+        state.controlDesiredBodyCausallyReasserted,
+        state.controlBackendPipelineUuid == 1,
+        state.controlBackendCoreVersion == 1,
+        safety,
+      }))
+      // A controller crash releases the session lease but leaves the exact
+      // stopped target backend.
+      .then(releaseExclusiveMutationLease)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(deployControlTargetBackend)
+      .then(check(and {
+        state.pendingTargetBackendObservedBeforeReassert,
+        state.controlDeployResponseCausal,
+        state.controlDesiredBodyCausallyReasserted,
+        state.controlCausalPipelineUuid == 1,
+        state.controlCausalCoreVersion == 2,
+        state.controlDurableGeneration == 0,
+        safety,
+      }))
+      .then(commitControlLedgerAndOwnership)
+      .then(check(and {
+        state.controlDurableGeneration == 1,
+        state.controlDurableManifestIdentity == 1,
+        state.controlBackendIdentity == ControlBackendPrior,
+        state.controlDurableBackendIdentityTrusted,
+        state.controlDurableBackendPipelineUuid == 1,
+        state.controlDurableBackendCoreVersion == 2,
+        state.physicalOwner.get(0)
+          == PhysicalOwnedByCurrent,
+        state.pendingTargetBackendObservedBeforeReassert,
+        not(state.controlDeployResponseCausal),
+        safety,
+      }))
+
+  run controlUuidAndCoreVersionBlockDeleteRecreateAbaTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(check(and {
+        controlBackendIdentityMatchesDurable(state),
+        state.controlDurableBackendIdentityTrusted,
+        safety,
+      }))
+      .then(deleteRecreateControlBackendWithSameContentAndTags)
+      .then(acquireSharedReadLease)
+      .then(attemptPreparedRead(1))
+      .then(check(and {
+        state.controlBackendExecutableContentIdentity
+          == state.controlPriorProgramIdentity,
+        not(controlBackendIdentityMatchesDurable(state)),
+        not(state.lastPreparedReadAdmitted),
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(acknowledgeControlResetDestruction)
+      .then(acknowledgeControlStartResnapshot)
+      .then(acknowledgeControlDecommissionDestruction)
+      .then(check(and {
+        not(resetForResnapshotAdmissible(state)),
+        not(controlApplyAdmissible(state)),
+        not(controlStartAdmissible(state)),
+        not(controlResumeAdmissible(state)),
+        not(controlDecommissionAdmissible(state)),
+        safety,
+      }))
+
+  run controlCoreVersionBlocksMutateRestorePostDataAbaTest =
+    init
+      .then(startControlGenerationOneRunning)
+      .then(acquireSharedReadLease)
+      .then(bufferPreparedDataCallbackResult(1))
+      .then(mutateRestoreControlBackendWithSameContentAndTags)
+      .then(postVerifyPreparedDataCallback)
+      .then(check(and {
+        state.controlBackendPipelineUuid
+          == state.controlDurableBackendPipelineUuid,
+        state.controlBackendCoreVersion
+          != state.controlDurableBackendCoreVersion,
+        state.preparedDataCallbackResultDiscarded,
+        not(state.preparedDataCallbackResultDelivered),
+        safety,
+      }))
+
+  run controlUuidBlocksDeleteRecreateSubscriptionAbaTest =
+    init
+      .then(startControlGenerationOneRunning)
+      .then(acquireSharedReadLease)
+      .then(beginSubscriptionHttpRead(1))
+      .then(completeSubscriptionHttpRead)
+      .then(deleteRecreateControlBackendWithSameContentAndTags)
+      .then(acquireSharedReadLease)
+      .then(postProbeSubscriptionHttpRead)
+      .then(check(and {
+        state.subscriptionReadBatchDiscarded,
+        not(state.subscriptionReadBatchDelivered),
+        not(controlBackendIdentityMatchesDurable(state)),
+        safety,
+      }))
+
+  run legacyControlLedgerWithoutUuidVersionFailsClosedTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(observeLegacyControlLedgerWithoutBackendIdentity)
+      .then(acquireSharedReadLease)
+      .then(attemptPreparedRead(1))
+      .then(check(and {
+        not(state.controlDurableBackendIdentityTrusted),
+        state.controlDurableBackendPipelineUuid == 0,
+        state.controlDurableBackendCoreVersion == 0,
+        not(state.lastPreparedReadAdmitted),
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(acknowledgeControlResetDestruction)
+      .then(acknowledgeControlStartResnapshot)
+      .then(acknowledgeControlDecommissionDestruction)
+      .then(check(and {
+        not(resetForResnapshotAdmissible(state)),
+        not(controlApplyAdmissible(state)),
+        not(controlStartAdmissible(state)),
+        not(controlResumeAdmissible(state)),
+        not(controlDecommissionAdmissible(state)),
+        safety,
+      }))
+
+  run forcedStopAcknowledgementWithoutResetIsForbiddenTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(startThenForceStopControlGenerationOne)
+      .then(configureCurrentGenerationControlReset)
+      .then(acknowledgeControlStartResnapshot)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(check(and {
+        state.controlStartAcknowledged,
+        not(physicalIdsClean(
+          state,
+          state.controlPriorPhysicalIds
+        )),
+        not(controlStartAdmissible(state)),
+        not(state.resnapshotTokenPresent),
+        safety,
+      }))
+      .then(acknowledgeControlResetDestruction)
+      .then(finishVerifiedControlReset)
+      .then(check(and {
+        physicalIdsClean(
+          state,
+          state.controlPriorPhysicalIds
+        ),
+        resnapshotTokenMatchesTarget(state),
+        controlStartAdmissible(state),
+        safety,
+      }))
+
+  run staleResnapshotTokenCannotAuthorizeApplyTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(configureNextSameIdentityControlTarget)
+      .then(acknowledgeControlResetDestruction)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(finishVerifiedControlReset)
+      .then(check(and {
+        resnapshotTokenMatchesTransition(state),
+        state.tokenTargetProgramIdentity
+          == state.controlTargetProgramIdentity,
+        controlApplyAdmissible(state),
+        safety,
+      }))
+      .then(changeTargetIdentityAfterToken)
+      .then(check(and {
+        state.resnapshotTokenPresent,
+        state.tokenTargetProgramIdentity
+          != state.controlTargetProgramIdentity,
+        not(resnapshotTokenMatchesTransition(state)),
+        not(controlApplyAdmissible(state)),
+        state.controlBackendIdentity == ControlBackendPrior,
+        state.controlDurableGeneration == 1,
+        safety,
+      }))
+
+  run resnapshotTokenHmacRejectsBindingAndPriorProgramTamperingTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(configureNextSameIdentityControlTarget)
+      .then(acknowledgeControlResetDestruction)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(finishVerifiedControlReset)
+      .then(check(and {
+        resnapshotTokenWellFormed(state),
+        state.resnapshotTokenAuthenticationValid,
+        state.tokenPriorProgramRevalidated,
+        state.tokenPriorCompiledProgramIdentity
+          == state.tokenPriorProgramIdentity,
+        safety,
+      }))
+      .then(tamperResnapshotTokenTargetBinding)
+      .then(check(and {
+        state.resnapshotTokenPresent,
+        not(state.resnapshotTokenAuthenticationValid),
+        not(resnapshotTokenWellFormed(state)),
+        not(controlApplyAdmissible(state)),
+        safety,
+      }))
+      // Repeating the verified reset remints a fresh authenticated token.
+      .then(finishVerifiedControlReset)
+      .then(tamperResnapshotTokenPriorCompiledProgram)
+      .then(check(and {
+        state.resnapshotTokenPresent,
+        not(state.resnapshotTokenAuthenticationValid),
+        not(state.tokenPriorProgramRevalidated),
+        state.tokenPriorCompiledProgramIdentity
+          != state.tokenPriorProgramIdentity,
+        not(resnapshotTokenWellFormed(state)),
+        not(controlApplyAdmissible(state)),
+        state.controlBackendIdentity == ControlBackendPrior,
+        safety,
+      }))
+
+  run partialSlotDropAndTransitionCrashRetryAreRecoverableTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(startThenForceStopControlGenerationOne)
+      .then(configureNextSameIdentityControlTarget)
+      .then(acknowledgeControlResetDestruction)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(failResetAfterNontransactionalSlotDrop)
+      .then(check(and {
+        state.resetMayBePartial,
+        not(state.connectorSlotsPresent.get(0)),
+        state.connectorRowsPresent.get(0),
+        not(state.resnapshotTokenPresent),
+        safety,
+      }))
+      .then(finishVerifiedControlReset)
+      .then(deployControlTargetBackend)
+      .then(loseProcessLocalResnapshotToken)
+      .then(releaseExclusiveMutationLease)
+      // The durable ledger is still prior. Exact stopped target is admissible
+      // for a repeated reset that remints process-local authority.
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(finishVerifiedControlReset)
+      .then(deployControlTargetBackend)
+      .then(check(and {
+        state.pendingTargetBackendObservedBeforeReassert,
+        state.controlDesiredBodyCausallyReasserted,
+        state.controlDeployResponseCausal,
+        state.controlCausalPipelineUuid
+          == state.controlBackendPipelineUuid,
+        resnapshotTokenMatchesTransition(state),
+        state.controlDurableGeneration == 1,
+        safety,
+      }))
+      .then(commitControlLedgerAndOwnership)
+      .then(check(and {
+        state.controlDurableGeneration == 2,
+        state.controlBackendIdentity == ControlBackendPrior,
+        state.controlDurableBackendIdentityTrusted,
+        state.controlDurableBackendPipelineUuid
+          == state.controlBackendPipelineUuid,
+        state.controlDurableBackendCoreVersion
+          == state.controlBackendCoreVersion,
+        state.physicalOwner.get(0)
+          == PhysicalOwnedByCurrent,
+        safety,
+      }))
+
+  run resetCanPrecedeDurableTransitionStatusAdmitsButDataFailsTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(configureCurrentGenerationControlReset)
+      .then(acknowledgeControlResetDestruction)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(finishVerifiedControlReset)
+      .then(loseProcessLocalResnapshotToken)
+      .then(check(and {
+        state.controlDurableGeneration == 1,
+        state.controlBackendIdentity == ControlBackendPrior,
+        physicalIdsClean(
+          state,
+          state.controlPriorPhysicalIds
+        ),
+        not(state.resnapshotTokenPresent),
+        safety,
+      }))
+      .then(releaseExclusiveMutationLease)
+      .then(acquireSharedReadLease)
+      .then(attemptPreparedRead(1))
+      .then(check(and {
+        state.lastPreparedReadAdmitted,
+        state.lastPreparedReadUsedLockSession,
+        not(preparedDataReadAdmissible(state, 1)),
+        state.controlBackendIdentity == ControlBackendPrior,
+        physicalIdsClean(
+          state,
+          state.controlPriorPhysicalIds
+        ),
+        safety,
+      }))
+
+  run decommissionResetCanPrecedeTombstoneStatusAdmitsButDataFailsTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(acknowledgeControlDecommissionDestruction)
+      .then(resetExternalCdcStateBeforeDecommissionTransition)
+      .then(check(and {
+        state.controlDurableGeneration == 1,
+        not(state.pipelineNameTombstoned),
+        state.controlBackendIdentity == ControlBackendPrior,
+        physicalIdsClean(
+          state,
+          state.controlPriorPhysicalIds
+        ),
+        not(state.decommissionDestructiveAcknowledged),
+        safety,
+      }))
+      .then(releaseExclusiveMutationLease)
+      .then(acquireSharedReadLease)
+      .then(attemptPreparedRead(1))
+      .then(check(and {
+        state.lastPreparedReadAdmitted,
+        not(preparedDataReadAdmissible(state, 1)),
+        state.controlBackendIdentity == ControlBackendPrior,
+        not(state.pipelineNameTombstoned),
+        safety,
+      }))
+
+  run sharedReadsExcludeMutationAndFenceOldGenerationTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(acquireSharedReadLease)
+      .then(acquireSharedReadLease)
+      .then(attemptPreparedRead(1))
+      .then(check(and {
+        state.sharedReadLeases == 2,
+        state.lastPreparedReadAdmitted,
+        state.lastPreparedReadUsedLockSession,
+        not(state.exclusiveMutationLease),
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+      .then(releaseSharedReadLease)
+      .then(configureNextSameIdentityControlTarget)
+      .then(acknowledgeControlResetDestruction)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(finishVerifiedControlReset)
+      .then(deployControlTargetBackend)
+      .then(commitControlLedgerAndOwnership)
+      .then(check(and {
+        state.exclusiveMutationLease,
+        state.sharedReadLeases == 0,
+        not(preparedReadAdmissible(state, 1)),
+        safety,
+      }))
+      .then(releaseExclusiveMutationLease)
+      .then(acquireSharedReadLease)
+      .then(attemptPreparedRead(1))
+      .then(check(and {
+        not(state.lastPreparedReadAdmitted),
+        not(state.lastPreparedReadUsedLockSession),
+        not(preparedReadAdmissible(state, 1)),
+        preparedReadAdmissible(state, 2),
+        safety,
+      }))
+      .then(attemptPreparedRead(2))
+      .then(check(and {
+        state.lastPreparedReadAdmitted,
+        state.lastPreparedReadUsedLockSession,
+        state.lastPreparedReadGeneration == 2,
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+      .then(configureDistinctLockAndLedgerConnectables)
+      .then(acquireSharedReadLease)
+      .then(attemptPreparedRead(2))
+      .then(check(and {
+        state.lastPreparedReadAdmitted,
+        not(state.sharedLockLedgerSameConnectable),
+        not(state.lastPreparedReadUsedLockSession),
+        safety,
+      }))
+
+  run subscriptionNetworkReadReleasesLeaseAndDeliversAfterExactPostProbeTest =
+    init
+      .then(startControlGenerationOneRunning)
+      .then(acquireSharedReadLease)
+      .then(beginSubscriptionHttpRead(1))
+      .then(check(and {
+        state.subscriptionReadInFlight,
+        state.subscriptionReadPreProbeExact,
+        state.sharedReadLeases == 0,
+        not(state.subscriptionReadOwnsSharedLease),
+        felderaHttpTimeoutsAdmissible(state),
+        safety,
+      }))
+      .then(completeSubscriptionHttpRead)
+      .then(acquireSharedReadLease)
+      .then(postProbeSubscriptionHttpRead)
+      .then(check(and {
+        state.subscriptionReadPostProbeExact,
+        state.subscriptionReadBatchDelivered,
+        not(state.subscriptionReadBatchDiscarded),
+        state.subscriptionReadExpectedGeneration == 1,
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+
+  run preparedDataPostProbeAcceptsPausedServingStateTest =
+    init
+      .then(startControlGenerationOnePaused)
+      .then(acquireSharedReadLease)
+      .then(bufferPreparedDataCallbackResult(1))
+      .then(postVerifyPreparedDataCallback)
+      .then(check(and {
+        state.controlBackendPaused,
+        not(state.controlBackendRunning),
+        state.preparedDataCallbackPostProbeExact,
+        state.preparedDataCallbackResultDelivered,
+        not(state.preparedDataCallbackResultDiscarded),
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+
+  run preparedDataPostProbeDiscardsAfterOutOfBandStopTest =
+    init
+      .then(startControlGenerationOneRunning)
+      .then(acquireSharedReadLease)
+      .then(bufferPreparedDataCallbackResult(1))
+      // This is an out-of-band backend stop, not a controller mutation: the
+      // shared lease is still held and the post callback must detect it.
+      .then(forceStopControlBackend)
+      .then(postVerifyPreparedDataCallback)
+      .then(check(and {
+        not(state.controlBackendRunning),
+        not(state.controlBackendPaused),
+        not(state.preparedDataCallbackPostProbeExact),
+        not(state.preparedDataCallbackResultDelivered),
+        state.preparedDataCallbackResultDiscarded,
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+
+  run mutationMayProceedDuringBlockedReadAndStaleBatchIsDiscardedTest =
+    init
+      .then(startControlGenerationOneRunning)
+      .then(acquireSharedReadLease)
+      .then(beginSubscriptionHttpRead(1))
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(forceStopControlBackend)
+      .then(check(and {
+        state.subscriptionReadInFlight,
+        state.exclusiveMutationLease,
+        not(state.controlBackendRunning),
+        state.sharedReadLeases == 0,
+        safety,
+      }))
+      .then(releaseExclusiveMutationLease)
+      .then(completeSubscriptionHttpRead)
+      .then(acquireSharedReadLease)
+      .then(postProbeSubscriptionHttpRead)
+      .then(check(and {
+        not(state.subscriptionReadPostProbeExact),
+        not(state.subscriptionReadBatchDelivered),
+        state.subscriptionReadBatchDiscarded,
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+
+  run tagStableExecutableDriftFailsPostDataProbeTest =
+    init
+      .then(startControlGenerationOneRunning)
+      .then(acquireSharedReadLease)
+      .then(beginSubscriptionHttpRead(1))
+      .then(driftControlExecutableContentWithoutChangingIdentity)
+      .then(completeSubscriptionHttpRead)
+      .then(acquireSharedReadLease)
+      .then(postProbeSubscriptionHttpRead)
+      .then(check(and {
+        state.controlBackendIdentity == ControlBackendPrior,
+        state.controlBackendExecutableContentIdentity
+          != state.controlPriorProgramIdentity,
+        not(preparedReadAdmissible(state, 1)),
+        state.subscriptionReadBatchDiscarded,
+        not(state.subscriptionReadBatchDelivered),
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+
+  run finitePositiveSdkTransportTimeoutsAreMandatoryTest =
+    init
+      .then(startControlGenerationOneRunning)
+      .then(configureInvalidHttpReadTimeout)
+      .then(acquireSharedReadLease)
+      .then(check(and {
+        not(felderaHttpTimeoutsAdmissible(state)),
+        not(preparedSubscriptionReadAdmissible(state, 1)),
+        state.lastError == HttpTimeoutInvalid,
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+      .then(restoreFinitePositiveHttpTimeouts)
+      .then(configureInvalidHttpConnectTimeout)
+      .then(acquireSharedReadLease)
+      .then(check(and {
+        not(felderaHttpTimeoutsAdmissible(state)),
+        not(preparedSubscriptionReadAdmissible(state, 1)),
+        safety,
+      }))
+      .then(releaseSharedReadLease)
+      .then(restoreFinitePositiveHttpTimeouts)
+      .then(check(and {
+        felderaHttpTimeoutsAdmissible(state),
+        safety,
+      }))
+
+  run changedTargetMustAlreadyBeCleanThenOwnershipMovesTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(configureNextChangedIdentityControlTarget)
+      .then(makeTargetConnectorStateDirty(1))
+      .then(acknowledgeControlResetDestruction)
+      .then(acquireExclusiveMutationLease)
+      .then(check(and {
+        not(resetForResnapshotAdmissible(state)),
+        not(controlApplyAdmissible(state)),
+        state.controlPriorPhysicalIds == Set(0),
+        state.controlTargetPhysicalIds == Set(1),
+        safety,
+      }))
+
+  run identityChangingTransitionClaimsNewAndReleasesOldTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(configureNextChangedIdentityControlTarget)
+      .then(acknowledgeControlResetDestruction)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(finishVerifiedControlReset)
+      .then(check(and {
+        state.tokenPriorPhysicalIds == Set(0),
+        state.tokenTargetPhysicalIds == Set(1),
+        state.tokenTargetProgramIdentity
+          == state.controlTargetProgramIdentity,
+        resnapshotTokenMatchesTransition(state),
+        safety,
+      }))
+      .then(deployControlTargetBackend)
+      .then(commitControlLedgerAndOwnership)
+      .then(check(and {
+        state.controlDurableGeneration == 2,
+        state.physicalOwner.get(0) == PhysicalUnowned,
+        state.physicalOwner.get(1)
+          == PhysicalOwnedByCurrent,
+        state.controlPriorPhysicalIds == Set(1),
+        safety,
+      }))
+      .then(acknowledgeControlStartResnapshot)
+      .then(startControlBackend)
+      .then(check(and {
+        state.controlBackendRunning,
+        state.connectorRowsPresent.get(1),
+        state.connectorSlotsPresent.get(1),
+        safety,
+      }))
+      .then(loseControlStartResponseAfterApplied)
+      .then(check(and {
+        state.controlStartResponseUncertain,
+        resnapshotTokenMatchesTarget(state),
+        not(physicalIdsClean(
+          state,
+          state.controlPriorPhysicalIds
+        )),
+        safety,
+      }))
+      .then(acknowledgeControlStartResnapshot)
+      .then(retryExactTargetControlStart)
+      .then(check(and {
+        state.controlBackendRunning,
+        state.controlStartRetryRecovered,
+        not(state.controlStartResponseUncertain),
+        safety,
+      }))
+
+  run decommissionRetryReleasesIdsAndTombstoneBlocksRecreateTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(deleteBackendBeforeTombstoneCommit)
+      .then(check(and {
+        state.controlBackendIdentity == ControlBackendMissing,
+        not(state.pipelineNameTombstoned),
+        state.physicalOwner.get(0)
+          == PhysicalOwnedByCurrent,
+        not(state.decommissionDestructiveAcknowledged),
+        not(controlDecommissionAdmissible(state)),
+        safety,
+      }))
+      .then(acknowledgeControlDecommissionDestruction)
+      .then(check(and {
+        controlDecommissionAdmissible(state),
+        safety,
+      }))
+      .then(decommissionControlPipeline)
+      .then(check(and {
+        state.pipelineNameTombstoned,
+        state.controlDurableGeneration == 1,
+        state.controlDurableManifestIdentity == 1,
+        state.controlPriorPhysicalIds == Set(),
+        state.physicalOwner.get(0) == PhysicalUnowned,
+        state.controlBackendIdentity == ControlBackendMissing,
+        not(controlApplyAdmissible(state)),
+        not(preparedReadAdmissible(state, 1)),
+        safety,
+      }))
+
+  run uncertainCommittedDecommissionRetryRecognizesExactTombstoneTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(acknowledgeControlDecommissionDestruction)
+      .then(decommissionControlPipeline)
+      .then(loseCommittedDecommissionResult)
+      .then(check(and {
+        state.decommissionCommitOutcomeUncertain,
+        state.pipelineNameTombstoned,
+        state.controlDurableGeneration == 1,
+        state.controlDurableManifestIdentity == 1,
+        state.controlPriorProgramIdentity == 1,
+        state.controlPriorPhysicalIds == Set(),
+        state.controlBackendIdentity == ControlBackendMissing,
+        state.physicalOwner.get(0) == PhysicalUnowned,
+        safety,
+      }))
+      .then(acknowledgeControlDecommissionDestruction)
+      .then(retryCommittedDecommissionTombstone)
+      .then(check(and {
+        not(state.decommissionCommitOutcomeUncertain),
+        state.decommissionRetryObservedCommittedTombstone,
+        state.pipelineNameTombstoned,
+        not(controlApplyAdmissible(state)),
+        not(preparedReadAdmissible(state, 1)),
+        safety,
+      }))
+
   run validationIsNonMutatingAndIdentityBoundTest =
     init
       .then(bindRuntimeIdentity(CDC_RUNTIME))
@@ -71,7 +915,7 @@ module PgViewKitTests {
         state.validatedSchemaVersion
           == state.sourceSchemaVersion,
         state.validatedGeneration == 1,
-        state.validatedManifestFingerprint == 1,
+        state.validatedManifestIdentity == 1,
         state.runtimeIdentity.version == 324,
         state.runtimeIdentity.revision == 79,
         state.runtimeIdentity.buildId == 665201,
@@ -89,6 +933,549 @@ module PgViewKitTests {
         state.ledgerGeneration == 0,
         not(state.ledgerLockHeld),
         state.lastError == NoError,
+        safety,
+      }))
+
+  run planAndInspectionAreMutationFreeAndAdvisoryTest =
+    init
+      .then(admitVerifiedNativeCdc)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.planCompleted,
+        state.planMutationFree,
+        not(state.planExecutedSetupDdl),
+        state.planObservedRevision == 0,
+        state.inspectionCompleted,
+        state.inspectionMutationFree,
+        not(state.inspectionAuthoritative),
+        state.inspectionDisposition == InspectionApply,
+        state.inspectionReason == InspectionApplyAbsent,
+        state.inspectionObservedRevision == 0,
+        state.status == NotFound,
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        not(state.ledgerLockHeld),
+        state.pg == EMPTY_DATABASE,
+        state.engine == EMPTY_DATABASE,
+        state.sourceQueues == EMPTY_SOURCE_QUEUES,
+        safety,
+      }))
+
+  run planPrepareAndStartResnapshotAcknowledgementsAreIndependentTest =
+    init
+      .then(configureDeploymentGeneration(2, 2))
+      .then(planNativePostgresPipeline)
+      .then(check(and {
+        state.generationResnapshotRequired,
+        not(state.generationResnapshotAcknowledged),
+        state.planCompleted,
+        state.planResnapshotBlocked,
+        state.planMutationFree,
+        not(state.planExecutedSetupDdl),
+        state.lastError
+          == ResnapshotAcknowledgementRequired,
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        not(state.startResnapshotAcknowledged),
+        safety,
+      }))
+      .then(acknowledgeGenerationResnapshot)
+      .then(planNativePostgresPipeline)
+      .then(check(and {
+        state.generationResnapshotRequired,
+        state.generationResnapshotAcknowledged,
+        state.planCompleted,
+        not(state.planResnapshotBlocked),
+        state.lastError == NoError,
+        not(state.startResnapshotAcknowledged),
+        safety,
+      }))
+      .then(admitVerifiedNativeCdc)
+      .then(compileDeploy)
+      .then(finishProvisioning)
+      .then(finishInitialization)
+      .then(beginTableSnapshot(CUSTOMERS))
+      .then(finishTableSnapshot(CUSTOMERS))
+      .then(beginTableSnapshot(ORDERS))
+      .then(finishTableSnapshot(ORDERS))
+      .then(stopRuntime)
+      .then(finishStopping)
+      .then(check(and {
+        state.status == Stopped,
+        state.initialized,
+        state.generationResnapshotAcknowledged,
+        not(state.startResnapshotAcknowledged),
+        safety,
+      }))
+      .then(acknowledgeStartResnapshot)
+      .then(startPaused)
+      .then(check(and {
+        state.status == Paused,
+        not(state.startResnapshotAcknowledged),
+        safety,
+      }))
+      .then(resumeRuntime)
+      .then(stopRuntime)
+      .then(finishStopping)
+      .then(check(and {
+        state.status == Stopped,
+        not(state.startResnapshotAcknowledged),
+        safety,
+      }))
+      .then(acknowledgeStartResnapshot)
+      .then(startRuntime)
+      .then(check(and {
+        state.status == Running,
+        not(state.startResnapshotAcknowledged),
+        safety,
+      }))
+
+  run blockedInspectionRetainsStableReasonTest =
+    init
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.inspectionDisposition == InspectionBlocked,
+        state.inspectionReason == InspectionRuntimeBlocked,
+        not(state.inspectionAuthoritative),
+        not(state.deployed),
+        safety,
+      }))
+
+  run postgresPhysicalIdentityDriftInspectsAsBlockedTest =
+    init
+      .then(admitVerifiedNativeCdc)
+      .then(observePostgresPhysicalIdentityDrift(CUSTOMERS))
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(
+        state.inspectionDisposition == InspectionBlocked
+      ))
+      .then(check(
+        state.inspectionReason == InspectionPreflightBlocked
+      ))
+      .then(check(
+        inspectionOwnershipInternallyConsistent(state)
+      ))
+      .then(check(state.inspectionMutationFree))
+      .then(check(not(state.inspectionAuthoritative)))
+      .then(check(safety))
+
+  run exactDeploymentInspectsAsNoopTest =
+    init
+      .then(bootstrapBothTables)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.inspectionDisposition == InspectionNoop,
+        state.inspectionReason
+          == InspectionExactDeployment,
+        state.ledgerGeneration == 1,
+        state.ledgerPostgresPhysicalIds == List(0),
+        inspectionOwnershipExact(state),
+        state.deployedProgramIdentity == 1,
+        safety,
+      }))
+
+  run tagStableLiveExecutableDriftBlocksReuseAndInspectsAsDriftTest =
+    init
+      .then(bootstrapBothTables)
+      .then(driftDeployedExecutableContentWithoutChangingTags)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.deployedProgramIdentity
+          == state.desiredProgramIdentity,
+        state.deployedExecutableContentIdentity
+          != state.desiredProgramIdentity,
+        state.deployedExecutableObservationAtomic,
+        not(backendUsableForIdempotentReuse(state)),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason == InspectionBackendDrift,
+        safety,
+      }))
+      .then(rejectIdempotentBackendDrift)
+      .then(check(and {
+        state.lastError == ControllerDrift,
+        state.deployed,
+        safety,
+      }))
+
+  run pinnedRuntimeConfigRequiresExplicitFullRootAndExactEqualityTest =
+    init
+      .then(admitVerifiedNativeCdc)
+      .then(check(and {
+        pinnedRuntimeConfigurationExact(state),
+        state.runtimeConfigDerivedLocally,
+        state.runtimeConfigSubmittedExplicitly,
+        state.submittedNormalizedRuntimeConfigIdentity
+          == PINNED_NORMALIZED_RUNTIME_CONFIG,
+        safety,
+      }))
+      .then(omitExplicitPinnedRuntimeConfiguration)
+      .then(validateProgram)
+      .then(check(and {
+        not(pinnedRuntimeConfigurationExact(state)),
+        state.programValidation
+          == ValidationBlockedDeploymentContract,
+        not(validationCanPass(state)),
+        not(deploymentIdentitiesAdmissible(state)),
+        safety,
+      }))
+      .then(restoreExplicitPinnedRuntimeConfiguration)
+      .then(validateProgram)
+      .then(compileDeploy)
+      .then(driftDeployedNormalizedRuntimeConfigRoot)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.deployedExecutableContentIdentity
+          == state.desiredProgramIdentity,
+        state.deployedNormalizedRuntimeConfigIdentity
+          != state.desiredNormalizedRuntimeConfigIdentity,
+        not(backendUsableForIdempotentReuse(state)),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason == InspectionBackendDrift,
+        safety,
+      }))
+
+  run backendUuidBlocksDeleteRecreateAbaDespiteExactContentTest =
+    init
+      .then(bootstrapBothTables)
+      .then(deleteRecreateDeployedBackendWithSameContentAndTags)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.deployedExecutableContentIdentity
+          == state.desiredProgramIdentity,
+        deployedRuntimeConfigurationExact(state),
+        state.deployedBackendPipelineUuid
+          != state.ledgerBackendPipelineUuid,
+        not(deployedBackendIdentityMatchesLedger(state)),
+        not(backendUsableForIdempotentReuse(state)),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason == InspectionBackendDrift,
+        safety,
+      }))
+
+  run backendCoreVersionBlocksMutateRestoreAbaDespiteExactContentTest =
+    init
+      .then(bootstrapBothTables)
+      .then(mutateRestoreDeployedBackendWithSameContentAndTags)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.deployedBackendPipelineUuid
+          == state.ledgerBackendPipelineUuid,
+        state.deployedBackendCoreVersion
+          != state.ledgerBackendCoreVersion,
+        not(deployedBackendIdentityMatchesLedger(state)),
+        not(backendUsableForIdempotentReuse(state)),
+        state.inspectionDisposition == InspectionDrift,
+        safety,
+      }))
+
+  run legacyLedgerWithoutUuidVersionCannotAuthorizeReuseTest =
+    init
+      .then(bootstrapBothTables)
+      .then(observeLegacyLedgerWithoutBackendIdentity)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.ledgerGeneration == 1,
+        not(state.ledgerBackendIdentityTrusted),
+        state.ledgerBackendPipelineUuid == 0,
+        state.ledgerBackendCoreVersion == 0,
+        not(backendUsableForIdempotentReuse(state)),
+        state.inspectionDisposition == InspectionDrift,
+        safety,
+      }))
+      .then(rejectIdempotentBackendDrift)
+      .then(check(and {
+        state.lastError == ControllerDrift,
+        state.deployed,
+        safety,
+      }))
+      .then(configureDeploymentGeneration(2, 2))
+      .then(acknowledgeGenerationResnapshot)
+      .then(validateProgram)
+      .then(check(and {
+        deploymentAdmitted(state),
+        not(durableLedgerBackendIdentityAdmissible(state)),
+        state.ledgerGeneration == 1,
+        not(state.ledgerLockHeld),
+        safety,
+      }))
+
+  run incompleteLiveExecutableObservationCannotAuthorizeBackendTest =
+    init
+      .then(bootstrapBothTables)
+      .then(observeIncompleteDeployedExecutableContent)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.deployedProgramIdentity
+          == state.desiredProgramIdentity,
+        not(state.deployedExecutableObservationAtomic),
+        not(backendUsableForIdempotentReuse(state)),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason == InspectionBackendDrift,
+        safety,
+      }))
+
+  run runtimeAndPlatformCompilerEnvironmentOverridesAreRejectedTest =
+    init
+      .then(admitVerifiedNativeCdc)
+      .then(observeRuntimeVersionEnvironmentOverride)
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation
+          == ValidationBlockedRuntimeOverride,
+        state.lastError == RuntimeOverrideRejected,
+        not(validationCanPass(state)),
+        not(state.deploymentEnabled),
+        safety,
+      }))
+      .then(clearRuntimeCompilerEnvironmentOverrides)
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation == ValidationPassed,
+        validationCanPass(state),
+        safety,
+      }))
+      .then(observePlatformCompilerEnvironmentOverride)
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation
+          == ValidationBlockedRuntimeOverride,
+        state.lastError == RuntimeOverrideRejected,
+        not(validationCanPass(state)),
+        safety,
+      }))
+
+  run orphanOwnershipInspectsAsCdcDriftTest =
+    init
+      .then(admitVerifiedNativeCdc)
+      .then(planNativePostgresPipeline)
+      .then(observeOrphanInspectionOwnership)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.ledgerGeneration == 0,
+        state.ledgerPostgresPhysicalIds == List(0),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason
+          == InspectionCdcOwnershipDrift,
+        safety,
+      }))
+
+  run missingOwnershipInspectsAsCdcDriftTest =
+    init
+      .then(bootstrapBothTables)
+      .then(planNativePostgresPipeline)
+      .then(observeMissingInspectionOwnership)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.ledgerGeneration == 1,
+        state.ledgerPostgresPhysicalIds == List(),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason
+          == InspectionCdcOwnershipDrift,
+        safety,
+      }))
+
+  run wrongPhysicalOwnershipInspectsAsCdcDriftTest =
+    init
+      .then(bootstrapBothTables)
+      .then(planNativePostgresPipeline)
+      .then(observeWrongPhysicalInspectionOwnership)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.ledgerPostgresPhysicalIds == List(1),
+        not(inspectionOwnershipExact(state)),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason
+          == InspectionCdcOwnershipDrift,
+        safety,
+      }))
+
+  run mismatchedOwnershipIdentityInspectsAsCdcDriftTest =
+    init
+      .then(bootstrapBothTables)
+      .then(planNativePostgresPipeline)
+      .then(observeMismatchedInspectionOwnershipIdentity)
+      .then(inspectDeployment)
+      .then(check(and {
+        not(state.ledgerOwnershipRowsConsistent),
+        not(inspectionOwnershipInternallyConsistent(state)),
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason
+          == InspectionCdcOwnershipDrift,
+        safety,
+      }))
+
+  run untrackedBackendInspectsAsDriftTest =
+    init
+      .then(admitVerifiedNativeCdc)
+      .then(planNativePostgresPipeline)
+      .then(beginLedgerAdmission)
+      .then(applyBackendUnderLedgerLock)
+      .then(failLedgerCommitAfterBackendSuccess)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.inspectionDisposition == InspectionDrift,
+        state.inspectionReason == InspectionBackendDrift,
+        state.deployed,
+        state.ledgerGeneration == 0,
+        not(state.deploymentEnabled),
+        safety,
+      }))
+
+  run lowerGenerationInspectsAsStaleTest =
+    init
+      .then(bootstrapBothTables)
+      .then(markFailed)
+      .then(configureDeploymentGeneration(2, 2))
+      .then(acknowledgeGenerationResnapshot)
+      .then(validateProgram)
+      .then(compileDeploy)
+      .then(finishProvisioning)
+      .then(markFailed)
+      .then(configureDeploymentGeneration(1, 1))
+      .then(validateProgram)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.inspectionDisposition == InspectionStale,
+        state.inspectionReason
+          == InspectionGenerationStale,
+        state.desiredGeneration == 1,
+        state.ledgerGeneration == 2,
+        safety,
+      }))
+
+  run sameGenerationDifferentManifestInspectsAsConflictTest =
+    init
+      .then(bootstrapBothTables)
+      .then(markFailed)
+      .then(configureDeploymentGeneration(1, 2))
+      .then(validateProgram)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(check(and {
+        state.inspectionDisposition == InspectionConflict,
+        state.inspectionReason
+          == InspectionGenerationConflict,
+        state.desiredGeneration == state.ledgerGeneration,
+        state.desiredManifestIdentity
+          != state.ledgerManifestIdentity,
+        safety,
+      }))
+
+  run staleInspectionCannotBypassApplyRevalidationTest =
+    init
+      .then(admitVerifiedNativeCdc)
+      .then(planNativePostgresPipeline)
+      .then(inspectDeployment)
+      .then(advanceInspectableState)
+      .then(beginLedgerAdmission)
+      .then(check(and {
+        state.inspectionObservedRevision == 0,
+        state.controlObservationRevision == 1,
+        state.inspectionDisposition == InspectionApply,
+        not(state.inspectionAuthoritative),
+        state.ledgerLockHeld,
+        state.preflightRevalidated,
+        state.applyRevalidationObservedRevision == 1,
+        state.applyRevalidationObservedRevision
+          != state.inspectionObservedRevision,
+        not(state.deployed),
+        state.ledgerGeneration == 0,
+        safety,
+      }))
+      .then(applyBackendUnderLedgerLock)
+      .then(commitGenerationLedger)
+      .then(check(and {
+        state.deployed,
+        state.deploymentEnabled,
+        state.ledgerGeneration == 1,
+        safety,
+      }))
+
+  // Readiness is a serving-state/control-plane signal, not a continuous source
+  // freshness proof. V1 needs an explicit periodic inspection or an
+  // independent freshness monitor to observe this out-of-band change.
+  run preparedDataReadDoesNotContinuouslyDetectLiveSourceDriftTest =
+    init
+      .then(deployControlGenerationOneStopped)
+      .then(acquireExclusiveMutationLease)
+      .then(revalidateControlRuntimeUnderExclusiveLease)
+      .then(acknowledgeControlStartResnapshot)
+      .then(startControlBackend)
+      .then(releaseExclusiveMutationLease)
+      .then(advanceInspectableState)
+      .then(acquireSharedReadLease)
+      .then(check(and {
+        state.controlBackendRunning,
+        state.controlObservationRevision == 1,
+        state.controlLiveValidationRevision == -1,
+        not(state.preflightRevalidated),
+        preparedReadAdmissible(state, 1),
+        preparedDataReadAdmissible(state, 1),
+        safety,
+      }))
+
+  run observerFailureCannotChangeOperationOutcomeTest =
+    init
+      .then(failObserverCallback)
+      .then(check(and {
+        state.observerFailureObserved,
+        not(state.observerChangedOperationOutcome),
+        state.status == NotFound,
+        not(state.deployed),
+        state.ledgerGeneration == 0,
+        state.pg == EMPTY_DATABASE,
+        state.engine == EMPTY_DATABASE,
+        state.lastError == NoError,
+        safety,
+      }))
+
+  run controllerCleanupFailureCannotMaskBodyErrorTest =
+    init
+      .then(raiseControllerBodyError)
+      .then(failControllerLifecycleCleanup)
+      .then(check(and {
+        state.controllerBodyErrorActive,
+        state.controllerCleanupErrorObserved,
+        state.controllerPrimaryBodyErrorPreserved,
+        state.controllerLifecycleErrorDetached,
+        not(state.controllerDriverDetailExposed),
+        safety,
+      }))
+
+  run uncertainAdvisoryProtocolInvalidatesSessionAndPreservesBodyTest =
+    init
+      .then(raiseControllerBodyError)
+      .then(failControllerAdvisoryAcquireOrRelease)
+      .then(check(and {
+        state.controllerAdvisoryStateUncertain,
+        state.controllerConnectionInvalidated,
+        state.controllerPrimaryBodyErrorPreserved,
+        state.controllerLifecycleErrorDetached,
+        not(state.controllerDriverDetailExposed),
+        safety,
+      }))
+
+  run knownTryLockContentionDoesNotInvalidateSessionTest =
+    init
+      .then(observeKnownControllerLockContention)
+      .then(check(and {
+        state.controllerKnownLockContention,
+        not(state.controllerAdvisoryStateUncertain),
+        not(state.controllerConnectionInvalidated),
+        state.controllerLifecycleErrorDetached,
+        not(state.controllerDriverDetailExposed),
         safety,
       }))
 
@@ -110,6 +1497,56 @@ module PgViewKitTests {
           CDC_RUNTIME,
           CdcVerified
         ),
+        safety,
+      }))
+
+  run omittedExpectedDigestAcceptsObservedDigestTest =
+    init
+      .then(bindRuntimeIdentity(STOCK_RUNTIME))
+      .then(observeRuntimeIdentity(
+        STOCK_RUNTIME_WITH_OBSERVED_DIGEST
+      ))
+      .then(check(and {
+        state.runtimeIdentity == STOCK_RUNTIME,
+        state.observedRuntimeIdentity
+          == STOCK_RUNTIME_WITH_OBSERVED_DIGEST,
+        not(state.runtimeIdentity.imageDigestPresent),
+        state.observedRuntimeIdentity.imageDigestPresent,
+        runtimeIdentityMatchesExpected(
+          state.runtimeIdentity,
+          state.observedRuntimeIdentity
+        ),
+        not(runtimeIdentityMatchesExpected(
+          CDC_RUNTIME,
+          STOCK_RUNTIME_WITH_OBSERVED_DIGEST
+        )),
+        not(runtimeIdentityMatchesExpected(
+          {
+            imageDigest: 324003,
+            ...CDC_RUNTIME
+          },
+          CDC_RUNTIME
+        )),
+        safety,
+      }))
+
+  run suppliedExpectedDigestMustMatchObservationTest =
+    init
+      .then(bindRuntimeIdentity(
+        CDC_RUNTIME_WRONG_DIGEST_EXPECTATION
+      ))
+      .then(observeRuntimeIdentity(CDC_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(validateProgram)
+      .then(check(and {
+        not(runtimeIdentityMatchesExpected(
+          state.runtimeIdentity,
+          state.observedRuntimeIdentity
+        )),
+        state.programValidation
+          == ValidationBlockedRuntimeIdentity,
+        state.lastError == RuntimeIdentityMismatch,
+        not(state.deploymentEnabled),
         safety,
       }))
 
@@ -240,6 +1677,23 @@ module PgViewKitTests {
         safety,
       }))
       .then(recordSessionIdentity(FactVerified))
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation
+          == ValidationBlockedPostgresPhysicalIdentity,
+        state.lastError
+          == PostgresPhysicalIdentityMismatch,
+        not(deploymentAdmitted(state)),
+        safety,
+      }))
+      .then(recordPostgresObservedIdentity(
+        CUSTOMERS,
+        POSTGRES_IDENTITY_A
+      ))
+      .then(recordPostgresObservedIdentity(
+        ORDERS,
+        POSTGRES_IDENTITY_A
+      ))
       .then(validateProgram)
       .then(check(and {
         state.programValidation
@@ -375,7 +1829,7 @@ module PgViewKitTests {
         state.programValidation == ValidationPassed,
         state.connectorStateStore == StoreSchemaPrepared,
         state.ledgerGeneration == 1,
-        state.ledgerManifestFingerprint == 1,
+        state.ledgerManifestIdentity == 1,
         state.ledgerRuntimeIdentity == CDC_RUNTIME,
         state.deployedRuntimeIdentity == CDC_RUNTIME,
         admittedDeployment(state),
@@ -497,7 +1951,7 @@ module PgViewKitTests {
         not(state.ledgerLockHeld),
         not(state.backendApplySucceeded),
         state.ledgerGeneration == 1,
-        state.ledgerManifestFingerprint == 1,
+        state.ledgerManifestIdentity == 1,
         state.deploymentEnabled,
         safety,
       }))
@@ -512,7 +1966,7 @@ module PgViewKitTests {
         state.ledgerGeneration == 1,
         state.deployed,
         state.status == Running,
-        state.deployedProgramHash == state.desiredProgramHash,
+        state.deployedProgramIdentity == state.desiredProgramIdentity,
         state.lastError == NoError,
         safety,
       }))
@@ -521,7 +1975,7 @@ module PgViewKitTests {
       .then(deleteProgram)
       .then(check(and {
         state.ledgerGeneration == 1,
-        state.ledgerManifestFingerprint == 1,
+        state.ledgerManifestIdentity == 1,
         state.ledgerRuntimeIdentity == CDC_RUNTIME,
         not(state.deployed),
         state.status == NotFound,
@@ -541,18 +1995,19 @@ module PgViewKitTests {
       .then(check(and {
         state.lastError == GenerationConflict,
         state.ledgerGeneration == 1,
-        state.ledgerManifestFingerprint == 1,
+        state.ledgerManifestIdentity == 1,
         not(state.deployed),
         safety,
       }))
       .then(configureDeploymentGeneration(2, 2))
+      .then(acknowledgeGenerationResnapshot)
       .then(validateProgram)
       .then(beginLedgerAdmission)
       .then(check(and {
         state.ledgerLockHeld,
         state.ledgerGeneration == 1,
         state.pendingLedgerGeneration == 2,
-        state.pendingLedgerManifestFingerprint == 2,
+        state.pendingLedgerManifestIdentity == 2,
         safety,
       }))
       .then(applyBackendUnderLedgerLock)
@@ -580,9 +2035,9 @@ module PgViewKitTests {
       .then(check(and {
         state.status == Provisioning,
         state.ledgerGeneration == 2,
-        state.ledgerManifestFingerprint == 2,
+        state.ledgerManifestIdentity == 2,
         state.deployedGeneration == 2,
-        state.deployedManifestFingerprint == 2,
+        state.deployedManifestIdentity == 2,
         state.deployedRuntimeIdentity == CDC_RUNTIME,
         safety,
       }))
@@ -593,7 +2048,7 @@ module PgViewKitTests {
       .then(check(and {
         state.lastError == GenerationConflict,
         state.ledgerGeneration == 2,
-        state.ledgerManifestFingerprint == 2,
+        state.ledgerManifestIdentity == 2,
         state.deployedGeneration == 2,
         not(state.deploymentEnabled),
         safety,
@@ -1006,6 +2461,19 @@ module PgViewKitTests {
         safety,
       }))
 
+  run pausedPipelineRejectsSubscriptionConstructionAndAdvanceTest =
+    init
+      .then(bootstrapBothTables)
+      .then(subscribe(0, Lossy, InternalService))
+      .then(pauseRuntime)
+      .then(check(and {
+        state.status == Paused,
+        state.subscriberActive.get(0),
+        not(subscriptionAdmissible(state)),
+        not(subscriptionAdvanceAdmissible(state)),
+        safety,
+      }))
+
   run lossySubscriberOverflowsWithoutBlockingTest =
     init
       .then(bootstrapBothTables)
@@ -1063,6 +2531,84 @@ module PgViewKitTests {
       .then(check(and {
         not(state.subscriberActive.get(0)),
         not(state.subscriberActive.get(1)),
+        safety,
+      }))
+
+  run oneGlobalUpstreamSenderRejectsCompetitorAndEofRequiresResyncTest =
+    init
+      .then(bootstrapBothTables)
+      .then(subscribe(0, Lossy, HttpSse))
+      .then(openUpstreamSender(0, 0))
+      .then(rejectConcurrentUpstreamSender)
+      .then(check(and {
+        state.upstreamSenderActive,
+        state.upstreamSenderOwner == 0,
+        state.upstreamConcurrentSenderRejected,
+        state.lastError == UpstreamSenderConflict,
+        safety,
+      }))
+      .then(terminateUpstreamUnexpectedly(CleanEof))
+      .then(check(and {
+        not(state.upstreamSenderActive),
+        state.upstreamTerminalEmitted,
+        state.upstreamTerminalKind == ResyncRequired,
+        state.upstreamTerminationCause == CleanEof,
+        not(state.upstreamTerminalLossless),
+        not(state.upstreamCompletedByLimit),
+        state.subscriberNeedsResync.get(0),
+        state.subscriberEnding.get(0),
+        state.subscriberQueues.get(0).head().kind
+          == ResyncRequired,
+        safety,
+      }))
+
+  run requestsTimeoutBecomesTerminalResyncInsteadOfStreamErrorTest =
+    init
+      .then(bootstrapBothTables)
+      .then(subscribe(0, Reliable, InternalService))
+      .then(openUpstreamSender(0, 0))
+      .then(receiveUpstreamDataBatch)
+      .then(terminateUpstreamUnexpectedly(RequestsTimeout))
+      .then(check(and {
+        state.upstreamTerminalEmitted,
+        state.upstreamTerminationCause == RequestsTimeout,
+        state.upstreamTerminalKind == ResyncRequired,
+        not(state.upstreamTerminalLossless),
+        state.subscriberNeedsResync.get(0),
+        state.subscriberQueues.get(0).head().kind
+          == ResyncRequired,
+        safety,
+      }))
+
+  run truncatedChunkBecomesTerminalResyncInsteadOfStreamErrorTest =
+    init
+      .then(bootstrapBothTables)
+      .then(subscribe(0, Reliable, InternalService))
+      .then(openUpstreamSender(0, 0))
+      .then(terminateUpstreamUnexpectedly(TruncatedChunk))
+      .then(check(and {
+        state.upstreamTerminalEmitted,
+        state.upstreamTerminationCause == TruncatedChunk,
+        state.upstreamTerminalKind == ResyncRequired,
+        not(state.upstreamTerminalLossless),
+        state.subscriberNeedsResync.get(0),
+        safety,
+      }))
+
+  run explicitMaxBatchesCompletionIsNormalWithoutResyncTest =
+    init
+      .then(bootstrapBothTables)
+      .then(subscribe(0, Reliable, InternalService))
+      .then(openUpstreamSender(0, 1))
+      .then(receiveUpstreamDataBatch)
+      .then(completeUpstreamAtExplicitBatchLimit)
+      .then(check(and {
+        not(state.upstreamSenderActive),
+        state.upstreamSenderMaxBatches == 1,
+        state.upstreamSenderBatches == 1,
+        state.upstreamCompletedByLimit,
+        not(state.upstreamTerminalEmitted),
+        not(state.subscriberNeedsResync.get(0)),
         safety,
       }))
 
@@ -1169,18 +2715,36 @@ module PgViewKitTests {
   run schemaDriftFailsClosedUntilRecompiledTest =
     init
       .then(bootstrapBothTables)
-      .then(changeSourceSchema)
+      .then(changeSourceSchema(
+        ContractRebuildResnapshot
+      ))
       .then(check(and {
         state.status == Failed,
         not(state.initialized),
         state.sourceSchemaVersion == 1,
         state.compiledSchemaVersion == 0,
+        state.desiredCompiledSchemaVersion == 0,
+        state.sourceContractChangePending,
+        state.sourceContractCompatibility
+          == ContractRebuildResnapshot,
+        state.destructiveResnapshotOutstanding,
         state.snapshotRequired.get(CUSTOMERS),
         state.snapshotRequired.get(ORDERS),
         state.lastError == SchemaMismatch,
         safety,
       }))
       .then(configureDeploymentGeneration(2, 2))
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation
+          == ValidationBlockedDeploymentContract,
+        not(deploymentAdmitted(state)),
+        state.desiredCompiledSchemaVersion == 0,
+        state.sourceSchemaVersion == 1,
+        safety,
+      }))
+      .then(acknowledgeGenerationResnapshot)
+      .then(recompileChangedSourceContract)
       .then(validateProgram)
       .then(compileDeploy)
       .then(finishProvisioning)
@@ -1196,7 +2760,46 @@ module PgViewKitTests {
           == state.sourceSchemaVersion,
         state.deployedGeneration == 2,
         state.ledgerGeneration == 2,
+        not(state.sourceContractChangePending),
+        not(state.destructiveResnapshotOutstanding),
         caughtUp,
+        safety,
+      }))
+
+  run additiveContractChangeStillNeedsNewerGenerationTest =
+    init
+      .then(bootstrapBothTables)
+      .then(changeSourceSchema(ContractRecompile))
+      .then(check(and {
+        state.status == Failed,
+        state.sourceContractChangePending,
+        state.sourceContractCompatibility
+          == ContractRecompile,
+        not(state.destructiveResnapshotOutstanding),
+        state.desiredCompiledSchemaVersion == 0,
+        state.sourceSchemaVersion == 1,
+        not(state.snapshotRequired.get(CUSTOMERS)),
+        not(state.snapshotRequired.get(ORDERS)),
+        safety,
+      }))
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation
+          == ValidationBlockedDeploymentContract,
+        not(deploymentAdmitted(state)),
+        safety,
+      }))
+      .then(configureDeploymentGeneration(2, 2))
+      .then(acknowledgeGenerationResnapshot)
+      .then(recompileChangedSourceContract)
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation == ValidationPassed,
+        state.desiredGeneration == 2,
+        state.sourceContractGenerationFloor == 1,
+        state.desiredCompiledSchemaVersion
+          == state.sourceSchemaVersion,
+        deploymentAdmitted(state),
         safety,
       }))
 

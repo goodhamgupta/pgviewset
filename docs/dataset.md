@@ -40,6 +40,101 @@ Tests never depend on a network connection. `tests/data/SOURCE.json` records the
 upstream URL, source hash, row counts, selected IDs, and output hash; the complete
 upstream license is stored in `tests/data/LICENSE.chinook`.
 
+## Full 0.2 differential catalogue
+
+Version `0.2.0a1` treats the complete 11-table, 198-row fixture as one
+application-level conformance dataset. Every table is reflected, registered as
+one native PostgreSQL CDC source, included in the source-contract fingerprint,
+and loaded before the initial snapshot:
+
+| View | Source relations | Required semantics and oracle |
+|---|---|---|
+| `customer_sales` | `Customer`, `Invoice`, `InvoiceLine` | left joins, per-customer line and unit counts plus exact-decimal revenue, including a newly inserted customer with no invoice |
+| `invoice_totals` | `Invoice`, `InvoiceLine` | declared invoice total versus recomputed line total and line count; exact-decimal equality oracle |
+| `track_catalog` | `Track`, `Album`, `Artist`, `Genre`, `MediaType` | five-table catalog filter/projection, decimal unit price, nullable composer/bytes, Unicode, and ordered row oracle |
+| `country_revenue` | `Invoice`, `InvoiceLine` | billing-country grouping with invoice count, line count, and exact-decimal revenue |
+| `genre_sales` | `Genre`, `Track`, `InvoiceLine` | grouped distinct-track and line/unit counts, exact-decimal revenue sum, and track-unit-price min/max/average |
+| `playlist_tracks` | `Playlist`, `PlaylistTrack`, `Track` | composite-key many-to-many join, duplicate-producing membership paths, ordered row oracle |
+| `customer_support` | `Customer`, `Employee`, `Invoice` | support-representative join with manager/hire-date fields, invoice count, declared revenue, nulls, empty strings, and Unicode |
+| `sales_statistics` | `InvoiceLine` | global line/invoice/distinct-track/unit counts plus exact-decimal unit-price min/max/average |
+| `employee_directory` | `Employee` | employee identity, title, nullable manager, birth/hire timestamps, state, country, email, and Unicode values |
+| `source_cardinality` | all 11 relations | `UNION ALL` one deterministic count per source, proving the complete baseline row cardinality but not column coverage |
+
+Generation one contains exactly these ten views. Generation two adds a real
+eleventh view:
+
+| View | Source relations | Required semantics and oracle |
+|---|---|---|
+| `album_track_summary` | `Album`, `Track` | left join with exactly one row per album: `album_id`, `album_title`, `track_count`, and `total_milliseconds`; albums without tracks remain with zero aggregates |
+
+Together the generation-one queries cover all eleven fixture relations and
+generation two exercises a genuine program/manifest change. They exercise primary,
+foreign, and composite keys; one-to-many and many-to-many joins; inner and left
+joins; filters/projections; `DISTINCT`; count/sum/min/max; exact decimals;
+timestamps; nullable and empty-string fields; and Unicode. Cross-runtime
+averages use a wider decimal accumulator followed by explicit `ROUND(..., 4)`
+and a fixed four-place result; relying on an implicit backend decimal scale is
+not portable enough for the oracle.
+
+The E2E acceptance contract is:
+
+1. reflect all eleven live tables and verify their secret-free compiled source
+   contracts before deployment;
+2. require an exact dedicated publication and successful strict preflight for
+   every source connector;
+3. snapshot all 198 rows and require every materialized view to equal its fresh
+   PostgreSQL oracle for several consecutive polls;
+4. perform committed insert/update/delete mutations spanning catalog,
+   customer/invoice, employee-support, and playlist membership paths; after
+   inserting track `99000`, set its composer to the deterministic 32 KiB
+   unchanged-TOAST probe, await oracle equality, update another column
+   (`genre_id`), and require the composer to remain byte-for-byte identical;
+5. prove rollback invisibility;
+6. pause, write, resume, and require all ten generation-one views to converge
+   again;
+7. exercise FastAPI deployment inspection, view discovery, and deterministic
+   keyset snapshot pages, then exercise the initial best-effort
+   resynchronization envelope directly through `PGViewService.subscribe()`;
+8. force-stop generation one, prove that
+   `start(resnapshot_acknowledged=True)` alone is refused while ETL state
+   remains, and keep the backend stopped;
+9. prepare generation two with the eleventh view, call
+   `generation_two.reset_for_resnapshot(prior=generation_one,
+   destructive_acknowledged=True)`, and verify all prior slots/rows and all
+   target identities are clean;
+10. pass the returned prior/target-bound token to both generation-two `apply()`
+    and `start(resnapshot_acknowledged=True, resnapshot_token=token)`, then
+    require all eleven view snapshots to converge and require
+    `album_track_summary` to contain one row per album;
+11. prove the still-running generation-one FastAPI service is rejected with HTTP
+    503 by the shared read/exclusive mutation generation fence, while the
+    generation-two service lists and serves `album_track_summary`;
+12. force-stop generation two, explicitly decommission it, verify ledger
+    generation two is tombstoned, verify physical ownership is empty, and prove
+    the same pipeline name cannot be recreated.
+
+The committed fixture and its published row counts are unchanged. Only the
+disposable live E2E copy widens `track.composer` from `VARCHAR(220)` to `TEXT`
+and sets `STORAGE EXTERNAL`. The probe concatenates 512 deterministic SHA-256
+hex digests, producing exactly 32,768 ASCII bytes. The test first proves that
+value converges, then changes `track.genre_id` without touching `composer` and
+requires both complete PostgreSQL-oracle equality and exact composer
+preservation. This is narrow evidence that the pinned connector reconstructs an
+unchanged external value from PostgreSQL's old-row image while every source
+still satisfies the mandatory `REPLICA IDENTITY FULL` preflight. It is not
+evidence for default/key-only replica identity; if that setting drifts, support
+is withdrawn and admission must fail closed.
+
+Intermediate cross-table prefixes may differ from PostgreSQL; the test records
+them diagnostically and claims success only at stable equality points. It does
+not invent a cursor-vector barrier, connector lag, or snapshot-progress fact.
+Both prepared generations use the same PostgreSQL advisory lock and global
+`deployment_ledger`/`cdc_source_ownership` tables, the same application-owned
+deployment-identity key, and the same independent cursor-signing key. Each key
+contains at least 32 bytes. The pipeline name is run-specific, but
+decommissioning it leaves a permanent name tombstone; database teardown removes
+the disposable control schema only after the tombstone assertions complete.
+
 ## Differential workload
 
 After runtime capability admission, the positive E2E suite compares Feldera's
@@ -55,7 +150,7 @@ schema before loading the fixture, preventing a subsequent run from resuming
 against stale PostgreSQL table OIDs. It requires a unique run-specific pipeline
 name, refuses to replace a pipeline that already has that name, and deletes only
 the name owned by the current test run during cleanup. After the reset and
-before any of its three connectors starts, the suite executes the reviewed
+before any of its eleven connectors starts, the suite executes the reviewed
 `generate_postgres_state_store_setup()` plan once as the exact connector login.
 That advisory-locked, idempotent plan creates only an empty `etl` schema and
 checks `USAGE, CREATE`; Feldera still runs all state-store migrations and still
@@ -96,29 +191,65 @@ JUnit XML, a deterministic CycloneDX 1.6 SBOM, and an in-toto attestation whose
 subject is the Podman OCI manifest digest and whose predicate binds and
 revalidates the JUnit and SBOM hashes; CI uploads those verified outputs.
 
-The current admitted positive E2E program uses three CDC sources
-(`customer`, `invoice`, and `invoice_line`) and two materialized views:
+The retained 2026-07-25 local runner completed in `216.38` seconds with one
+passing positive test, one expected profile skip, 685 deselections, and one
+third-party Starlette warning. JUnit records `tests=2`, `passed=1`,
+`skipped=1`, `failures=0`, `errors=0`, suite time `216.375` seconds, and
+SHA-256
+`244a9c03b372f1aae66624c8f3daac5f229599292c7acb19db70340c82ce0ac7`.
+`verify --require-passed` accepted the evidence for OCI manifest
+`sha256:129d28cd13159bdbd627177e9a6ff5a7cb0760dd8c4f321466577fd6c84bd6d3`;
+the CycloneDX SHA-256 is
+`873687bd84822aa4be783ce5571ecc175ec3b1d1c9e8518c5423d2dfd602fd12`
+and the attestation SHA-256 is
+`5b709c7fe26eb33f7900fb572060aef9f11a342282976f4db189f4601a37f071`.
+The auxiliary config digest is
+`sha256:2602eac16a8defdcf6c2f8c3a36fd2a6c2a58db3288dcbebafb984be1c4ed343`;
+the pipeline-manager binary SHA-256 is
+`967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
+This is local test-only evidence, not production admission.
 
-1. customer → invoice → invoice-line left joins with per-customer counts, units,
-   and exact-decimal revenue;
-2. invoice → invoice-line joins with declared-versus-computed totals and counts.
+The `0.2.0a1` admitted positive workload expands the former
+three-source/two-view smoke case to the complete source and query catalogue
+above. Generation one exercises ten views; generation two adds the real
+`album_track_summary` view. Its live mutation sequence covers initial equality,
+committed cross-table insert, updates that move group membership and aggregates,
+the deterministic 32 KiB unchanged-TOAST preservation check described above,
+delete/retraction, playlist-edge changes, rollback invisibility, writes while
+paused, pause/resume convergence, FastAPI deployment/list/snapshot reads, one
+direct best-effort service subscription, forced-stop restart refusal, a full
+connector reset, token-bound transition, old-generation read fencing, and
+explicit decommission. The
+mutation adds dimension, fact, and playlist-edge rows and performs group-moving
+updates, so the catalogue exercises incremental joins and aggregate
+retractions rather than baseline snapshots alone.
 
-Its live mutation sequence covers initial snapshot equality, an atomic
-invoice-plus-lines insert, cross-table update, delete/retraction, rollback
-invisibility, writes while paused, pause/resume convergence, and a terminal
-forced stop. Feldera Community 0.324 rejects graceful checkpointing stop with
-HTTP 501, and forced stop creates no checkpoint; the suite therefore never
-restarts that stopped pipeline or claims retained DBSP state. The broader
-Quint/unit/integration suite covers constraint failure, duplicate delivery,
-independent cursor ordering, snapshot/WAL handoff, WAL loss, uncertain resume,
-schema drift, and subscriber backpressure/overflow. Positive checkpointed
-stop/restart remains a future gate for an unmodified enterprise or otherwise
-supportable runtime. These lower-layer cases are not mislabeled as successful
-live Community scenarios while the stock runtime is blocked.
+That direct subscription requests `max_batches=1` but closes after its initial
+best-effort `resync_required` marker, so it does not exercise normal
+limit-completion or unexpected upstream EOF. Unit and Quint scenarios cover the
+one-upstream-sender operator rule, pre/post probes around an unfenced blocking
+read, stale-batch discard after concurrent mutation, finite SDK transport
+timeouts, requests-timeout/truncated-chunk normalization, explicit-limit
+completion, prepared-result post-verification in `RUNNING`/`PAUSED`,
+HMAC-authenticated reset-token tamper rejection, and terminal
+loss-of-continuity resynchronization.
 
-The remaining fixture relations retain artist/album/track, genre/media type, and
-playlist many-to-many structure for schema/loader coverage and future admitted
-conformance expansion.
+The live E2E does not open the FastAPI SSE or WebSocket routes; those adapters'
+resynchronization-first, best-effort behavior is covered by unit tests. It also
+does not attempt a PostgreSQL constraint violation. Constraint rejection is an
+executable Quint scenario, not empirical evidence from the live lane.
+
+Feldera Community 0.324 rejects graceful checkpointing stop with HTTP 501, and
+forced stop creates no checkpoint. The suite deliberately attempts a
+boolean-only restart and requires refusal because connector ETL state remains;
+it then performs a full destructive reset and starts only the new generation
+with the matching opaque token. This is a resnapshot, not checkpoint recovery.
+The broader Quint/unit/integration suite covers duplicate delivery, independent
+cursor ordering, snapshot/WAL handoff, WAL loss, uncertain resume, schema
+drift, stale inspection evidence, apply-time revalidation, physical ownership
+conflicts, partial reset retry, source-contract compatibility, and subscriber
+backpressure/overflow. Positive checkpointed stop/restart remains a future gate
+for an unmodified enterprise or otherwise supportable runtime.
 
 ## Regeneration
 
@@ -126,7 +257,7 @@ conformance expansion.
 curl -L \
   https://github.com/lerocha/chinook-database/releases/download/v1.4.5/ChinookData.json \
   -o /tmp/ChinookData.json
-python scripts/build_chinook_fixture.py /tmp/ChinookData.json
+uv run --locked python scripts/build_chinook_fixture.py /tmp/ChinookData.json
 ```
 
 The command fails before writing output if the upstream hash differs from the

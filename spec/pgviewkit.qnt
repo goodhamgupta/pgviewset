@@ -9,6 +9,23 @@ module PgViewKit {
   pure val GROUPS = Set(0, 1)
   pure val SUBSCRIBERS = Set(0, 1)
   pure val AMOUNTS = Set(1, 5, 10, 15, 20)
+  pure val PHYSICAL_PIPELINE_IDS = Set(0, 1)
+  pure val KEYED_IDENTITIES = Set(0, 1, 2, 3)
+  // Concrete Feldera-generated canonical UUIDv7 strings and core versions are
+  // interned as small positive integers. Zero means "no trusted identity". A
+  // core version is monotonic for one immutable UUID; changing the UUID models
+  // delete/recreate.
+  pure val FELDERA_PIPELINE_UUIDS = Set(0, 1, 2, 3)
+  pure val FELDERA_CORE_VERSIONS = Set(0, 1, 2, 3, 4, 5, 6)
+  // The pinned Feldera 0.324 RuntimeConfig schema is normalized locally.
+  // Identity one is the exact desired full root; identity two represents any
+  // extra, missing, or changed default leaf.
+  pure val NORMALIZED_RUNTIME_CONFIG_IDENTITIES = Set(0, 1, 2)
+  pure val PINNED_NORMALIZED_RUNTIME_CONFIG = 1
+  pure val MAX_SHARED_READ_LEASES = 2
+  // Zero means an unbounded upstream observation; one is the finite explicit
+  // max_batches case exercised by the model.
+  pure val UPSTREAM_BATCH_LIMITS = Set(0, 1)
 
   pure val NO_TABLE = -1
   pure val CUSTOMERS = 0
@@ -25,10 +42,10 @@ module PgViewKit {
   pure val MAX_SOURCE_QUEUE = 4
   pure val MAX_SUBSCRIBER_QUEUE = 2
   pure val GENERATIONS = Set(0, 1, 2, 3)
-  pure val MANIFEST_FINGERPRINTS = Set(0, 1, 2, 3)
-  // Program hashes are interned separately from manifest fingerprints even
-  // though deterministic scenarios reuse the same small integers.
-  pure val PROGRAM_HASHES = Set(0, 1, 2, 3)
+  pure val MANIFEST_IDENTITIES = Set(0, 1, 2, 3)
+  // These finite values intern domain-separated keyed identities. Raw compiler
+  // and manifest hashes never cross the modeled durable/backend boundary.
+  pure val PROGRAM_IDENTITIES = Set(0, 1, 2, 3)
   pure val QUERY_AFTER_KEYS = Set(-1, 0, 1)
 
   // Values are the exact normalized strings exposed by the Python lifecycle
@@ -68,6 +85,12 @@ module PgViewKit {
     | Heartbeat
     | End
 
+  type UpstreamTerminationCause =
+    | CleanEof
+    | RequestsTimeout
+    | TruncatedChunk
+    | SenderEviction
+
   // Feldera's public egress does not identify the last snapshot record. V1
   // therefore refuses to invent a true/false snapshot boundary marker.
   type SnapshotMarker =
@@ -79,6 +102,8 @@ module PgViewKit {
     | NativeCdcUnknown
     | NativeCdcAuthFailed
     | NativeCdcUnsupported
+    | RuntimeIdentityMismatch
+    | PostgresPhysicalIdentityMismatch
     | SessionIdentityMismatch
     | ReplicaIdentityNotFull
     | PublicationNotDedicated
@@ -88,6 +113,7 @@ module PgViewKit {
     | StateStoreMissing
     | StateStoreDdlDenied
     | GenerationConflict
+    | ResnapshotAcknowledgementRequired
     | DeploymentContractRejected
     | ControllerDrift
     | LedgerUpdateFailed
@@ -100,6 +126,9 @@ module PgViewKit {
     | BackendUnavailable
     | WalUnavailable
     | CursorUncertain
+    | RuntimeOverrideRejected
+    | HttpTimeoutInvalid
+    | UpstreamSenderConflict
 
   type NativeCdcCapability =
     | CdcVerified
@@ -111,6 +140,17 @@ module PgViewKit {
     | FactVerified
     | FactFailed
     | FactUnknown
+
+  // The concrete evidence carries unsigned PostgreSQL-width integers. This
+  // finite model keeps two positive tuples so equality/drift is executable
+  // without exposing real cluster or object identifiers.
+  type PostgresObservedIdentity = {
+    systemIdentifier: int,
+    timelineId: int,
+    databaseOid: int,
+    tableOid: int,
+    publicationOid: int,
+  }
 
   type ConnectorStateStore =
     | StoreReady
@@ -127,14 +167,59 @@ module PgViewKit {
     | AlphaAccepted
     | AlphaClosed
 
+  type InspectionDisposition =
+    | InspectionNotRun
+    | InspectionApply
+    | InspectionNoop
+    | InspectionBlocked
+    | InspectionDrift
+    | InspectionStale
+    | InspectionConflict
+
+  // The concrete report retains the full stable reason-code tuple. This finite
+  // abstraction records the primary reason class needed to check reconciliation.
+  type InspectionReason =
+    | InspectionNoReason
+    | InspectionApplyAbsent
+    | InspectionExactDeployment
+    | InspectionRuntimeBlocked
+    | InspectionSchemaBlocked
+    | InspectionPreflightBlocked
+    | InspectionBackendDrift
+    | InspectionCdcOwnershipDrift
+    | InspectionGenerationStale
+    | InspectionGenerationConflict
+
+  type SourceContractCompatibility =
+    | ContractIdentical
+    | ContractRecompile
+    | ContractRebuildResnapshot
+
+  type PhysicalOwner =
+    | PhysicalUnowned
+    | PhysicalOwnedByCurrent
+    | PhysicalOwnedByForeign
+
+  // Exact stopped backend identities needed by first-create and transition
+  // recovery. Target means the backend changed but the ledger may still be
+  // prior; Unrelated is never admissible.
+  type ControlBackendIdentity =
+    | ControlBackendMissing
+    | ControlBackendPrior
+    | ControlBackendTarget
+    | ControlBackendUnrelated
+
   // Validation is an observational, non-deploying phase. Blocked variants are
   // explicit so callers never mistake UNKNOWN for a transient success.
   type ProgramValidation =
     | ValidationNotRun
     | ValidationPassed
+    | ValidationBlockedResnapshotAcknowledgement
     | ValidationBlockedCdcUnknown
     | ValidationBlockedCdcAuthFailed
     | ValidationBlockedCdcUnsupported
+    | ValidationBlockedRuntimeIdentity
+    | ValidationBlockedPostgresPhysicalIdentity
     | ValidationBlockedDeploymentContract
     | ValidationBlockedSessionIdentity
     | ValidationBlockedReplicaIdentity
@@ -144,10 +229,11 @@ module PgViewKit {
     | ValidationBlockedStoreMissing
     | ValidationBlockedDdl
     | ValidationBlockedAlpha
+    | ValidationBlockedRuntimeOverride
 
   // Strings are interned as finite integers in the executable abstraction.
-  // Version, revision, build ID, and platform are mandatory. A digest is
-  // optional, but when present it participates in the immutable identity.
+  // Version, revision, build ID, and platform are mandatory. The expected
+  // digest is optional and participates only when the expectation supplies it.
   type RuntimeIdentity = {
     version: int,
     revision: int,
@@ -200,8 +286,9 @@ module PgViewKit {
 
   // 79 interns the shared 79b56b76... upstream revision; 64 interns
   // linux/arm64. Build IDs 324000 and 665201 distinguish the official stock
-  // executable from the PR-6652 test overlay. Only the overlay's digest is
-  // present here so the finite model also retains the API's digest-absent case.
+  // executable from the PR-6652 test overlay. The extra stock observation
+  // models a control plane that reports a digest when the manifest did not
+  // require one.
   pure val STOCK_RUNTIME: RuntimeIdentity = {
     version: 324,
     revision: 79,
@@ -220,8 +307,50 @@ module PgViewKit {
     imageDigest: 324001,
   }
 
+  pure val CDC_RUNTIME_WRONG_DIGEST_EXPECTATION: RuntimeIdentity = {
+    version: 324,
+    revision: 79,
+    buildId: 665201,
+    platform: 64,
+    imageDigestPresent: true,
+    imageDigest: 324003,
+  }
+
+  pure val STOCK_RUNTIME_WITH_OBSERVED_DIGEST: RuntimeIdentity = {
+    version: 324,
+    revision: 79,
+    buildId: 324000,
+    platform: 64,
+    imageDigestPresent: true,
+    imageDigest: 324002,
+  }
+
   pure val RUNTIME_IDENTITIES =
-    Set(STOCK_RUNTIME, CDC_RUNTIME)
+    Set(
+      STOCK_RUNTIME,
+      STOCK_RUNTIME_WITH_OBSERVED_DIGEST,
+      CDC_RUNTIME,
+      CDC_RUNTIME_WRONG_DIGEST_EXPECTATION
+    )
+
+  pure val POSTGRES_IDENTITY_A: PostgresObservedIdentity = {
+    systemIdentifier: 1,
+    timelineId: 1,
+    databaseOid: 1,
+    tableOid: 1,
+    publicationOid: 1,
+  }
+
+  pure val POSTGRES_IDENTITY_B: PostgresObservedIdentity = {
+    systemIdentifier: 2,
+    timelineId: 2,
+    databaseOid: 2,
+    tableOid: 2,
+    publicationOid: 2,
+  }
+
+  pure val INITIAL_POSTGRES_IDENTITIES =
+    TABLES.mapBy(_ => POSTGRES_IDENTITY_A)
 
   pure val EMPTY_DATABASE: Database = {
     customerPresent: CUSTOMER_IDS.mapBy(_ => false),
@@ -457,11 +586,17 @@ module PgViewKit {
     deleted: bool,
     sourceSchemaVersion: int,
     compiledSchemaVersion: int,
+    desiredCompiledSchemaVersion: int,
+    sourceContractCompatibility: SourceContractCompatibility,
+    sourceContractChangePending: bool,
+    sourceContractGenerationFloor: int,
+    destructiveResnapshotOutstanding: bool,
     structuredRelationProvenance: bool,
     exactSourceConnectorContract: bool,
 
     runtimeIdentityBound: bool,
     runtimeIdentity: RuntimeIdentity,
+    observedRuntimeIdentity: RuntimeIdentity,
     nativeCdcCapability: NativeCdcCapability,
     connectorStateStore: ConnectorStateStore,
     connectorDdlPrivilege: DdlPrivilege,
@@ -472,24 +607,158 @@ module PgViewKit {
     validatedRuntimeIdentity: RuntimeIdentity,
     validatedSchemaVersion: int,
     desiredGeneration: int,
-    desiredManifestFingerprint: int,
-    desiredProgramHash: int,
+    desiredManifestIdentity: int,
+    desiredProgramIdentity: int,
+    desiredNormalizedRuntimeConfigIdentity: int,
+    submittedNormalizedRuntimeConfigIdentity: int,
+    runtimeConfigDerivedLocally: bool,
+    runtimeConfigSubmittedExplicitly: bool,
+    generationResnapshotRequired: bool,
+    generationResnapshotAcknowledged: bool,
+    startResnapshotAcknowledged: bool,
     validatedGeneration: int,
-    validatedManifestFingerprint: int,
+    validatedManifestIdentity: int,
     ledgerGeneration: int,
-    ledgerManifestFingerprint: int,
+    ledgerManifestIdentity: int,
     ledgerRuntimeIdentity: RuntimeIdentity,
+    desiredPostgresPhysicalIds: List[int],
+    ledgerPostgresPhysicalIds: List[int],
+    ledgerOwnershipRowsConsistent: bool,
     ledgerLockHeld: bool,
     pendingLedgerGeneration: int,
-    pendingLedgerManifestFingerprint: int,
-    pendingProgramHash: int,
+    pendingLedgerManifestIdentity: int,
+    pendingProgramIdentity: int,
+    pendingBackendPipelineUuid: int,
+    pendingBackendCoreVersion: int,
+    pendingBackendResponseCausal: bool,
     backendApplySucceeded: bool,
     deployedGeneration: int,
-    deployedManifestFingerprint: int,
-    deployedProgramHash: int,
+    deployedManifestIdentity: int,
+    deployedProgramIdentity: int,
+    // The identity tag above is replayable metadata. These fields abstract one
+    // selector=all observation of SQL, Rust UDF, UDF TOML, program config, and
+    // runtime config.
+    deployedExecutableContentIdentity: int,
+    deployedExecutableObservationAtomic: bool,
+    deployedNormalizedRuntimeConfigIdentity: int,
+    deployedBackendPipelineUuid: int,
+    deployedBackendCoreVersion: int,
     deployedRuntimeIdentity: RuntimeIdentity,
+    ledgerBackendPipelineUuid: int,
+    ledgerBackendCoreVersion: int,
+    ledgerBackendIdentityTrusted: bool,
+    runtimeVersionOverridePresent: bool,
+    platformCompilerOverridePresent: bool,
+
+    // vNext controller refinement: all identities below are domain-separated
+    // HMAC values, never the raw compiled-program or manifest hashes.
+    deploymentIdentityKeyShared: bool,
+    keyedIdentitiesAuthenticated: bool,
+    rawCompilerHashPersisted: bool,
+    controlDurableGeneration: int,
+    controlDurableManifestIdentity: int,
+    controlPriorProgramIdentity: int,
+    controlDurableBackendPipelineUuid: int,
+    controlDurableBackendCoreVersion: int,
+    controlDurableBackendIdentityTrusted: bool,
+    controlTargetGeneration: int,
+    controlTargetManifestIdentity: int,
+    controlTargetProgramIdentity: int,
+    controlBackendIdentity: ControlBackendIdentity,
+    controlBackendExecutableContentIdentity: int,
+    controlBackendExecutableObservationAtomic: bool,
+    controlBackendNormalizedRuntimeConfigIdentity: int,
+    controlBackendPipelineUuid: int,
+    controlBackendCoreVersion: int,
+    controlCausalPipelineUuid: int,
+    controlCausalCoreVersion: int,
+    controlDeployResponseCausal: bool,
+    controlDesiredBodyCausallyReasserted: bool,
+    controlBackendRunning: bool,
+    controlBackendPaused: bool,
+    controlStartPausedRequested: bool,
+    controlStartMutationIssued: bool,
+    controlStartResponseUncertain: bool,
+    controlStartRetryRecovered: bool,
+    physicalOwner: int -> PhysicalOwner,
+    controlPriorPhysicalIds: Set[int],
+    controlTargetPhysicalIds: Set[int],
+    connectorSlotsPresent: int -> bool,
+    connectorRowsPresent: int -> bool,
+    resetDestructiveAcknowledged: bool,
+    controlStartAcknowledged: bool,
+    decommissionDestructiveAcknowledged: bool,
+    verifiedResetCompleted: bool,
+    resetMayBePartial: bool,
+    resnapshotTokenPresent: bool,
+    resnapshotTokenAuthenticationValid: bool,
+    tokenPriorProgramRevalidated: bool,
+    tokenPriorGeneration: int,
+    tokenPriorManifestIdentity: int,
+    tokenPriorProgramIdentity: int,
+    tokenPriorCompiledProgramIdentity: int,
+    tokenPriorPhysicalIds: Set[int],
+    tokenTargetGeneration: int,
+    tokenTargetManifestIdentity: int,
+    tokenTargetProgramIdentity: int,
+    tokenTargetPhysicalIds: Set[int],
+    pipelineNameTombstoned: bool,
+    sharedReadLeases: int,
+    exclusiveMutationLease: bool,
+    controlLiveValidationRevision: int,
+    lastPreparedReadGeneration: int,
+    lastPreparedReadAdmitted: bool,
+    sharedLockLedgerSameConnectable: bool,
+    lastPreparedReadUsedLockSession: bool,
+    httpReadTimeoutFinitePositive: bool,
+    httpConnectTimeoutFinitePositive: bool,
+    subscriptionReadInFlight: bool,
+    subscriptionReadOwnsSharedLease: bool,
+    subscriptionReadExpectedGeneration: int,
+    subscriptionReadPreProbeExact: bool,
+    subscriptionReadBatchBuffered: bool,
+    subscriptionReadPostProbeExact: bool,
+    subscriptionReadBatchDelivered: bool,
+    subscriptionReadBatchDiscarded: bool,
+    preparedDataCallbackExpectedGeneration: int,
+    preparedDataCallbackResultBuffered: bool,
+    preparedDataCallbackPostProbeExact: bool,
+    preparedDataCallbackResultDelivered: bool,
+    preparedDataCallbackResultDiscarded: bool,
+    pendingTargetBackendObservedBeforeReassert: bool,
+    decommissionCommitOutcomeUncertain: bool,
+    decommissionRetryObservedCommittedTombstone: bool,
+
+    controlObservationRevision: int,
+    ledgerOwnershipTableId: int,
+    inspectionReaderOwnershipTableId: int,
+    planCompleted: bool,
+    planObservedRevision: int,
+    planMutationFree: bool,
+    planExecutedSetupDdl: bool,
+    planResnapshotBlocked: bool,
+    inspectionCompleted: bool,
+    inspectionDisposition: InspectionDisposition,
+    inspectionReason: InspectionReason,
+    inspectionObservedRevision: int,
+    inspectionMutationFree: bool,
+    inspectionAuthoritative: bool,
+    applyRevalidationObservedRevision: int,
+    observerFailureObserved: bool,
+    observerChangedOperationOutcome: bool,
+    controllerBodyErrorActive: bool,
+    controllerCleanupErrorObserved: bool,
+    controllerPrimaryBodyErrorPreserved: bool,
+    controllerLifecycleErrorDetached: bool,
+    controllerDriverDetailExposed: bool,
+    controllerAdvisoryStateUncertain: bool,
+    controllerConnectionInvalidated: bool,
+    controllerKnownLockContention: bool,
 
     sessionIdentity: PreflightFact,
+    postgresIdentityObservable: int -> bool,
+    manifestPostgresIdentity: int -> PostgresObservedIdentity,
+    observedPostgresIdentity: int -> PostgresObservedIdentity,
     replicaIdentityFull: int -> PreflightFact,
     dedicatedPublication: int -> PreflightFact,
     truncateGuardInstalled: int -> bool,
@@ -530,6 +799,18 @@ module PgViewKit {
     subscriberNeedsResync: int -> bool,
     subscriberCursor: int -> int,
     subscriberQueues: int -> List[StreamEnvelope],
+    // One modeled pipeline/view has exactly one upstream HTTP sender.
+    // Public subscriber fan-out remains separate from this global lease.
+    upstreamSenderActive: bool,
+    upstreamSenderOwner: int,
+    upstreamSenderMaxBatches: int,
+    upstreamSenderBatches: int,
+    upstreamTerminalEmitted: bool,
+    upstreamTerminalKind: StreamKind,
+    upstreamTerminalLossless: bool,
+    upstreamTerminationCause: UpstreamTerminationCause,
+    upstreamCompletedByLimit: bool,
+    upstreamConcurrentSenderRejected: bool,
 
     queryOK: int -> bool,
     queryCustomerCursor: int -> int,
@@ -557,11 +838,17 @@ module PgViewKit {
     deleted: false,
     sourceSchemaVersion: 0,
     compiledSchemaVersion: 0,
+    desiredCompiledSchemaVersion: 0,
+    sourceContractCompatibility: ContractIdentical,
+    sourceContractChangePending: false,
+    sourceContractGenerationFloor: 0,
+    destructiveResnapshotOutstanding: false,
     structuredRelationProvenance: true,
     exactSourceConnectorContract: true,
 
     runtimeIdentityBound: false,
     runtimeIdentity: STOCK_RUNTIME,
+    observedRuntimeIdentity: STOCK_RUNTIME,
     nativeCdcCapability: CdcUnknown,
     connectorStateStore: StoreUnknown,
     connectorDdlPrivilege: DdlUnknown,
@@ -572,24 +859,158 @@ module PgViewKit {
     validatedRuntimeIdentity: STOCK_RUNTIME,
     validatedSchemaVersion: -1,
     desiredGeneration: 1,
-    desiredManifestFingerprint: 1,
-    desiredProgramHash: 1,
+    desiredManifestIdentity: 1,
+    desiredProgramIdentity: 1,
+    desiredNormalizedRuntimeConfigIdentity:
+      PINNED_NORMALIZED_RUNTIME_CONFIG,
+    submittedNormalizedRuntimeConfigIdentity:
+      PINNED_NORMALIZED_RUNTIME_CONFIG,
+    runtimeConfigDerivedLocally: true,
+    runtimeConfigSubmittedExplicitly: true,
+    generationResnapshotRequired: false,
+    generationResnapshotAcknowledged: false,
+    startResnapshotAcknowledged: false,
     validatedGeneration: 0,
-    validatedManifestFingerprint: 0,
+    validatedManifestIdentity: 0,
     ledgerGeneration: 0,
-    ledgerManifestFingerprint: 0,
+    ledgerManifestIdentity: 0,
     ledgerRuntimeIdentity: STOCK_RUNTIME,
+    desiredPostgresPhysicalIds: List(0),
+    ledgerPostgresPhysicalIds: List(),
+    ledgerOwnershipRowsConsistent: true,
     ledgerLockHeld: false,
     pendingLedgerGeneration: 0,
-    pendingLedgerManifestFingerprint: 0,
-    pendingProgramHash: 0,
+    pendingLedgerManifestIdentity: 0,
+    pendingProgramIdentity: 0,
+    pendingBackendPipelineUuid: 0,
+    pendingBackendCoreVersion: 0,
+    pendingBackendResponseCausal: false,
     backendApplySucceeded: false,
     deployedGeneration: 0,
-    deployedManifestFingerprint: 0,
-    deployedProgramHash: 0,
+    deployedManifestIdentity: 0,
+    deployedProgramIdentity: 0,
+    deployedExecutableContentIdentity: 0,
+    deployedExecutableObservationAtomic: false,
+    deployedNormalizedRuntimeConfigIdentity: 0,
+    deployedBackendPipelineUuid: 0,
+    deployedBackendCoreVersion: 0,
     deployedRuntimeIdentity: STOCK_RUNTIME,
+    ledgerBackendPipelineUuid: 0,
+    ledgerBackendCoreVersion: 0,
+    ledgerBackendIdentityTrusted: false,
+    runtimeVersionOverridePresent: false,
+    platformCompilerOverridePresent: false,
+
+    deploymentIdentityKeyShared: true,
+    keyedIdentitiesAuthenticated: true,
+    rawCompilerHashPersisted: false,
+    controlDurableGeneration: 0,
+    controlDurableManifestIdentity: 0,
+    controlPriorProgramIdentity: 0,
+    controlDurableBackendPipelineUuid: 0,
+    controlDurableBackendCoreVersion: 0,
+    controlDurableBackendIdentityTrusted: false,
+    controlTargetGeneration: 1,
+    controlTargetManifestIdentity: 1,
+    controlTargetProgramIdentity: 1,
+    controlBackendIdentity: ControlBackendMissing,
+    controlBackendExecutableContentIdentity: 0,
+    controlBackendExecutableObservationAtomic: false,
+    controlBackendNormalizedRuntimeConfigIdentity: 0,
+    controlBackendPipelineUuid: 0,
+    controlBackendCoreVersion: 0,
+    controlCausalPipelineUuid: 0,
+    controlCausalCoreVersion: 0,
+    controlDeployResponseCausal: false,
+    controlDesiredBodyCausallyReasserted: false,
+    controlBackendRunning: false,
+    controlBackendPaused: false,
+    controlStartPausedRequested: false,
+    controlStartMutationIssued: false,
+    controlStartResponseUncertain: false,
+    controlStartRetryRecovered: false,
+    physicalOwner:
+      PHYSICAL_PIPELINE_IDS.mapBy(_ => PhysicalUnowned),
+    controlPriorPhysicalIds: Set(),
+    controlTargetPhysicalIds: Set(0),
+    connectorSlotsPresent:
+      PHYSICAL_PIPELINE_IDS.mapBy(_ => false),
+    connectorRowsPresent:
+      PHYSICAL_PIPELINE_IDS.mapBy(_ => false),
+    resetDestructiveAcknowledged: false,
+    controlStartAcknowledged: false,
+    decommissionDestructiveAcknowledged: false,
+    verifiedResetCompleted: false,
+    resetMayBePartial: false,
+    resnapshotTokenPresent: false,
+    resnapshotTokenAuthenticationValid: false,
+    tokenPriorProgramRevalidated: false,
+    tokenPriorGeneration: 0,
+    tokenPriorManifestIdentity: 0,
+    tokenPriorProgramIdentity: 0,
+    tokenPriorCompiledProgramIdentity: 0,
+    tokenPriorPhysicalIds: Set(),
+    tokenTargetGeneration: 0,
+    tokenTargetManifestIdentity: 0,
+    tokenTargetProgramIdentity: 0,
+    tokenTargetPhysicalIds: Set(),
+    pipelineNameTombstoned: false,
+    sharedReadLeases: 0,
+    exclusiveMutationLease: false,
+    controlLiveValidationRevision: -1,
+    lastPreparedReadGeneration: 0,
+    lastPreparedReadAdmitted: false,
+    sharedLockLedgerSameConnectable: true,
+    lastPreparedReadUsedLockSession: false,
+    httpReadTimeoutFinitePositive: true,
+    httpConnectTimeoutFinitePositive: true,
+    subscriptionReadInFlight: false,
+    subscriptionReadOwnsSharedLease: false,
+    subscriptionReadExpectedGeneration: 0,
+    subscriptionReadPreProbeExact: false,
+    subscriptionReadBatchBuffered: false,
+    subscriptionReadPostProbeExact: false,
+    subscriptionReadBatchDelivered: false,
+    subscriptionReadBatchDiscarded: false,
+    preparedDataCallbackExpectedGeneration: 0,
+    preparedDataCallbackResultBuffered: false,
+    preparedDataCallbackPostProbeExact: false,
+    preparedDataCallbackResultDelivered: false,
+    preparedDataCallbackResultDiscarded: false,
+    pendingTargetBackendObservedBeforeReassert: false,
+    decommissionCommitOutcomeUncertain: false,
+    decommissionRetryObservedCommittedTombstone: false,
+
+    controlObservationRevision: 0,
+    ledgerOwnershipTableId: 0,
+    inspectionReaderOwnershipTableId: 0,
+    planCompleted: false,
+    planObservedRevision: -1,
+    planMutationFree: true,
+    planExecutedSetupDdl: false,
+    planResnapshotBlocked: false,
+    inspectionCompleted: false,
+    inspectionDisposition: InspectionNotRun,
+    inspectionReason: InspectionNoReason,
+    inspectionObservedRevision: -1,
+    inspectionMutationFree: true,
+    inspectionAuthoritative: false,
+    applyRevalidationObservedRevision: -1,
+    observerFailureObserved: false,
+    observerChangedOperationOutcome: false,
+    controllerBodyErrorActive: false,
+    controllerCleanupErrorObserved: false,
+    controllerPrimaryBodyErrorPreserved: true,
+    controllerLifecycleErrorDetached: true,
+    controllerDriverDetailExposed: false,
+    controllerAdvisoryStateUncertain: false,
+    controllerConnectionInvalidated: false,
+    controllerKnownLockContention: false,
 
     sessionIdentity: FactUnknown,
+    postgresIdentityObservable: TABLES.mapBy(_ => true),
+    manifestPostgresIdentity: INITIAL_POSTGRES_IDENTITIES,
+    observedPostgresIdentity: INITIAL_POSTGRES_IDENTITIES,
     replicaIdentityFull: TABLES.mapBy(_ => FactUnknown),
     dedicatedPublication: TABLES.mapBy(_ => FactUnknown),
     truncateGuardInstalled: TABLES.mapBy(_ => false),
@@ -631,6 +1052,16 @@ module PgViewKit {
     subscriberNeedsResync: SUBSCRIBERS.mapBy(_ => false),
     subscriberCursor: SUBSCRIBERS.mapBy(_ => -1),
     subscriberQueues: EMPTY_SUBSCRIBER_QUEUES,
+    upstreamSenderActive: false,
+    upstreamSenderOwner: -1,
+    upstreamSenderMaxBatches: 0,
+    upstreamSenderBatches: 0,
+    upstreamTerminalEmitted: false,
+    upstreamTerminalKind: End,
+    upstreamTerminalLossless: false,
+    upstreamTerminationCause: CleanEof,
+    upstreamCompletedByLimit: false,
+    upstreamConcurrentSenderRejected: false,
 
     queryOK: CLIENTS.mapBy(_ => false),
     queryCustomerCursor: CLIENTS.mapBy(_ => -1),
@@ -654,12 +1085,36 @@ module PgViewKit {
           or identity.imageDigest == 0
       )
 
+  // Required fields always compare exactly. Digest comparison is conditional
+  // on the manifest expectation, not on whether the runtime observed one.
+  pure def runtimeIdentityMatchesExpected(expected, observed) = and {
+    expected.version == observed.version,
+    expected.revision == observed.revision,
+    expected.buildId == observed.buildId,
+    expected.platform == observed.platform,
+    not(expected.imageDigestPresent)
+      or and {
+        observed.imageDigestPresent,
+        expected.imageDigest == observed.imageDigest,
+      },
+  }
+
   // The pinned official executable is the mandatory negative target. Only the
   // distinctly identified one-patch overlay may produce a verified positive
   // observation in this finite alpha-conformance model.
   pure def pinnedCapabilityObservationOK(identity, capability) =
     (capability == CdcVerified)
       .implies(identity == CDC_RUNTIME)
+
+  pure def deploymentEnvironmentOverridesAbsent(s) = and {
+    not(s.runtimeVersionOverridePresent),
+    not(s.platformCompilerOverridePresent),
+  }
+
+  pure def felderaHttpTimeoutsAdmissible(s) = and {
+    s.httpReadTimeoutFinitePositive,
+    s.httpConnectTimeoutFinitePositive,
+  }
 
   pure def stateStoreAdmissible(s) = and {
     or {
@@ -668,6 +1123,375 @@ module PgViewKit {
       s.connectorStateStore == StoreMissing,
     },
     s.connectorDdlPrivilege == DdlGranted,
+  }
+
+  pure def deploymentIdentitiesAdmissible(s) = and {
+    s.deploymentIdentityKeyShared,
+    s.keyedIdentitiesAuthenticated,
+    not(s.rawCompilerHashPersisted),
+    deploymentEnvironmentOverridesAbsent(s),
+    pinnedRuntimeConfigurationExact(s),
+    s.controlTargetManifestIdentity.in(KEYED_IDENTITIES),
+    s.controlTargetManifestIdentity > 0,
+    s.controlTargetProgramIdentity.in(KEYED_IDENTITIES),
+    s.controlTargetProgramIdentity > 0,
+  }
+
+  // PgViewKit derives the complete pinned 0.324 RuntimeConfig object locally,
+  // submits that object explicitly, and compares the observed root by exact
+  // equality. There is no server-default wildcard: an extra, missing, or
+  // changed default is a different identity.
+  pure def pinnedRuntimeConfigurationExact(s) = and {
+    s.runtimeConfigDerivedLocally,
+    s.runtimeConfigSubmittedExplicitly,
+    s.desiredNormalizedRuntimeConfigIdentity
+      == PINNED_NORMALIZED_RUNTIME_CONFIG,
+    s.submittedNormalizedRuntimeConfigIdentity
+      == s.desiredNormalizedRuntimeConfigIdentity,
+  }
+
+  pure def deployedRuntimeConfigurationExact(s) = and {
+    pinnedRuntimeConfigurationExact(s),
+    s.deployedNormalizedRuntimeConfigIdentity
+      == s.desiredNormalizedRuntimeConfigIdentity,
+  }
+
+  pure def durableBackendIdentityPresent(s) = and {
+    s.ledgerBackendIdentityTrusted,
+    s.ledgerBackendPipelineUuid > 0,
+    s.ledgerBackendCoreVersion > 0,
+  }
+
+  pure def deployedBackendIdentityMatchesLedger(s) = and {
+    durableBackendIdentityPresent(s),
+    s.deployedBackendPipelineUuid
+      == s.ledgerBackendPipelineUuid,
+    s.deployedBackendCoreVersion
+      == s.ledgerBackendCoreVersion,
+  }
+
+  // A pre-amendment row has no identity authority. It cannot be upgraded in
+  // place by asking for a higher generation; only an explicit out-of-band
+  // maintenance migration/reset can establish a fresh trusted admission.
+  pure def durableLedgerBackendIdentityAdmissible(s) =
+    s.ledgerGeneration == 0
+      or durableBackendIdentityPresent(s)
+
+  pure def controlDurableBackendIdentityPresent(s) = and {
+    s.controlDurableBackendIdentityTrusted,
+    s.controlDurableBackendPipelineUuid > 0,
+    s.controlDurableBackendCoreVersion > 0,
+  }
+
+  pure def controlBackendIdentityMatchesDurable(s) = and {
+    controlDurableBackendIdentityPresent(s),
+    s.controlBackendPipelineUuid
+      == s.controlDurableBackendPipelineUuid,
+    s.controlBackendCoreVersion
+      == s.controlDurableBackendCoreVersion,
+  }
+
+  pure def controlBackendIdentityMatchesCausalTarget(s) = and {
+    s.controlDeployResponseCausal,
+    s.controlDesiredBodyCausallyReasserted,
+    s.controlCausalPipelineUuid > 0,
+    s.controlCausalCoreVersion > 0,
+    s.controlBackendPipelineUuid == s.controlCausalPipelineUuid,
+    s.controlBackendCoreVersion == s.controlCausalCoreVersion,
+  }
+
+  pure def controlBackendAtRequestedStartState(s) =
+    if (s.controlStartPausedRequested)
+      s.controlBackendPaused
+    else
+      s.controlBackendRunning
+
+  pure def controlBackendContentMatchesClassifiedIdentity(s) =
+    match s.controlBackendIdentity {
+      | ControlBackendMissing =>
+          and {
+            s.controlBackendExecutableContentIdentity == 0,
+            not(s.controlBackendExecutableObservationAtomic),
+            s.controlBackendNormalizedRuntimeConfigIdentity == 0,
+            s.controlBackendPipelineUuid == 0,
+            s.controlBackendCoreVersion == 0,
+          }
+      | ControlBackendPrior =>
+          and {
+            s.controlBackendExecutableObservationAtomic,
+            s.controlBackendExecutableContentIdentity
+              == s.controlPriorProgramIdentity,
+            s.controlBackendNormalizedRuntimeConfigIdentity
+              == s.desiredNormalizedRuntimeConfigIdentity,
+          }
+      | ControlBackendTarget =>
+          and {
+            s.controlBackendExecutableObservationAtomic,
+            s.controlBackendExecutableContentIdentity
+              == s.controlTargetProgramIdentity,
+            s.controlBackendNormalizedRuntimeConfigIdentity
+              == s.desiredNormalizedRuntimeConfigIdentity,
+          }
+      | ControlBackendUnrelated => false
+    }
+
+  // Content and tags do not defeat ABA. Every fence over a durable admission
+  // additionally compares the immutable UUID and exact core version. A pending
+  // target can authorize ledger commit only from the direct response to the
+  // exact PUT issued by this attempt.
+  pure def controlBackendExecutableMatchesClassifiedIdentity(s) = and {
+    controlBackendContentMatchesClassifiedIdentity(s),
+    match s.controlBackendIdentity {
+      | ControlBackendMissing => true
+      | ControlBackendPrior =>
+          controlBackendIdentityMatchesDurable(s)
+      | ControlBackendTarget =>
+          controlBackendIdentityMatchesCausalTarget(s)
+      | ControlBackendUnrelated => false
+    },
+  }
+
+  // Apply is allowed to observe an exact stopped pending target after an
+  // uncertain earlier attempt, but that observation is never commit authority.
+  // deployControlTargetBackend must reassert the complete desired body and
+  // replace these observed values with a fresh causal response.
+  pure def controlBackendEligibleForCausalReassert(s) = and {
+    controlBackendContentMatchesClassifiedIdentity(s),
+    match s.controlBackendIdentity {
+      | ControlBackendMissing => true
+      | ControlBackendPrior =>
+          controlBackendIdentityMatchesDurable(s)
+      | ControlBackendTarget =>
+          and {
+            s.controlBackendPipelineUuid > 0,
+            s.controlBackendCoreVersion > 0,
+          }
+      | ControlBackendUnrelated => false
+    },
+  }
+
+  pure def physicalIdsClean(s, ids) =
+    ids.forall(pipelineId => and {
+      pipelineId.in(PHYSICAL_PIPELINE_IDS),
+      not(s.connectorSlotsPresent.get(pipelineId)),
+      not(s.connectorRowsPresent.get(pipelineId)),
+    })
+
+  pure def targetOwnershipAvailable(s) =
+    s.controlTargetPhysicalIds.forall(pipelineId =>
+      s.physicalOwner.get(pipelineId)
+        != PhysicalOwnedByForeign
+    )
+
+  pure def ownershipAfterTargetCommit(s) =
+    PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+      if (pipelineId.in(s.controlTargetPhysicalIds))
+        PhysicalOwnedByCurrent
+      else if (
+        pipelineId.in(s.controlPriorPhysicalIds)
+          and s.physicalOwner.get(pipelineId)
+            == PhysicalOwnedByCurrent
+      )
+        PhysicalUnowned
+      else
+        s.physicalOwner.get(pipelineId)
+    )
+
+  pure def resnapshotTokenWellFormed(s) = and {
+    s.resnapshotTokenPresent,
+    s.resnapshotTokenAuthenticationValid,
+    s.tokenPriorProgramRevalidated,
+    s.deploymentIdentityKeyShared,
+    s.keyedIdentitiesAuthenticated,
+    s.verifiedResetCompleted,
+    s.tokenPriorGeneration.in(GENERATIONS),
+    s.tokenPriorGeneration > 0,
+    s.tokenPriorManifestIdentity.in(KEYED_IDENTITIES),
+    s.tokenPriorManifestIdentity > 0,
+    s.tokenPriorProgramIdentity.in(KEYED_IDENTITIES),
+    s.tokenPriorProgramIdentity > 0,
+    s.tokenPriorCompiledProgramIdentity
+      == s.tokenPriorProgramIdentity,
+    s.tokenPriorPhysicalIds.size() > 0,
+    s.tokenTargetGeneration.in(GENERATIONS),
+    s.tokenTargetGeneration > 0,
+    s.tokenTargetManifestIdentity.in(KEYED_IDENTITIES),
+    s.tokenTargetManifestIdentity > 0,
+    s.tokenTargetProgramIdentity.in(KEYED_IDENTITIES),
+    s.tokenTargetProgramIdentity > 0,
+    s.tokenTargetPhysicalIds.size() > 0,
+  }
+
+  pure def resnapshotTokenMatchesTransition(s) = and {
+    resnapshotTokenWellFormed(s),
+    s.tokenPriorGeneration == s.controlDurableGeneration,
+    s.tokenPriorManifestIdentity
+      == s.controlDurableManifestIdentity,
+    s.tokenPriorProgramIdentity
+      == s.controlPriorProgramIdentity,
+    s.tokenPriorPhysicalIds == s.controlPriorPhysicalIds,
+    s.tokenTargetGeneration == s.controlTargetGeneration,
+    s.tokenTargetManifestIdentity
+      == s.controlTargetManifestIdentity,
+    s.tokenTargetProgramIdentity
+      == s.controlTargetProgramIdentity,
+    s.tokenTargetPhysicalIds == s.controlTargetPhysicalIds,
+  }
+
+  pure def resnapshotTokenMatchesTarget(s) = and {
+    resnapshotTokenWellFormed(s),
+    s.tokenTargetGeneration == s.controlTargetGeneration,
+    s.tokenTargetManifestIdentity
+      == s.controlTargetManifestIdentity,
+    s.tokenTargetProgramIdentity
+      == s.controlTargetProgramIdentity,
+    s.tokenTargetPhysicalIds == s.controlTargetPhysicalIds,
+  }
+
+  pure def resetForResnapshotAdmissible(s) = and {
+    s.exclusiveMutationLease,
+    s.sharedReadLeases == 0,
+    s.controlLiveValidationRevision
+      == s.controlObservationRevision,
+    s.resetDestructiveAcknowledged,
+    not(s.pipelineNameTombstoned),
+    s.controlDurableGeneration > 0,
+    s.controlTargetGeneration.in(Set(
+      s.controlDurableGeneration,
+      s.controlDurableGeneration + 1
+    )),
+    (s.controlTargetGeneration == s.controlDurableGeneration)
+      .implies(
+        s.controlTargetManifestIdentity
+          == s.controlDurableManifestIdentity
+      ),
+    s.controlBackendIdentity.in(Set(
+      ControlBackendMissing,
+      ControlBackendPrior,
+      ControlBackendTarget
+    )),
+    controlBackendExecutableMatchesClassifiedIdentity(s),
+    not(s.controlBackendRunning),
+    not(s.controlBackendPaused),
+    targetOwnershipAvailable(s),
+    physicalIdsClean(
+      s,
+      s.controlTargetPhysicalIds
+        .filter(pipelineId =>
+          not(pipelineId.in(s.controlPriorPhysicalIds))
+        )
+    ),
+  }
+
+  pure def controlApplyAdmissible(s) = and {
+    s.exclusiveMutationLease,
+    s.sharedReadLeases == 0,
+    s.controlLiveValidationRevision
+      == s.controlObservationRevision,
+    deploymentIdentitiesAdmissible(s),
+    controlBackendEligibleForCausalReassert(s),
+    not(s.pipelineNameTombstoned),
+    targetOwnershipAvailable(s),
+    physicalIdsClean(s, s.controlTargetPhysicalIds),
+    if (s.controlDurableGeneration == 0)
+      s.controlTargetGeneration == 1
+    else
+      and {
+        s.controlTargetGeneration
+          == s.controlDurableGeneration + 1,
+        resnapshotTokenMatchesTransition(s),
+      },
+  }
+
+  pure def controlStartAdmissible(s) = and {
+    s.exclusiveMutationLease,
+    s.sharedReadLeases == 0,
+    s.controlLiveValidationRevision
+      == s.controlObservationRevision,
+    deploymentIdentitiesAdmissible(s),
+    controlBackendExecutableMatchesClassifiedIdentity(s),
+    not(s.pipelineNameTombstoned),
+    s.controlStartAcknowledged,
+    s.controlDurableGeneration == s.controlTargetGeneration,
+    s.controlDurableManifestIdentity
+      == s.controlTargetManifestIdentity,
+    s.controlBackendIdentity == ControlBackendPrior,
+    not(s.controlBackendRunning),
+    not(s.controlBackendPaused),
+    physicalIdsClean(s, s.controlPriorPhysicalIds),
+    (s.controlTargetGeneration == 1)
+      or resnapshotTokenMatchesTarget(s),
+  }
+
+  pure def controlResumeAdmissible(s) = and {
+    s.exclusiveMutationLease,
+    s.sharedReadLeases == 0,
+    s.controlLiveValidationRevision
+      == s.controlObservationRevision,
+    postgresObservedIdentityMatchesManifest(s),
+    deploymentIdentitiesAdmissible(s),
+    controlBackendExecutableMatchesClassifiedIdentity(s),
+    not(s.pipelineNameTombstoned),
+    s.controlDurableGeneration == s.controlTargetGeneration,
+    s.controlDurableManifestIdentity
+      == s.controlTargetManifestIdentity,
+    s.controlPriorProgramIdentity
+      == s.controlTargetProgramIdentity,
+    s.controlBackendIdentity == ControlBackendPrior,
+    not(s.controlBackendRunning),
+    s.controlBackendPaused,
+  }
+
+  pure def controlDecommissionAdmissible(s) = and {
+    s.exclusiveMutationLease,
+    s.sharedReadLeases == 0,
+    s.controlLiveValidationRevision
+      == s.controlObservationRevision,
+    postgresObservedIdentityMatchesManifest(s),
+    deploymentIdentitiesAdmissible(s),
+    controlBackendExecutableMatchesClassifiedIdentity(s),
+    s.decommissionDestructiveAcknowledged,
+    s.controlDurableGeneration > 0,
+    not(s.pipelineNameTombstoned),
+    s.controlBackendIdentity.in(Set(
+      ControlBackendPrior,
+      ControlBackendMissing
+    )),
+    not(s.controlBackendRunning),
+    not(s.controlBackendPaused),
+  }
+
+  pure def preparedReadAdmissible(s, generation) = and {
+    s.sharedReadLeases > 0,
+    not(s.exclusiveMutationLease),
+    deploymentIdentitiesAdmissible(s),
+    not(s.pipelineNameTombstoned),
+    generation == s.controlDurableGeneration,
+    s.controlDurableGeneration > 0,
+    s.controlBackendIdentity == ControlBackendPrior,
+    controlBackendExecutableMatchesClassifiedIdentity(s),
+    s.controlPriorPhysicalIds.forall(pipelineId =>
+      s.physicalOwner.get(pipelineId)
+        == PhysicalOwnedByCurrent
+    ),
+  }
+
+  // Exact prepared status may observe a stopped admission. Data callbacks add
+  // the concrete facade's independent serving-state check, so reset-before-
+  // transition failures cannot execute a snapshot against a stopped backend.
+  pure def preparedDataReadAdmissible(s, generation) = and {
+    preparedReadAdmissible(s, generation),
+    s.controlBackendRunning or s.controlBackendPaused,
+  }
+
+  // Subscription probes are stricter than snapshot probes: both the pre-read
+  // and post-read observations require RUNNING and finite client transport
+  // bounds. The socket read itself is deliberately outside this predicate's
+  // shared lease.
+  pure def preparedSubscriptionReadAdmissible(s, generation) = and {
+    preparedReadAdmissible(s, generation),
+    s.controlBackendRunning,
+    felderaHttpTimeoutsAdmissible(s),
   }
 
   // The live positive harness uses fixed database objects. Reset authority is
@@ -684,13 +1508,36 @@ module PgViewKit {
   pure def e2eRunCanBegin(s) =
     not(s.e2eRunLeaseHeld)
 
+  pure def postgresObservedIdentityOK(identity) = and {
+    identity.systemIdentifier > 0,
+    identity.timelineId > 0,
+    identity.databaseOid > 0,
+    identity.tableOid > 0,
+    identity.publicationOid > 0,
+  }
+
+  pure def postgresObservedIdentityMatchesManifest(s) =
+    TABLES.forall(table => and {
+      s.postgresIdentityObservable.get(table),
+      postgresObservedIdentityOK(
+        s.manifestPostgresIdentity.get(table)
+      ),
+      postgresObservedIdentityOK(
+        s.observedPostgresIdentity.get(table)
+      ),
+      s.observedPostgresIdentity.get(table)
+        == s.manifestPostgresIdentity.get(table),
+    })
+
   // dedicatedPublication is the finite aggregate of the concrete facts:
   // source exists and is an ordinary table, schema USAGE/table SELECT/RLS are
-  // safe, the publication exists, contains exactly this table, has no row
+  // safe, the publication exists, contains exactly this table by explicit
+  // relation membership, has zero pg_publication_namespace rows, has no row
   // filter or column list, is not FOR ALL TABLES, and publishes
   // insert/update/delete. Unknown or failed component facts map to non-verified.
   pure def strictPostgresPreflightAdmissible(s) = and {
     s.sessionIdentity == FactVerified,
+    postgresObservedIdentityMatchesManifest(s),
     TABLES.forall(table => and {
       s.replicaIdentityFull.get(table) == FactVerified,
       s.dedicatedPublication.get(table) == FactVerified,
@@ -704,12 +1551,19 @@ module PgViewKit {
   pure def compiledDeploymentContractAdmissible(s) = and {
     s.structuredRelationProvenance,
     s.exactSourceConnectorContract,
+    s.desiredCompiledSchemaVersion == s.sourceSchemaVersion,
+    not(s.sourceContractChangePending)
+      or s.desiredGeneration > s.sourceContractGenerationFloor,
   }
 
   pure def nativeCdcPrerequisites(s) = and {
     s.runtimeIdentityBound,
-    pinnedCapabilityObservationOK(
+    runtimeIdentityMatchesExpected(
       s.runtimeIdentity,
+      s.observedRuntimeIdentity
+    ),
+    pinnedCapabilityObservationOK(
+      s.observedRuntimeIdentity,
       s.nativeCdcCapability
     ),
     s.nativeCdcCapability == CdcVerified,
@@ -719,6 +1573,10 @@ module PgViewKit {
 
   pure def validationCanPass(s) = and {
     compiledDeploymentContractAdmissible(s),
+    pinnedRuntimeConfigurationExact(s),
+    deploymentEnvironmentOverridesAbsent(s),
+    not(s.generationResnapshotRequired)
+      or s.generationResnapshotAcknowledged,
     nativeCdcPrerequisites(s),
     s.preflightEvidenceBound,
     s.alphaReleaseGate == AlphaAccepted,
@@ -727,10 +1585,25 @@ module PgViewKit {
   pure def expectedValidation(s) =
     if (not(compiledDeploymentContractAdmissible(s)))
       ValidationBlockedDeploymentContract
+    else if (not(pinnedRuntimeConfigurationExact(s)))
+      ValidationBlockedDeploymentContract
+    else if (not(deploymentEnvironmentOverridesAbsent(s)))
+      ValidationBlockedRuntimeOverride
     else if (
-      not(s.runtimeIdentityBound)
-        or s.nativeCdcCapability == CdcUnknown
+      s.generationResnapshotRequired
+        and not(s.generationResnapshotAcknowledged)
     )
+      ValidationBlockedResnapshotAcknowledgement
+    else if (not(s.runtimeIdentityBound))
+      ValidationBlockedCdcUnknown
+    else if (
+      not(runtimeIdentityMatchesExpected(
+        s.runtimeIdentity,
+        s.observedRuntimeIdentity
+      ))
+    )
+      ValidationBlockedRuntimeIdentity
+    else if (s.nativeCdcCapability == CdcUnknown)
       ValidationBlockedCdcUnknown
     else if (s.nativeCdcCapability == CdcAuthFailed)
       ValidationBlockedCdcAuthFailed
@@ -738,6 +1611,8 @@ module PgViewKit {
       ValidationBlockedCdcUnsupported
     else if (s.sessionIdentity != FactVerified)
       ValidationBlockedSessionIdentity
+    else if (not(postgresObservedIdentityMatchesManifest(s)))
+      ValidationBlockedPostgresPhysicalIdentity
     else if (
       TABLES.exists(table =>
         s.replicaIdentityFull.get(table) != FactVerified
@@ -766,10 +1641,25 @@ module PgViewKit {
   pure def validationError(s) =
     if (not(compiledDeploymentContractAdmissible(s)))
       DeploymentContractRejected
+    else if (not(pinnedRuntimeConfigurationExact(s)))
+      DeploymentContractRejected
+    else if (not(deploymentEnvironmentOverridesAbsent(s)))
+      RuntimeOverrideRejected
     else if (
-      not(s.runtimeIdentityBound)
-        or s.nativeCdcCapability == CdcUnknown
+      s.generationResnapshotRequired
+        and not(s.generationResnapshotAcknowledged)
     )
+      ResnapshotAcknowledgementRequired
+    else if (not(s.runtimeIdentityBound))
+      NativeCdcUnknown
+    else if (
+      not(runtimeIdentityMatchesExpected(
+        s.runtimeIdentity,
+        s.observedRuntimeIdentity
+      ))
+    )
+      RuntimeIdentityMismatch
+    else if (s.nativeCdcCapability == CdcUnknown)
       NativeCdcUnknown
     else if (s.nativeCdcCapability == CdcAuthFailed)
       NativeCdcAuthFailed
@@ -777,6 +1667,8 @@ module PgViewKit {
       NativeCdcUnsupported
     else if (s.sessionIdentity != FactVerified)
       SessionIdentityMismatch
+    else if (not(postgresObservedIdentityMatchesManifest(s)))
+      PostgresPhysicalIdentityMismatch
     else if (
       TABLES.exists(table =>
         s.replicaIdentityFull.get(table) != FactVerified
@@ -808,8 +1700,36 @@ module PgViewKit {
     s.validatedRuntimeIdentity == s.runtimeIdentity,
     s.validatedSchemaVersion == s.sourceSchemaVersion,
     s.validatedGeneration == s.desiredGeneration,
-    s.validatedManifestFingerprint
-      == s.desiredManifestFingerprint,
+    s.validatedManifestIdentity
+      == s.desiredManifestIdentity,
+  }
+
+  pure def physicalIdListStrictlyIncreasing(ids) =
+    ids.indices().forall(index =>
+      index == 0
+        or ids.nth(index - 1) < ids.nth(index)
+    )
+
+  // The advisory ledger reader orders rows by physical ID. Each row must carry
+  // the logical ledger generation and keyed manifest identity; the boolean
+  // abstracts that per-row equality without exposing the identities.
+  pure def inspectionOwnershipInternallyConsistent(s) = and {
+    physicalIdListStrictlyIncreasing(
+      s.ledgerPostgresPhysicalIds
+    ),
+    s.ledgerOwnershipRowsConsistent,
+    (s.ledgerGeneration == 0).implies(
+      s.ledgerPostgresPhysicalIds.length() == 0
+    ),
+    (s.ledgerGeneration > 0).implies(
+      s.ledgerPostgresPhysicalIds.length() > 0
+    ),
+  }
+
+  pure def inspectionOwnershipExact(s) = and {
+    inspectionOwnershipInternallyConsistent(s),
+    s.ledgerPostgresPhysicalIds
+      == s.desiredPostgresPhysicalIds,
   }
 
   pure def admittedDeployment(s) = and {
@@ -819,6 +1739,10 @@ module PgViewKit {
     deploymentAdmitted(s),
   }
 
+  // ExecutableContentIdentity is the result of one atomic observation. The
+  // pinned full runtime root is independently compared by exact equality:
+  // PgViewKit locally materializes all 0.324 defaults and does not admit extra,
+  // missing, or server-resolved runtime leaves.
   pure def backendUsableForIdempotentReuse(s) = and {
     s.deployed,
     s.status.in(Set(
@@ -834,11 +1758,104 @@ module PgViewKit {
       Suspended
     )),
     s.deployedGeneration == s.ledgerGeneration,
-    s.deployedManifestFingerprint
-      == s.ledgerManifestFingerprint,
+    s.deployedManifestIdentity
+      == s.ledgerManifestIdentity,
     s.deployedRuntimeIdentity == s.ledgerRuntimeIdentity,
-    s.deployedProgramHash == s.desiredProgramHash,
+    s.deployedProgramIdentity == s.desiredProgramIdentity,
+    s.deployedExecutableObservationAtomic,
+    s.deployedExecutableContentIdentity
+      == s.desiredProgramIdentity,
+    deployedRuntimeConfigurationExact(s),
+    deployedBackendIdentityMatchesLedger(s),
+    inspectionOwnershipExact(s),
   }
+
+  pure def expectedInspectionDisposition(s) =
+    if (not(deploymentAdmitted(s)))
+      InspectionBlocked
+    else if (not(inspectionOwnershipInternallyConsistent(s)))
+      InspectionDrift
+    else if (s.desiredGeneration < s.ledgerGeneration)
+      InspectionStale
+    else if (
+      s.desiredGeneration == s.ledgerGeneration
+        and s.desiredManifestIdentity
+          != s.ledgerManifestIdentity
+    )
+      InspectionConflict
+    else if (s.ledgerGeneration == 0 and not(s.deployed))
+      InspectionApply
+    else if (s.ledgerGeneration == 0 and s.deployed)
+      InspectionDrift
+    else if (
+      s.desiredGeneration == s.ledgerGeneration
+        and not(inspectionOwnershipExact(s))
+    )
+      InspectionDrift
+    else if (
+      s.desiredGeneration == s.ledgerGeneration
+        and backendUsableForIdempotentReuse(s)
+    )
+      InspectionNoop
+    else if (s.desiredGeneration > s.ledgerGeneration)
+      InspectionApply
+    else
+      InspectionDrift
+
+  pure def expectedInspectionReason(s) =
+    if (not(deploymentAdmitted(s)))
+      if (
+        s.desiredCompiledSchemaVersion
+          != s.sourceSchemaVersion
+      )
+        InspectionSchemaBlocked
+      else if (
+        not(s.runtimeIdentityBound)
+          or not(runtimeIdentityMatchesExpected(
+            s.runtimeIdentity,
+            s.observedRuntimeIdentity
+          ))
+          or s.nativeCdcCapability != CdcVerified
+      )
+        InspectionRuntimeBlocked
+      else if (
+        not(strictPostgresPreflightAdmissible(s))
+          or not(stateStoreAdmissible(s))
+      )
+        InspectionPreflightBlocked
+      else
+        InspectionRuntimeBlocked
+    else if (not(inspectionOwnershipInternallyConsistent(s)))
+      InspectionCdcOwnershipDrift
+    else if (s.desiredGeneration < s.ledgerGeneration)
+      InspectionGenerationStale
+    else if (
+      s.desiredGeneration == s.ledgerGeneration
+        and s.desiredManifestIdentity
+          != s.ledgerManifestIdentity
+    )
+      InspectionGenerationConflict
+    else if (s.ledgerGeneration == 0 and not(s.deployed))
+      InspectionApplyAbsent
+    else if (s.ledgerGeneration == 0 and s.deployed)
+      InspectionBackendDrift
+    else if (
+      s.desiredGeneration == s.ledgerGeneration
+        and not(inspectionOwnershipExact(s))
+    )
+      InspectionCdcOwnershipDrift
+    else if (
+      s.desiredGeneration == s.ledgerGeneration
+        and backendUsableForIdempotentReuse(s)
+    )
+      InspectionExactDeployment
+    else if (
+      s.ledgerGeneration == 0
+        or s.desiredGeneration > s.ledgerGeneration
+    )
+      InspectionApplyAbsent
+    else
+      InspectionBackendDrift
 
   pure def connectorWatching(s, table) = and {
     admittedDeployment(s),
@@ -1003,40 +2020,152 @@ module PgViewKit {
   val TypeOK = and {
     state.sourceSchemaVersion.in(Set(0, 1)),
     state.compiledSchemaVersion.in(Set(0, 1)),
+    state.desiredCompiledSchemaVersion.in(Set(0, 1)),
     state.validatedSchemaVersion.in(Set(-1, 0, 1)),
     state.committedTxid.in(POSITIONS),
     state.outputSequence.in(SEQUENCES),
     state.desiredGeneration.in(GENERATIONS),
     state.desiredGeneration > 0,
-    state.desiredManifestFingerprint.in(
-      MANIFEST_FINGERPRINTS
+    state.desiredManifestIdentity.in(
+      MANIFEST_IDENTITIES
     ),
-    state.desiredManifestFingerprint > 0,
-    state.desiredProgramHash.in(PROGRAM_HASHES),
-    state.desiredProgramHash > 0,
+    state.desiredManifestIdentity > 0,
+    state.desiredProgramIdentity.in(PROGRAM_IDENTITIES),
+    state.desiredProgramIdentity > 0,
+    state.desiredNormalizedRuntimeConfigIdentity
+      .in(NORMALIZED_RUNTIME_CONFIG_IDENTITIES),
+    state.submittedNormalizedRuntimeConfigIdentity
+      .in(NORMALIZED_RUNTIME_CONFIG_IDENTITIES),
     state.validatedGeneration.in(GENERATIONS),
-    state.validatedManifestFingerprint.in(
-      MANIFEST_FINGERPRINTS
+    state.validatedManifestIdentity.in(
+      MANIFEST_IDENTITIES
     ),
     state.ledgerGeneration.in(GENERATIONS),
-    state.ledgerManifestFingerprint.in(
-      MANIFEST_FINGERPRINTS
+    state.ledgerManifestIdentity.in(
+      MANIFEST_IDENTITIES
+    ),
+    state.desiredPostgresPhysicalIds.length() > 0,
+    state.desiredPostgresPhysicalIds.length()
+      <= PHYSICAL_PIPELINE_IDS.size(),
+    state.desiredPostgresPhysicalIds.indices().forall(index =>
+      state.desiredPostgresPhysicalIds
+        .nth(index)
+        .in(PHYSICAL_PIPELINE_IDS)
+    ),
+    state.ledgerPostgresPhysicalIds.length()
+      <= PHYSICAL_PIPELINE_IDS.size(),
+    state.ledgerPostgresPhysicalIds.indices().forall(index =>
+      state.ledgerPostgresPhysicalIds
+        .nth(index)
+        .in(PHYSICAL_PIPELINE_IDS)
     ),
     state.deployedGeneration.in(GENERATIONS),
-    state.deployedManifestFingerprint.in(
-      MANIFEST_FINGERPRINTS
+    state.deployedManifestIdentity.in(
+      MANIFEST_IDENTITIES
     ),
-    state.deployedProgramHash.in(PROGRAM_HASHES),
+    state.deployedProgramIdentity.in(PROGRAM_IDENTITIES),
+    state.deployedExecutableContentIdentity
+      .in(PROGRAM_IDENTITIES),
+    state.deployedNormalizedRuntimeConfigIdentity
+      .in(NORMALIZED_RUNTIME_CONFIG_IDENTITIES),
+    state.deployedBackendPipelineUuid
+      .in(FELDERA_PIPELINE_UUIDS),
+    state.deployedBackendCoreVersion
+      .in(FELDERA_CORE_VERSIONS),
+    state.ledgerBackendPipelineUuid
+      .in(FELDERA_PIPELINE_UUIDS),
+    state.ledgerBackendCoreVersion
+      .in(FELDERA_CORE_VERSIONS),
     state.pendingLedgerGeneration.in(GENERATIONS),
-    state.pendingLedgerManifestFingerprint.in(
-      MANIFEST_FINGERPRINTS
+    state.pendingLedgerManifestIdentity.in(
+      MANIFEST_IDENTITIES
     ),
-    state.pendingProgramHash.in(PROGRAM_HASHES),
+    state.pendingProgramIdentity.in(PROGRAM_IDENTITIES),
+    state.pendingBackendPipelineUuid
+      .in(FELDERA_PIPELINE_UUIDS),
+    state.pendingBackendCoreVersion
+      .in(FELDERA_CORE_VERSIONS),
+    state.sourceContractGenerationFloor.in(GENERATIONS),
+    state.controlObservationRevision.in(POSITIONS),
+    state.controlObservationRevision >= 0,
+    state.controlLiveValidationRevision.in(POSITIONS),
+    state.ledgerOwnershipTableId.in(Set(0, 1, 2)),
+    state.inspectionReaderOwnershipTableId.in(Set(0, 1, 2)),
+    state.planObservedRevision.in(POSITIONS),
+    state.inspectionObservedRevision.in(POSITIONS),
+    state.applyRevalidationObservedRevision.in(POSITIONS),
     runtimeIdentityOK(state.runtimeIdentity),
+    runtimeIdentityOK(state.observedRuntimeIdentity),
     runtimeIdentityOK(state.validatedRuntimeIdentity),
     runtimeIdentityOK(state.ledgerRuntimeIdentity),
     runtimeIdentityOK(state.deployedRuntimeIdentity),
 
+    state.controlDurableGeneration.in(GENERATIONS),
+    state.controlTargetGeneration.in(GENERATIONS),
+    state.controlTargetGeneration > 0,
+    state.controlDurableManifestIdentity.in(KEYED_IDENTITIES),
+    state.controlPriorProgramIdentity.in(KEYED_IDENTITIES),
+    state.controlTargetManifestIdentity.in(KEYED_IDENTITIES),
+    state.controlTargetManifestIdentity > 0,
+    state.controlTargetProgramIdentity.in(KEYED_IDENTITIES),
+    state.controlTargetProgramIdentity > 0,
+    state.controlBackendExecutableContentIdentity
+      .in(KEYED_IDENTITIES),
+    state.controlBackendNormalizedRuntimeConfigIdentity
+      .in(NORMALIZED_RUNTIME_CONFIG_IDENTITIES),
+    state.controlDurableBackendPipelineUuid
+      .in(FELDERA_PIPELINE_UUIDS),
+    state.controlDurableBackendCoreVersion
+      .in(FELDERA_CORE_VERSIONS),
+    state.controlBackendPipelineUuid
+      .in(FELDERA_PIPELINE_UUIDS),
+    state.controlBackendCoreVersion
+      .in(FELDERA_CORE_VERSIONS),
+    state.controlCausalPipelineUuid
+      .in(FELDERA_PIPELINE_UUIDS),
+    state.controlCausalCoreVersion
+      .in(FELDERA_CORE_VERSIONS),
+    state.physicalOwner.keys() == PHYSICAL_PIPELINE_IDS,
+    state.controlPriorPhysicalIds
+      .forall(_id => _id.in(PHYSICAL_PIPELINE_IDS)),
+    state.controlTargetPhysicalIds
+      .forall(_id => _id.in(PHYSICAL_PIPELINE_IDS)),
+    state.connectorSlotsPresent.keys()
+      == PHYSICAL_PIPELINE_IDS,
+    state.connectorRowsPresent.keys()
+      == PHYSICAL_PIPELINE_IDS,
+    state.tokenPriorGeneration.in(GENERATIONS),
+    state.tokenPriorManifestIdentity.in(KEYED_IDENTITIES),
+    state.tokenPriorProgramIdentity.in(KEYED_IDENTITIES),
+    state.tokenPriorCompiledProgramIdentity
+      .in(KEYED_IDENTITIES),
+    state.tokenPriorPhysicalIds
+      .forall(_id => _id.in(PHYSICAL_PIPELINE_IDS)),
+    state.tokenTargetGeneration.in(GENERATIONS),
+    state.tokenTargetManifestIdentity.in(KEYED_IDENTITIES),
+    state.tokenTargetProgramIdentity.in(KEYED_IDENTITIES),
+    state.tokenTargetPhysicalIds
+      .forall(_id => _id.in(PHYSICAL_PIPELINE_IDS)),
+    state.sharedReadLeases >= 0,
+    state.sharedReadLeases <= MAX_SHARED_READ_LEASES,
+    state.lastPreparedReadGeneration.in(GENERATIONS),
+    state.subscriptionReadExpectedGeneration.in(GENERATIONS),
+    state.preparedDataCallbackExpectedGeneration.in(GENERATIONS),
+    state.upstreamSenderOwner.in(Set(-1, 0, 1)),
+    state.upstreamSenderMaxBatches.in(UPSTREAM_BATCH_LIMITS),
+    state.upstreamSenderBatches.in(UPSTREAM_BATCH_LIMITS),
+
+    state.postgresIdentityObservable.keys() == TABLES,
+    state.manifestPostgresIdentity.keys() == TABLES,
+    state.observedPostgresIdentity.keys() == TABLES,
+    TABLES.forall(table => and {
+      postgresObservedIdentityOK(
+        state.manifestPostgresIdentity.get(table)
+      ),
+      postgresObservedIdentityOK(
+        state.observedPostgresIdentity.get(table)
+      ),
+    }),
     state.replicaIdentityFull.keys() == TABLES,
     state.dedicatedPublication.keys() == TABLES,
     state.truncateGuardInstalled.keys() == TABLES,
@@ -1158,14 +2287,17 @@ module PgViewKit {
         state.validatedRuntimeIdentity == state.runtimeIdentity,
         state.validatedSchemaVersion == state.sourceSchemaVersion,
         state.validatedGeneration == state.desiredGeneration,
-        state.validatedManifestFingerprint
-          == state.desiredManifestFingerprint,
+        state.validatedManifestIdentity
+          == state.desiredManifestIdentity,
       }),
     (state.programValidation == ValidationPassed)
       .implies(validationCanPass(state)),
     state.deploymentEnabled.implies(and {
       state.deployed,
       deploymentAdmitted(state),
+      pinnedRuntimeConfigurationExact(state),
+      not(state.generationResnapshotRequired)
+        or state.generationResnapshotAcknowledged,
       compiledDeploymentContractAdmissible(state),
       nativeCdcPrerequisites(state),
       state.preflightEvidenceBound,
@@ -1178,7 +2310,7 @@ module PgViewKit {
     (state.nativeCdcCapability == CdcUnsupported)
       .implies(not(state.deploymentEnabled)),
     pinnedCapabilityObservationOK(
-      state.runtimeIdentity,
+      state.observedRuntimeIdentity,
       state.nativeCdcCapability
     ),
     not(strictPostgresPreflightAdmissible(state))
@@ -1189,66 +2321,452 @@ module PgViewKit {
       .implies(not(state.deploymentEnabled)),
     not(compiledDeploymentContractAdmissible(state))
       .implies(not(state.deploymentEnabled)),
+    not(deploymentEnvironmentOverridesAbsent(state))
+      .implies(not(state.deploymentEnabled)),
   }
 
   val generationLedgerInvariant = and {
-    (state.ledgerGeneration == 0).implies(
-      state.ledgerManifestFingerprint == 0
-    ),
+    (state.ledgerGeneration == 0).implies(and {
+      state.ledgerManifestIdentity == 0,
+      state.ledgerBackendPipelineUuid == 0,
+      state.ledgerBackendCoreVersion == 0,
+      not(state.ledgerBackendIdentityTrusted),
+    }),
     (state.ledgerGeneration > 0).implies(
-      state.ledgerManifestFingerprint > 0
+      state.ledgerManifestIdentity > 0
+    ),
+    state.ledgerBackendIdentityTrusted.implies(and {
+      state.ledgerGeneration > 0,
+      state.ledgerBackendPipelineUuid > 0,
+      state.ledgerBackendCoreVersion > 0,
+    }),
+    not(state.ledgerBackendIdentityTrusted).implies(
+      not(state.deploymentEnabled)
     ),
     not(state.ledgerLockHeld).implies(and {
       not(state.backendApplySucceeded),
       state.pendingLedgerGeneration == 0,
-      state.pendingLedgerManifestFingerprint == 0,
-      state.pendingProgramHash == 0,
+      state.pendingLedgerManifestIdentity == 0,
+      state.pendingProgramIdentity == 0,
+      state.pendingBackendPipelineUuid == 0,
+      state.pendingBackendCoreVersion == 0,
+      not(state.pendingBackendResponseCausal),
     }),
     state.ledgerLockHeld.implies(and {
       state.preflightRevalidated,
       state.pendingLedgerGeneration
         > state.ledgerGeneration,
-      state.pendingLedgerManifestFingerprint > 0,
-      state.pendingProgramHash > 0,
+      state.pendingLedgerManifestIdentity > 0,
+      state.pendingProgramIdentity > 0,
       not(state.deploymentEnabled),
     }),
     state.backendApplySucceeded.implies(and {
       state.ledgerLockHeld,
       state.deployed,
       state.status == Provisioning,
+      state.pendingBackendResponseCausal,
+      state.pendingBackendPipelineUuid > 0,
+      state.pendingBackendCoreVersion > 0,
       state.deployedGeneration
         == state.pendingLedgerGeneration,
-      state.deployedManifestFingerprint
-        == state.pendingLedgerManifestFingerprint,
-      state.deployedProgramHash
-        == state.pendingProgramHash,
+      state.deployedManifestIdentity
+        == state.pendingLedgerManifestIdentity,
+      state.deployedProgramIdentity
+        == state.pendingProgramIdentity,
+      state.deployedBackendPipelineUuid
+        == state.pendingBackendPipelineUuid,
+      state.deployedBackendCoreVersion
+        == state.pendingBackendCoreVersion,
+      deployedRuntimeConfigurationExact(state),
     }),
     state.deploymentEnabled.implies(and {
       not(state.ledgerLockHeld),
       state.deployed,
       state.ledgerGeneration > 0,
       state.deployedGeneration == state.ledgerGeneration,
-      state.deployedManifestFingerprint
-        == state.ledgerManifestFingerprint,
+      state.deployedManifestIdentity
+        == state.ledgerManifestIdentity,
       state.deployedRuntimeIdentity
         == state.ledgerRuntimeIdentity,
-      state.deployedProgramHash
-        == state.desiredProgramHash,
+      state.deployedProgramIdentity
+        == state.desiredProgramIdentity,
     }),
     and {
       state.deploymentEnabled,
       state.programValidation == ValidationPassed,
     }.implies(and {
       state.deployedGeneration == state.desiredGeneration,
-      state.deployedManifestFingerprint
-        == state.desiredManifestFingerprint,
-      state.deployedProgramHash == state.desiredProgramHash,
+      state.deployedManifestIdentity
+        == state.desiredManifestIdentity,
+      state.deployedProgramIdentity == state.desiredProgramIdentity,
       state.deployedRuntimeIdentity == state.runtimeIdentity,
     }),
   }
 
-  val sourceContractInvariant =
-    not(state.sourceTruncateApplied)
+  val vNextControlInvariant = and {
+    not(state.rawCompilerHashPersisted),
+    not(
+      state.exclusiveMutationLease
+        and state.sharedReadLeases > 0
+    ),
+    not(state.exclusiveMutationLease).implies(
+      state.controlLiveValidationRevision == -1
+    ),
+    state.controlTargetPhysicalIds.size() > 0,
+    (state.controlDurableGeneration == 0).implies(and {
+      state.controlDurableManifestIdentity == 0,
+      state.controlPriorProgramIdentity == 0,
+      state.controlDurableBackendPipelineUuid == 0,
+      state.controlDurableBackendCoreVersion == 0,
+      not(state.controlDurableBackendIdentityTrusted),
+      state.controlPriorPhysicalIds.size() == 0,
+      PHYSICAL_PIPELINE_IDS.forall(pipelineId =>
+        state.physicalOwner.get(pipelineId)
+          != PhysicalOwnedByCurrent
+      ),
+    }),
+    and {
+      state.controlDurableGeneration > 0,
+      not(state.pipelineNameTombstoned),
+    }.implies(and {
+      state.controlDurableManifestIdentity > 0,
+      state.controlPriorProgramIdentity > 0,
+      state.controlPriorPhysicalIds.size() > 0,
+      PHYSICAL_PIPELINE_IDS.forall(pipelineId =>
+        (state.physicalOwner.get(pipelineId)
+          == PhysicalOwnedByCurrent)
+          == pipelineId.in(state.controlPriorPhysicalIds)
+      ),
+    }),
+    state.controlDurableBackendIdentityTrusted.implies(and {
+      state.controlDurableGeneration > 0,
+      state.controlDurableBackendPipelineUuid > 0,
+      state.controlDurableBackendCoreVersion > 0,
+    }),
+    and {
+      state.controlDurableGeneration > 0,
+      not(state.controlDurableBackendIdentityTrusted),
+    }.implies(and {
+      state.controlDurableBackendPipelineUuid == 0,
+      state.controlDurableBackendCoreVersion == 0,
+      not(state.lastPreparedReadAdmitted),
+    }),
+    state.pipelineNameTombstoned.implies(and {
+      state.controlDurableGeneration > 0,
+      state.controlBackendIdentity == ControlBackendMissing,
+      not(state.controlBackendRunning),
+      not(state.controlBackendPaused),
+      state.controlPriorPhysicalIds.size() == 0,
+      not(state.resnapshotTokenPresent),
+      PHYSICAL_PIPELINE_IDS.forall(pipelineId =>
+        state.physicalOwner.get(pipelineId)
+          != PhysicalOwnedByCurrent
+      ),
+    }),
+    state.decommissionCommitOutcomeUncertain.implies(and {
+      state.pipelineNameTombstoned,
+      state.controlBackendIdentity == ControlBackendMissing,
+      state.controlPriorPhysicalIds.size() == 0,
+      not(state.decommissionRetryObservedCommittedTombstone),
+    }),
+    state.decommissionRetryObservedCommittedTombstone.implies(and {
+      state.pipelineNameTombstoned,
+      state.controlBackendIdentity == ControlBackendMissing,
+      state.controlPriorPhysicalIds.size() == 0,
+      not(state.decommissionCommitOutcomeUncertain),
+    }),
+    state.controlBackendRunning.implies(and {
+      state.controlBackendIdentity == ControlBackendPrior,
+      state.controlDurableGeneration > 0,
+      state.controlPriorPhysicalIds.exists(pipelineId => or {
+        state.connectorSlotsPresent.get(pipelineId),
+        state.connectorRowsPresent.get(pipelineId),
+      }),
+    }),
+    state.controlBackendPaused.implies(and {
+      state.controlBackendIdentity == ControlBackendPrior,
+      state.controlDurableGeneration > 0,
+      state.controlPriorPhysicalIds.exists(pipelineId => or {
+        state.connectorSlotsPresent.get(pipelineId),
+        state.connectorRowsPresent.get(pipelineId),
+      }),
+    }),
+    not(
+      state.controlBackendRunning
+        and state.controlBackendPaused
+    ),
+    (state.controlBackendIdentity == ControlBackendMissing)
+      .implies(and {
+        not(state.controlBackendRunning),
+        not(state.controlBackendPaused),
+        state.controlBackendExecutableContentIdentity == 0,
+        not(state.controlBackendExecutableObservationAtomic),
+        state.controlBackendNormalizedRuntimeConfigIdentity == 0,
+        state.controlBackendPipelineUuid == 0,
+        state.controlBackendCoreVersion == 0,
+      }),
+    (state.controlBackendIdentity == ControlBackendTarget)
+      .implies(and {
+        controlBackendExecutableMatchesClassifiedIdentity(state),
+        state.controlDeployResponseCausal,
+        state.controlDesiredBodyCausallyReasserted,
+      }),
+    state.controlDeployResponseCausal.implies(and {
+      state.controlDesiredBodyCausallyReasserted,
+      state.controlCausalPipelineUuid > 0,
+      state.controlCausalCoreVersion > 0,
+      state.controlBackendIdentity == ControlBackendTarget,
+      state.controlBackendPipelineUuid
+        == state.controlCausalPipelineUuid,
+      state.controlBackendCoreVersion
+        == state.controlCausalCoreVersion,
+    }),
+    state.controlStartResponseUncertain.implies(and {
+      state.controlStartMutationIssued,
+      controlBackendAtRequestedStartState(state),
+      not(state.controlStartRetryRecovered),
+    }),
+    state.controlStartRetryRecovered.implies(and {
+      state.controlStartMutationIssued,
+      controlBackendAtRequestedStartState(state),
+      not(state.controlStartResponseUncertain),
+    }),
+    and {
+      state.resnapshotTokenPresent,
+      state.resnapshotTokenAuthenticationValid,
+      state.tokenPriorProgramRevalidated,
+    }.implies(resnapshotTokenWellFormed(state)),
+    not(state.resnapshotTokenPresent).implies(and {
+      state.tokenPriorGeneration == 0,
+      state.tokenPriorManifestIdentity == 0,
+      state.tokenPriorProgramIdentity == 0,
+      state.tokenPriorPhysicalIds.size() == 0,
+      state.tokenTargetGeneration == 0,
+      state.tokenTargetManifestIdentity == 0,
+      state.tokenTargetProgramIdentity == 0,
+      state.tokenTargetPhysicalIds.size() == 0,
+    }),
+    state.resetMayBePartial.implies(and {
+      not(state.verifiedResetCompleted),
+      not(state.resnapshotTokenPresent),
+      state.controlPriorPhysicalIds.exists(pipelineId =>
+        state.connectorRowsPresent.get(pipelineId)
+      ),
+    }),
+    state.lastPreparedReadAdmitted.implies(and {
+      state.lastPreparedReadGeneration
+        == state.controlDurableGeneration,
+      not(state.pipelineNameTombstoned),
+      state.controlBackendExecutableObservationAtomic,
+      state.controlBackendExecutableContentIdentity
+        == state.controlPriorProgramIdentity,
+      controlBackendIdentityMatchesDurable(state),
+    }),
+    state.lastPreparedReadUsedLockSession
+      == and {
+        state.lastPreparedReadAdmitted,
+        state.sharedLockLedgerSameConnectable,
+      },
+    not(state.subscriptionReadOwnsSharedLease),
+    not(
+      state.subscriptionReadBatchDelivered
+        and state.subscriptionReadBatchDiscarded
+    ),
+    state.subscriptionReadInFlight.implies(and {
+      state.subscriptionReadPreProbeExact,
+      not(state.subscriptionReadBatchBuffered),
+    }),
+    state.subscriptionReadBatchDelivered.implies(and {
+      state.subscriptionReadPreProbeExact,
+      state.subscriptionReadPostProbeExact,
+    }),
+    state.subscriptionReadBatchDiscarded.implies(and {
+      state.subscriptionReadPreProbeExact,
+      not(state.subscriptionReadPostProbeExact),
+    }),
+    not(
+      state.preparedDataCallbackResultDelivered
+        and state.preparedDataCallbackResultDiscarded
+    ),
+    state.preparedDataCallbackResultDelivered.implies(
+      state.preparedDataCallbackPostProbeExact
+    ),
+    state.preparedDataCallbackResultDiscarded.implies(
+      not(state.preparedDataCallbackPostProbeExact)
+    ),
+    not(state.deployed).implies(and {
+      state.deployedExecutableContentIdentity == 0,
+      not(state.deployedExecutableObservationAtomic),
+    }),
+  }
+
+  // A deployed tag is never sufficient for admission. One selector=all read
+  // supplies content, the full normalized runtime root, immutable UUID, and
+  // core version. Exact runtime-root and UUID/version equality are separate
+  // obligations so mutate/restore and delete/recreate cannot create ABA.
+  val backendExecutableInvariant = and {
+    not(state.deployed).implies(and {
+      state.deployedExecutableContentIdentity == 0,
+      not(state.deployedExecutableObservationAtomic),
+      state.deployedNormalizedRuntimeConfigIdentity == 0,
+      state.deployedBackendPipelineUuid == 0,
+      state.deployedBackendCoreVersion == 0,
+    }),
+    state.backendApplySucceeded.implies(and {
+      state.deployedExecutableObservationAtomic,
+      state.deployedExecutableContentIdentity
+        == state.pendingProgramIdentity,
+      deployedRuntimeConfigurationExact(state),
+      state.pendingBackendResponseCausal,
+      state.deployedBackendPipelineUuid
+        == state.pendingBackendPipelineUuid,
+      state.deployedBackendCoreVersion
+        == state.pendingBackendCoreVersion,
+    }),
+  }
+
+  val subscriptionReadInvariant = and {
+    not(state.subscriptionReadOwnsSharedLease),
+    not(
+      state.subscriptionReadBatchDelivered
+        and state.subscriptionReadBatchDiscarded
+    ),
+    state.subscriptionReadInFlight.implies(and {
+      state.subscriptionReadPreProbeExact,
+      not(state.subscriptionReadBatchBuffered),
+      not(state.subscriptionReadPostProbeExact),
+      not(state.subscriptionReadBatchDelivered),
+      not(state.subscriptionReadBatchDiscarded),
+    }),
+    state.subscriptionReadBatchBuffered.implies(and {
+      not(state.subscriptionReadInFlight),
+      state.subscriptionReadPreProbeExact,
+      not(state.subscriptionReadPostProbeExact),
+      not(state.subscriptionReadBatchDelivered),
+      not(state.subscriptionReadBatchDiscarded),
+    }),
+    state.subscriptionReadPostProbeExact.implies(
+      state.subscriptionReadPreProbeExact
+    ),
+    state.subscriptionReadBatchDelivered.implies(and {
+      state.subscriptionReadPreProbeExact,
+      state.subscriptionReadPostProbeExact,
+      not(state.subscriptionReadBatchBuffered),
+    }),
+    state.subscriptionReadBatchDiscarded.implies(and {
+      state.subscriptionReadPreProbeExact,
+      not(state.subscriptionReadPostProbeExact),
+      not(state.subscriptionReadBatchBuffered),
+    }),
+    or {
+      not(state.subscriptionReadPreProbeExact),
+      state.subscriptionReadExpectedGeneration > 0,
+    },
+    not(
+      state.preparedDataCallbackResultDelivered
+        and state.preparedDataCallbackResultDiscarded
+    ),
+    state.preparedDataCallbackResultBuffered.implies(and {
+      state.preparedDataCallbackExpectedGeneration > 0,
+      not(state.preparedDataCallbackPostProbeExact),
+      not(state.preparedDataCallbackResultDelivered),
+      not(state.preparedDataCallbackResultDiscarded),
+    }),
+    state.preparedDataCallbackResultDelivered.implies(and {
+      state.preparedDataCallbackPostProbeExact,
+      not(state.preparedDataCallbackResultBuffered),
+    }),
+    state.preparedDataCallbackResultDiscarded.implies(and {
+      not(state.preparedDataCallbackPostProbeExact),
+      not(state.preparedDataCallbackResultBuffered),
+    }),
+  }
+
+  val planningInspectionInvariant = and {
+    state.generationResnapshotRequired
+      == (state.desiredGeneration > 1),
+    state.inspectionReaderOwnershipTableId
+      == state.ledgerOwnershipTableId,
+    state.planCompleted.implies(and {
+      state.planMutationFree,
+      not(state.planExecutedSetupDdl),
+      state.planObservedRevision >= 0,
+      state.planResnapshotBlocked
+        == and {
+          state.generationResnapshotRequired,
+          not(state.generationResnapshotAcknowledged),
+        },
+    }),
+    state.planResnapshotBlocked.implies(
+      state.planCompleted
+    ),
+    state.inspectionCompleted.implies(and {
+      state.inspectionMutationFree,
+      not(state.inspectionAuthoritative),
+      state.inspectionObservedRevision >= 0,
+      state.inspectionDisposition != InspectionNotRun,
+    }),
+    state.ledgerLockHeld.implies(
+      state.applyRevalidationObservedRevision
+        == state.controlObservationRevision
+    ),
+    and {
+      state.inspectionCompleted,
+      state.inspectionObservedRevision
+        != state.controlObservationRevision,
+      state.ledgerLockHeld,
+    }.implies(
+      state.applyRevalidationObservedRevision
+        != state.inspectionObservedRevision
+    ),
+  }
+
+  val sourceContractInvariant = and {
+    not(state.sourceTruncateApplied),
+    state.sourceContractChangePending.implies(
+      state.sourceContractCompatibility
+        != ContractIdentical
+    ),
+    and {
+      state.sourceContractChangePending,
+      state.desiredCompiledSchemaVersion
+        == state.sourceSchemaVersion,
+    }.implies(
+      state.desiredGeneration
+        > state.sourceContractGenerationFloor
+    ),
+    state.deploymentEnabled.implies(
+      not(state.sourceContractChangePending)
+    ),
+    state.destructiveResnapshotOutstanding.implies(and {
+      state.sourceContractCompatibility
+        == ContractRebuildResnapshot,
+      not(state.initialized),
+      TABLES.exists(table => or {
+        state.snapshotRequired.get(table),
+        state.snapshotInProgress.get(table),
+      }),
+    }),
+  }
+
+  val observerSafetyInvariant =
+    not(state.observerChangedOperationOutcome)
+
+  val controllerLifecycleInvariant = and {
+    not(state.controllerDriverDetailExposed),
+    state.controllerLifecycleErrorDetached,
+    state.controllerAdvisoryStateUncertain.implies(
+      state.controllerConnectionInvalidated
+    ),
+    state.controllerKnownLockContention.implies(and {
+      not(state.controllerAdvisoryStateUncertain),
+      not(state.controllerConnectionInvalidated),
+    }),
+    and {
+      state.controllerBodyErrorActive,
+      state.controllerCleanupErrorObserved,
+    }.implies(state.controllerPrimaryBodyErrorPreserved),
+  }
 
   val e2eDatabaseSafetyInvariant = and {
     state.e2eDatabaseSentinelMatches.implies(
@@ -1291,7 +2809,7 @@ module PgViewKit {
       .implies(not(state.deployed)),
   }
 
-  val subscriberInvariant =
+  val subscriberInvariant = and {
     SUBSCRIBERS.forall(subscriber => {
       val queue = state.subscriberQueues.get(subscriber)
       and {
@@ -1325,7 +2843,49 @@ module PgViewKit {
             <= state.outputSequence,
         }),
       }
-    })
+    }),
+    state.upstreamSenderActive.implies(and {
+      state.upstreamSenderOwner.in(SUBSCRIBERS),
+      not(state.upstreamTerminalEmitted),
+      not(state.upstreamCompletedByLimit),
+    }),
+    state.upstreamTerminalEmitted.implies(and {
+      not(state.upstreamSenderActive),
+      state.upstreamTerminalKind == ResyncRequired,
+      not(state.upstreamTerminalLossless),
+    }),
+    state.upstreamCompletedByLimit.implies(and {
+      not(state.upstreamSenderActive),
+      state.upstreamSenderMaxBatches == 1,
+      state.upstreamSenderBatches == 1,
+      not(state.upstreamTerminalEmitted),
+    }),
+  }
+
+  val upstreamSenderInvariant = and {
+    state.upstreamSenderActive.implies(and {
+      state.upstreamSenderOwner.in(SUBSCRIBERS),
+      not(state.upstreamTerminalEmitted),
+      not(state.upstreamCompletedByLimit),
+    }),
+    state.upstreamTerminalEmitted.implies(and {
+      not(state.upstreamSenderActive),
+      state.upstreamSenderOwner.in(SUBSCRIBERS),
+      state.upstreamTerminalKind == ResyncRequired,
+      not(state.upstreamTerminalLossless),
+      not(state.upstreamCompletedByLimit),
+    }),
+    state.upstreamCompletedByLimit.implies(and {
+      not(state.upstreamSenderActive),
+      state.upstreamSenderOwner.in(SUBSCRIBERS),
+      state.upstreamSenderMaxBatches == 1,
+      state.upstreamSenderBatches == 1,
+      not(state.upstreamTerminalEmitted),
+    }),
+    (state.upstreamSenderOwner == -1).implies(
+      not(state.upstreamSenderActive)
+    ),
+  }
 
   val queryInvariant =
     CLIENTS.forall(client => and {
@@ -1375,10 +2935,17 @@ module PgViewKit {
     viewInvariant,
     runtimeAdmissionInvariant,
     generationLedgerInvariant,
+    vNextControlInvariant,
+    backendExecutableInvariant,
+    subscriptionReadInvariant,
+    planningInspectionInvariant,
     sourceContractInvariant,
+    observerSafetyInvariant,
+    controllerLifecycleInvariant,
     e2eDatabaseSafetyInvariant,
     lifecycleInvariant,
     subscriberInvariant,
+    upstreamSenderInvariant,
     queryInvariant,
     quiescentEquivalence,
   }
@@ -1409,10 +2976,1361 @@ module PgViewKit {
     state' = state,
   }
 
-  // Runtime identity is selected once for this manager/catalog entry. Version,
-  // revision, build ID, and platform are mandatory; an optional digest, when
-  // present, is part of the identity. Every deployed ledger record copies the
-  // whole tuple.
+  // Shared leases fence one synchronous prepared read. Exclusive leases fence
+  // reset/apply/start/decommission. Neither kind can overlap the other.
+  action acquireSharedReadLease = all {
+    not(state.exclusiveMutationLease),
+    state.sharedReadLeases < MAX_SHARED_READ_LEASES,
+    state' = {
+      sharedReadLeases: state.sharedReadLeases + 1,
+      ...state
+    },
+  }
+
+  action releaseSharedReadLease = all {
+    state.sharedReadLeases > 0,
+    state' = {
+      sharedReadLeases: state.sharedReadLeases - 1,
+      ...state
+    },
+  }
+
+  action acquireExclusiveMutationLease = all {
+    not(state.exclusiveMutationLease),
+    state.sharedReadLeases == 0,
+    state' = {
+      exclusiveMutationLease: true,
+      controlLiveValidationRevision: -1,
+      ...state
+    },
+  }
+
+  action releaseExclusiveMutationLease = all {
+    state.exclusiveMutationLease,
+    state' = {
+      exclusiveMutationLease: false,
+      controlLiveValidationRevision: -1,
+      ...state
+    },
+  }
+
+  pure def controlLiveRevalidationAdmissible(s) = and {
+    s.exclusiveMutationLease,
+    postgresObservedIdentityMatchesManifest(s),
+  }
+
+  // The revision abstracts Feldera runtime identity, native-CDC capability,
+  // schema, and strict preflight. Physical PostgreSQL identity equality is
+  // explicit. Apply/reset/start/resume/decommission perform this observation
+  // only after acquiring the exclusive lease and before ledger, backend, or
+  // destructive connector-state work.
+  action revalidateControlRuntimeUnderExclusiveLease = all {
+    controlLiveRevalidationAdmissible(state),
+    state' = {
+      controlLiveValidationRevision:
+        state.controlObservationRevision,
+      ...state
+    },
+  }
+
+  action attemptPreparedRead(generation) = all {
+    generation.in(GENERATIONS),
+    state' = {
+      lastPreparedReadGeneration: generation,
+      lastPreparedReadAdmitted:
+        preparedReadAdmissible(state, generation),
+      lastPreparedReadUsedLockSession:
+        preparedReadAdmissible(state, generation)
+          and state.sharedLockLedgerSameConnectable,
+      ...state
+    },
+  }
+
+  // execute_for_manifest retains its shared lease across the synchronous data
+  // callback, then re-observes both executable content and a concrete
+  // RUNNING/PAUSED serving state before releasing the buffered result.
+  action bufferPreparedDataCallbackResult(generation) = all {
+    generation.in(GENERATIONS),
+    not(state.preparedDataCallbackResultBuffered),
+    preparedDataReadAdmissible(state, generation),
+    state' = {
+      preparedDataCallbackExpectedGeneration: generation,
+      preparedDataCallbackResultBuffered: true,
+      preparedDataCallbackPostProbeExact: false,
+      preparedDataCallbackResultDelivered: false,
+      preparedDataCallbackResultDiscarded: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  action postVerifyPreparedDataCallback = all {
+    state.preparedDataCallbackResultBuffered,
+    state.sharedReadLeases > 0,
+    not(state.exclusiveMutationLease),
+    state' = {
+      preparedDataCallbackResultBuffered: false,
+      preparedDataCallbackPostProbeExact:
+        preparedDataReadAdmissible(
+          state,
+          state.preparedDataCallbackExpectedGeneration
+        ),
+      preparedDataCallbackResultDelivered:
+        preparedDataReadAdmissible(
+          state,
+          state.preparedDataCallbackExpectedGeneration
+        ),
+      preparedDataCallbackResultDiscarded:
+        not(preparedDataReadAdmissible(
+          state,
+          state.preparedDataCallbackExpectedGeneration
+        )),
+      lastError:
+        if (preparedDataReadAdmissible(
+          state,
+          state.preparedDataCallbackExpectedGeneration
+        ))
+          NoError
+        else
+          ControllerDrift,
+      ...state
+    },
+  }
+
+  action configureInvalidHttpReadTimeout = all {
+    not(state.subscriptionReadInFlight),
+    not(state.subscriptionReadBatchBuffered),
+    state' = {
+      httpReadTimeoutFinitePositive: false,
+      lastError: HttpTimeoutInvalid,
+      ...state
+    },
+  }
+
+  action configureInvalidHttpConnectTimeout = all {
+    not(state.subscriptionReadInFlight),
+    not(state.subscriptionReadBatchBuffered),
+    state' = {
+      httpConnectTimeoutFinitePositive: false,
+      lastError: HttpTimeoutInvalid,
+      ...state
+    },
+  }
+
+  action restoreFinitePositiveHttpTimeouts = all {
+    not(state.subscriptionReadInFlight),
+    not(state.subscriptionReadBatchBuffered),
+    state' = {
+      httpReadTimeoutFinitePositive: true,
+      httpConnectTimeoutFinitePositive: true,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // This transition includes the exact pre-read RUNNING/content probe and
+  // releases only this subscription's shared lease before the SDK may block.
+  // Another prepared reader may still own a different shared lease.
+  action beginSubscriptionHttpRead(generation) = all {
+    generation.in(GENERATIONS),
+    not(state.subscriptionReadInFlight),
+    not(state.subscriptionReadBatchBuffered),
+    preparedSubscriptionReadAdmissible(state, generation),
+    state' = {
+      sharedReadLeases: state.sharedReadLeases - 1,
+      subscriptionReadInFlight: true,
+      subscriptionReadOwnsSharedLease: false,
+      subscriptionReadExpectedGeneration: generation,
+      subscriptionReadPreProbeExact: true,
+      subscriptionReadBatchBuffered: false,
+      subscriptionReadPostProbeExact: false,
+      subscriptionReadBatchDelivered: false,
+      subscriptionReadBatchDiscarded: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  action completeSubscriptionHttpRead = all {
+    state.subscriptionReadInFlight,
+    state' = {
+      subscriptionReadInFlight: false,
+      subscriptionReadOwnsSharedLease: false,
+      subscriptionReadBatchBuffered: true,
+      ...state
+    },
+  }
+
+  // The post-read probe owns a newly acquired short shared lease. A mutation
+  // or tag-stable executable drift that won during the network read makes the
+  // exact predicate false, discarding rather than yielding the buffered batch.
+  action postProbeSubscriptionHttpRead = all {
+    state.subscriptionReadBatchBuffered,
+    state.sharedReadLeases > 0,
+    not(state.exclusiveMutationLease),
+    state' = {
+      subscriptionReadBatchBuffered: false,
+      subscriptionReadPostProbeExact:
+        preparedSubscriptionReadAdmissible(
+          state,
+          state.subscriptionReadExpectedGeneration
+        ),
+      subscriptionReadBatchDelivered:
+        preparedSubscriptionReadAdmissible(
+          state,
+          state.subscriptionReadExpectedGeneration
+        ),
+      subscriptionReadBatchDiscarded:
+        not(preparedSubscriptionReadAdmissible(
+          state,
+          state.subscriptionReadExpectedGeneration
+        )),
+      lastError:
+        if (preparedSubscriptionReadAdmissible(
+          state,
+          state.subscriptionReadExpectedGeneration
+        ))
+          NoError
+        else
+          ControllerDrift,
+      ...state
+    },
+  }
+
+  // Built-in lock/ledger components share the lock-owning SQLAlchemy session
+  // only for object-identical connectables. Distinct connectables retain the
+  // generic shared-lock plus independent ledger-pool path.
+  action configureDistinctLockAndLedgerConnectables = all {
+    state.sharedReadLeases == 0,
+    not(state.exclusiveMutationLease),
+    state' = {
+      sharedLockLedgerSameConnectable: false,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      ...state
+    },
+  }
+
+  // Facade preparation copies every concrete PostgreSQL ledger location into
+  // its default reader, including a non-default physical ownership table.
+  action configureCustomOwnershipTable(tableId) = all {
+    tableId.in(Set(1, 2)),
+    state.controlDurableGeneration == 0,
+    not(state.exclusiveMutationLease),
+    state.sharedReadLeases == 0,
+    state' = {
+      ledgerOwnershipTableId: tableId,
+      inspectionReaderOwnershipTableId: tableId,
+      ...state
+    },
+  }
+
+  // A foreign logical pipeline may claim an otherwise unowned physical ID.
+  // Target admission must observe and reject this global conflict.
+  action claimPhysicalIdForForeignPipeline(pipelineId) = all {
+    pipelineId.in(PHYSICAL_PIPELINE_IDS),
+    state.physicalOwner.get(pipelineId) == PhysicalUnowned,
+    not(pipelineId.in(state.controlPriorPhysicalIds)),
+    state' = {
+      physicalOwner: state.physicalOwner.set(
+        pipelineId,
+        PhysicalOwnedByForeign
+      ),
+      ...state
+    },
+  }
+
+  action rotateDeploymentIdentityKeyWithoutMigration = all {
+    state' = {
+      deploymentIdentityKeyShared: false,
+      keyedIdentitiesAuthenticated: false,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      ...state
+    },
+  }
+
+  action restoreDeploymentIdentityKey = all {
+    state' = {
+      deploymentIdentityKeyShared: true,
+      keyedIdentitiesAuthenticated: true,
+      ...state
+    },
+  }
+
+  // Feldera's builder can consult process environment outside its constructor.
+  // Either effective override changes compiler inputs without changing the
+  // authenticated CompiledProgram and is therefore rejected before deploy.
+  action observeRuntimeVersionEnvironmentOverride = all {
+    not(state.deployed),
+    state.status.in(Set(NotFound, Failed)),
+    state' = {
+      runtimeVersionOverridePresent: true,
+      programValidation: ValidationNotRun,
+      deploymentEnabled: false,
+      preflightRevalidated: false,
+      lastError: RuntimeOverrideRejected,
+      ...state
+    },
+  }
+
+  action observePlatformCompilerEnvironmentOverride = all {
+    not(state.deployed),
+    state.status.in(Set(NotFound, Failed)),
+    state' = {
+      platformCompilerOverridePresent: true,
+      programValidation: ValidationNotRun,
+      deploymentEnabled: false,
+      preflightRevalidated: false,
+      lastError: RuntimeOverrideRejected,
+      ...state
+    },
+  }
+
+  action clearRuntimeCompilerEnvironmentOverrides = all {
+    not(state.deployed),
+    state' = {
+      runtimeVersionOverridePresent: false,
+      platformCompilerOverridePresent: false,
+      programValidation: ValidationNotRun,
+      deploymentEnabled: false,
+      preflightRevalidated: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  action omitExplicitPinnedRuntimeConfiguration = all {
+    not(state.deployed),
+    state.status.in(Set(NotFound, Failed)),
+    state' = {
+      submittedNormalizedRuntimeConfigIdentity: 0,
+      runtimeConfigSubmittedExplicitly: false,
+      programValidation: ValidationNotRun,
+      deploymentEnabled: false,
+      preflightRevalidated: false,
+      lastError: DeploymentContractRejected,
+      ...state
+    },
+  }
+
+  action restoreExplicitPinnedRuntimeConfiguration = all {
+    not(state.deployed),
+    state' = {
+      submittedNormalizedRuntimeConfigIdentity:
+        state.desiredNormalizedRuntimeConfigIdentity,
+      runtimeConfigDerivedLocally: true,
+      runtimeConfigSubmittedExplicitly: true,
+      programValidation: ValidationNotRun,
+      deploymentEnabled: false,
+      preflightRevalidated: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // The keyed tags remain unchanged while one bound executable input differs.
+  // The aggregate covers exact SQL, both UDF inputs, and the pinned program
+  // configuration. Full runtime-root equality is modeled independently below.
+  action driftDeployedExecutableContentWithoutChangingTags = all {
+    state.deployed,
+    state.deployedProgramIdentity == state.desiredProgramIdentity,
+    state' = {
+      deployedExecutableContentIdentity:
+        if (state.desiredProgramIdentity == 1) 2 else 1,
+      deployedExecutableObservationAtomic: true,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action observeIncompleteDeployedExecutableContent = all {
+    state.deployed,
+    state' = {
+      deployedExecutableObservationAtomic: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  // The pinned runtime root is exact. These perturbations retain SQL/UDF/tags
+  // while changing only a server default leaf or the root shape.
+  action driftDeployedNormalizedRuntimeConfigRoot = all {
+    state.deployed,
+    state.deployedNormalizedRuntimeConfigIdentity
+      == state.desiredNormalizedRuntimeConfigIdentity,
+    state' = {
+      deployedNormalizedRuntimeConfigIdentity: 2,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  // ABA perturbations restore tags and executable content. UUID change proves
+  // delete/recreate; version advance under the same UUID proves mutate/restore.
+  action deleteRecreateDeployedBackendWithSameContentAndTags = all {
+    state.deployed,
+    state.deployedBackendPipelineUuid > 0,
+    state' = {
+      deployedBackendPipelineUuid:
+        if (state.deployedBackendPipelineUuid == 1) 2 else 1,
+      deployedBackendCoreVersion: 1,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action mutateRestoreDeployedBackendWithSameContentAndTags = all {
+    state.deployed,
+    state.deployedBackendPipelineUuid > 0,
+    state.deployedBackendCoreVersion < 6,
+    state' = {
+      deployedBackendCoreVersion:
+        state.deployedBackendCoreVersion + 1,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  // Migration may expose a pre-amendment row with no UUID/version. It remains
+  // observable for diagnosis but can authorize neither reuse nor reads.
+  action observeLegacyLedgerWithoutBackendIdentity = all {
+    state.ledgerGeneration > 0,
+    state' = {
+      status: Failed,
+      initialized: false,
+      ledgerBackendPipelineUuid: 0,
+      ledgerBackendCoreVersion: 0,
+      ledgerBackendIdentityTrusted: false,
+      deploymentEnabled: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action driftControlExecutableContentWithoutChangingIdentity = all {
+    state.controlBackendIdentity == ControlBackendPrior,
+    state.controlDurableGeneration > 0,
+    state' = {
+      controlBackendExecutableContentIdentity:
+        if (state.controlPriorProgramIdentity == 1) 2 else 1,
+      controlBackendExecutableObservationAtomic: true,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action observeIncompleteControlExecutableContent = all {
+    state.controlBackendIdentity == ControlBackendPrior,
+    state.controlDurableGeneration > 0,
+    state' = {
+      controlBackendExecutableObservationAtomic: false,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action driftControlNormalizedRuntimeConfigRoot = all {
+    state.controlBackendIdentity == ControlBackendPrior,
+    state.controlDurableGeneration > 0,
+    state' = {
+      controlBackendNormalizedRuntimeConfigIdentity: 2,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action deleteRecreateControlBackendWithSameContentAndTags = all {
+    state.controlBackendIdentity == ControlBackendPrior,
+    state.controlBackendPipelineUuid > 0,
+    state' = {
+      controlBackendPipelineUuid:
+        if (state.controlBackendPipelineUuid == 1) 2 else 1,
+      controlBackendCoreVersion: 1,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action mutateRestoreControlBackendWithSameContentAndTags = all {
+    state.controlBackendIdentity == ControlBackendPrior,
+    state.controlBackendPipelineUuid > 0,
+    state.controlBackendCoreVersion < 6,
+    state' = {
+      controlBackendCoreVersion:
+        state.controlBackendCoreVersion + 1,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  action observeLegacyControlLedgerWithoutBackendIdentity = all {
+    state.controlDurableGeneration > 0,
+    state.controlBackendIdentity == ControlBackendPrior,
+    state' = {
+      controlDurableBackendPipelineUuid: 0,
+      controlDurableBackendCoreVersion: 0,
+      controlDurableBackendIdentityTrusted: false,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      lastError: ControllerDrift,
+      ...state
+    },
+  }
+
+  // Preparing a target changes no backend or ledger state. Same physical IDs
+  // model SQL/view changes; changed IDs model publication/table/endpoint
+  // identity changes whose target state must already be clean.
+  action configureNextSameIdentityControlTarget = all {
+    state.controlDurableGeneration > 0,
+    state.controlDurableGeneration < 3,
+    not(state.pipelineNameTombstoned),
+    not(state.controlBackendRunning),
+    not(state.controlBackendPaused),
+    state.controlBackendIdentity.in(Set(
+      ControlBackendPrior,
+      ControlBackendMissing
+    )),
+    state' = {
+      controlTargetGeneration:
+        state.controlDurableGeneration + 1,
+      controlTargetManifestIdentity:
+        state.controlDurableGeneration + 1,
+      controlTargetProgramIdentity:
+        state.controlDurableGeneration + 1,
+      controlTargetPhysicalIds:
+        state.controlPriorPhysicalIds,
+      resetDestructiveAcknowledged: false,
+      controlStartAcknowledged: false,
+      decommissionDestructiveAcknowledged: false,
+      verifiedResetCompleted: false,
+      resetMayBePartial: false,
+      resnapshotTokenPresent: false,
+      tokenPriorGeneration: 0,
+      tokenPriorManifestIdentity: 0,
+      tokenPriorProgramIdentity: 0,
+      tokenPriorPhysicalIds: Set(),
+      tokenTargetGeneration: 0,
+      tokenTargetManifestIdentity: 0,
+      tokenTargetProgramIdentity: 0,
+      tokenTargetPhysicalIds: Set(),
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      pendingTargetBackendObservedBeforeReassert: false,
+      controlCausalPipelineUuid: 0,
+      controlCausalCoreVersion: 0,
+      controlDeployResponseCausal: false,
+      controlDesiredBodyCausallyReasserted: false,
+      ...state
+    },
+  }
+
+  action configureNextChangedIdentityControlTarget = all {
+    state.controlDurableGeneration == 1,
+    not(state.pipelineNameTombstoned),
+    not(state.controlBackendRunning),
+    not(state.controlBackendPaused),
+    state.controlBackendIdentity.in(Set(
+      ControlBackendPrior,
+      ControlBackendMissing
+    )),
+    state' = {
+      controlTargetGeneration: 2,
+      controlTargetManifestIdentity: 2,
+      controlTargetProgramIdentity: 2,
+      controlTargetPhysicalIds: Set(1),
+      resetDestructiveAcknowledged: false,
+      controlStartAcknowledged: false,
+      decommissionDestructiveAcknowledged: false,
+      verifiedResetCompleted: false,
+      resetMayBePartial: false,
+      resnapshotTokenPresent: false,
+      tokenPriorGeneration: 0,
+      tokenPriorManifestIdentity: 0,
+      tokenPriorProgramIdentity: 0,
+      tokenPriorPhysicalIds: Set(),
+      tokenTargetGeneration: 0,
+      tokenTargetManifestIdentity: 0,
+      tokenTargetProgramIdentity: 0,
+      tokenTargetPhysicalIds: Set(),
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      pendingTargetBackendObservedBeforeReassert: false,
+      controlCausalPipelineUuid: 0,
+      controlCausalCoreVersion: 0,
+      controlDeployResponseCausal: false,
+      controlDesiredBodyCausallyReasserted: false,
+      ...state
+    },
+  }
+
+  action configureCurrentGenerationControlReset = all {
+    state.controlDurableGeneration > 0,
+    not(state.pipelineNameTombstoned),
+    not(state.controlBackendRunning),
+    not(state.controlBackendPaused),
+    state.controlBackendIdentity.in(Set(
+      ControlBackendPrior,
+      ControlBackendMissing
+    )),
+    state' = {
+      controlTargetGeneration: state.controlDurableGeneration,
+      controlTargetManifestIdentity:
+        state.controlDurableManifestIdentity,
+      controlTargetProgramIdentity:
+        state.controlPriorProgramIdentity,
+      controlTargetPhysicalIds:
+        state.controlPriorPhysicalIds,
+      resetDestructiveAcknowledged: false,
+      controlStartAcknowledged: false,
+      decommissionDestructiveAcknowledged: false,
+      verifiedResetCompleted: false,
+      resetMayBePartial: false,
+      resnapshotTokenPresent: false,
+      tokenPriorGeneration: 0,
+      tokenPriorManifestIdentity: 0,
+      tokenPriorProgramIdentity: 0,
+      tokenPriorPhysicalIds: Set(),
+      tokenTargetGeneration: 0,
+      tokenTargetManifestIdentity: 0,
+      tokenTargetProgramIdentity: 0,
+      tokenTargetPhysicalIds: Set(),
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      ...state
+    },
+  }
+
+  action acknowledgeControlResetDestruction = all {
+    state' = {
+      resetDestructiveAcknowledged: true,
+      ...state
+    },
+  }
+
+  action acknowledgeControlStartResnapshot = all {
+    state' = {
+      controlStartAcknowledged: true,
+      ...state
+    },
+  }
+
+  action acknowledgeControlDecommissionDestruction = all {
+    state' = {
+      decommissionDestructiveAcknowledged: true,
+      ...state
+    },
+  }
+
+  action makeTargetConnectorStateDirty(pipelineId) = all {
+    pipelineId.in(state.controlTargetPhysicalIds),
+    state' = {
+      connectorSlotsPresent:
+        state.connectorSlotsPresent.set(pipelineId, true),
+      connectorRowsPresent:
+        state.connectorRowsPresent.set(pipelineId, true),
+      ...state
+    },
+  }
+
+  // Slot drops survive SQL rollback. This transition deliberately leaves ETL
+  // rows so exact retry is the only safe completion path.
+  action failResetAfterNontransactionalSlotDrop = all {
+    resetForResnapshotAdmissible(state),
+    state.controlPriorPhysicalIds.size() > 0,
+    state' = {
+      connectorSlotsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            false
+          else
+            state.connectorSlotsPresent.get(pipelineId)
+        ),
+      connectorRowsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            true
+          else
+            state.connectorRowsPresent.get(pipelineId)
+        ),
+      verifiedResetCompleted: false,
+      resetMayBePartial: true,
+      resnapshotTokenPresent: false,
+      tokenPriorGeneration: 0,
+      tokenPriorManifestIdentity: 0,
+      tokenPriorProgramIdentity: 0,
+      tokenPriorPhysicalIds: Set(),
+      tokenTargetGeneration: 0,
+      tokenTargetManifestIdentity: 0,
+      tokenTargetProgramIdentity: 0,
+      tokenTargetPhysicalIds: Set(),
+      ...state
+    },
+  }
+
+  action finishVerifiedControlReset = all {
+    resetForResnapshotAdmissible(state),
+    state' = {
+      connectorSlotsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            false
+          else
+            state.connectorSlotsPresent.get(pipelineId)
+        ),
+      connectorRowsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            false
+          else
+            state.connectorRowsPresent.get(pipelineId)
+        ),
+      verifiedResetCompleted: true,
+      resetMayBePartial: false,
+      resnapshotTokenPresent: true,
+      resnapshotTokenAuthenticationValid: true,
+      tokenPriorProgramRevalidated: true,
+      tokenPriorGeneration: state.controlDurableGeneration,
+      tokenPriorManifestIdentity:
+        state.controlDurableManifestIdentity,
+      tokenPriorProgramIdentity:
+        state.controlPriorProgramIdentity,
+      tokenPriorCompiledProgramIdentity:
+        state.controlPriorProgramIdentity,
+      tokenPriorPhysicalIds: state.controlPriorPhysicalIds,
+      tokenTargetGeneration: state.controlTargetGeneration,
+      tokenTargetManifestIdentity:
+        state.controlTargetManifestIdentity,
+      tokenTargetProgramIdentity:
+        state.controlTargetProgramIdentity,
+      tokenTargetPhysicalIds: state.controlTargetPhysicalIds,
+      ...state
+    },
+  }
+
+  action loseProcessLocalResnapshotToken = all {
+    state.resnapshotTokenPresent,
+    state' = {
+      verifiedResetCompleted: false,
+      resnapshotTokenPresent: false,
+      resnapshotTokenAuthenticationValid: false,
+      tokenPriorProgramRevalidated: false,
+      tokenPriorGeneration: 0,
+      tokenPriorManifestIdentity: 0,
+      tokenPriorProgramIdentity: 0,
+      tokenPriorCompiledProgramIdentity: 0,
+      tokenPriorPhysicalIds: Set(),
+      tokenTargetGeneration: 0,
+      tokenTargetManifestIdentity: 0,
+      tokenTargetProgramIdentity: 0,
+      tokenTargetPhysicalIds: Set(),
+      ...state
+    },
+  }
+
+  action changeTargetIdentityAfterToken = all {
+    state.resnapshotTokenPresent,
+    state.controlTargetManifestIdentity < 3,
+    state' = {
+      controlTargetManifestIdentity:
+        state.controlTargetManifestIdentity + 1,
+      controlTargetProgramIdentity:
+        state.controlTargetProgramIdentity + 1,
+      ...state
+    },
+  }
+
+  // The concrete token HMAC covers every prior/target binding and the
+  // serialized prior CompiledProgram facts. These actions model a hostile
+  // object.__setattr__ bypass: fields change but the stored authentication tag
+  // does not, so admission must reject the token.
+  action tamperResnapshotTokenTargetBinding = all {
+    state.resnapshotTokenPresent,
+    state.tokenTargetManifestIdentity < 3,
+    state' = {
+      tokenTargetManifestIdentity:
+        state.tokenTargetManifestIdentity + 1,
+      resnapshotTokenAuthenticationValid: false,
+      ...state
+    },
+  }
+
+  action tamperResnapshotTokenPriorCompiledProgram = all {
+    state.resnapshotTokenPresent,
+    state' = {
+      tokenPriorCompiledProgramIdentity:
+        if (state.tokenPriorProgramIdentity == 1) 2 else 1,
+      tokenPriorProgramRevalidated: false,
+      resnapshotTokenAuthenticationValid: false,
+      ...state
+    },
+  }
+
+  // Backend success does not yet mutate the ledger. Every attempt submits the
+  // complete desired body in an exact PUT and retains that direct response as
+  // its sole UUID/version authority. Seeing an exact stopped pending target
+  // after uncertainty changes only the diagnostic flag: the target is
+  // reasserted and its new causal response replaces the observation.
+  action deployControlTargetBackend = all {
+    controlApplyAdmissible(state),
+    state.controlBackendIdentity.in(Set(
+      ControlBackendMissing,
+      ControlBackendPrior,
+      ControlBackendTarget
+    )),
+    state.controlBackendCoreVersion < 6,
+    state' = {
+      pendingTargetBackendObservedBeforeReassert:
+        state.controlBackendIdentity == ControlBackendTarget,
+      controlBackendIdentity: ControlBackendTarget,
+      controlBackendExecutableContentIdentity:
+        state.controlTargetProgramIdentity,
+      controlBackendExecutableObservationAtomic: true,
+      controlBackendNormalizedRuntimeConfigIdentity:
+        state.submittedNormalizedRuntimeConfigIdentity,
+      controlBackendPipelineUuid:
+        if (state.controlBackendPipelineUuid > 0)
+          state.controlBackendPipelineUuid
+        else
+          1,
+      controlBackendCoreVersion:
+        state.controlBackendCoreVersion + 1,
+      controlCausalPipelineUuid:
+        if (state.controlBackendPipelineUuid > 0)
+          state.controlBackendPipelineUuid
+        else
+          1,
+      controlCausalCoreVersion:
+        state.controlBackendCoreVersion + 1,
+      controlDeployResponseCausal: true,
+      controlDesiredBodyCausallyReasserted: true,
+      controlBackendRunning: false,
+      controlBackendPaused: false,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      ...state
+    },
+  }
+
+  action commitControlLedgerAndOwnership = all {
+    controlApplyAdmissible(state),
+    state.controlBackendIdentity == ControlBackendTarget,
+    controlBackendIdentityMatchesCausalTarget(state),
+    state' = {
+      controlDurableGeneration: state.controlTargetGeneration,
+      controlDurableManifestIdentity:
+        state.controlTargetManifestIdentity,
+      controlPriorProgramIdentity:
+        state.controlTargetProgramIdentity,
+      controlDurableBackendPipelineUuid:
+        state.controlCausalPipelineUuid,
+      controlDurableBackendCoreVersion:
+        state.controlCausalCoreVersion,
+      controlDurableBackendIdentityTrusted: true,
+      controlPriorPhysicalIds:
+        state.controlTargetPhysicalIds,
+      physicalOwner: ownershipAfterTargetCommit(state),
+      controlBackendIdentity: ControlBackendPrior,
+      controlCausalPipelineUuid: 0,
+      controlCausalCoreVersion: 0,
+      controlDeployResponseCausal: false,
+      controlDesiredBodyCausallyReasserted: false,
+      controlBackendRunning: false,
+      controlBackendPaused: false,
+      resetDestructiveAcknowledged: false,
+      controlStartAcknowledged: false,
+      decommissionDestructiveAcknowledged: false,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      ...state
+    },
+  }
+
+  action requestControlStartRunning = all {
+    not(state.controlBackendRunning),
+    not(state.controlBackendPaused),
+    state' = {
+      controlStartPausedRequested: false,
+      controlStartResponseUncertain: false,
+      controlStartRetryRecovered: false,
+      ...state
+    },
+  }
+
+  action requestControlStartPaused = all {
+    not(state.controlBackendRunning),
+    not(state.controlBackendPaused),
+    state' = {
+      controlStartPausedRequested: true,
+      controlStartResponseUncertain: false,
+      controlStartRetryRecovered: false,
+      ...state
+    },
+  }
+
+  action startControlBackend = all {
+    controlStartAdmissible(state),
+    state' = {
+      controlBackendRunning:
+        not(state.controlStartPausedRequested),
+      controlBackendPaused:
+        state.controlStartPausedRequested,
+      controlStartMutationIssued: true,
+      controlStartResponseUncertain: false,
+      controlStartRetryRecovered: false,
+      connectorSlotsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            true
+          else
+            state.connectorSlotsPresent.get(pipelineId)
+        ),
+      connectorRowsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            true
+          else
+            state.connectorRowsPresent.get(pipelineId)
+        ),
+      controlStartAcknowledged: false,
+      ...state
+    },
+  }
+
+  // The server may reach RUNNING or PAUSED before the caller receives the
+  // start result. Connector state is now expected to be non-pristine.
+  action loseControlStartResponseAfterApplied = all {
+    state.controlStartMutationIssued,
+    controlBackendAtRequestedStartState(state),
+    not(state.controlStartResponseUncertain),
+    state' = {
+      controlStartResponseUncertain: true,
+      controlStartRetryRecovered: false,
+      ...state
+    },
+  }
+
+  // Retry authenticates acknowledgement/token/ledger/backend before checking
+  // the target state. Exact already-achieved target is a no-op and deliberately
+  // does not re-run the clean-state prerequisite for a real start mutation.
+  action retryExactTargetControlStart = all {
+    state.exclusiveMutationLease,
+    state.controlLiveValidationRevision
+      == state.controlObservationRevision,
+    state.controlStartResponseUncertain,
+    state.controlStartAcknowledged,
+    deploymentIdentitiesAdmissible(state),
+    controlBackendExecutableMatchesClassifiedIdentity(state),
+    state.controlDurableGeneration
+      == state.controlTargetGeneration,
+    state.controlDurableManifestIdentity
+      == state.controlTargetManifestIdentity,
+    state.controlPriorProgramIdentity
+      == state.controlTargetProgramIdentity,
+    state.controlBackendIdentity == ControlBackendPrior,
+    controlBackendAtRequestedStartState(state),
+    (state.controlTargetGeneration == 1)
+      or resnapshotTokenMatchesTarget(state),
+    state' = {
+      controlStartAcknowledged: false,
+      controlStartResponseUncertain: false,
+      controlStartRetryRecovered: true,
+      ...state
+    },
+  }
+
+  action resumeControlBackend = all {
+    controlResumeAdmissible(state),
+    state' = {
+      controlBackendRunning: true,
+      controlBackendPaused: false,
+      ...state
+    },
+  }
+
+  action forceStopControlBackend = all {
+    state.controlBackendIdentity == ControlBackendPrior,
+    controlBackendExecutableMatchesClassifiedIdentity(state),
+    state.controlBackendRunning or state.controlBackendPaused,
+    state' = {
+      controlBackendRunning: false,
+      controlBackendPaused: false,
+      controlStartMutationIssued: false,
+      controlStartResponseUncertain: false,
+      controlStartRetryRecovered: false,
+      ...state
+    },
+  }
+
+  // Connector-state reset commits outside the logical ledger. A process can
+  // fail here before backend deletion and tombstone release; the old durable
+  // admission and exact stopped backend remain externally admissible.
+  action resetExternalCdcStateBeforeDecommissionTransition = all {
+    controlDecommissionAdmissible(state),
+    state' = {
+      connectorSlotsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            false
+          else
+            state.connectorSlotsPresent.get(pipelineId)
+        ),
+      connectorRowsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            false
+          else
+            state.connectorRowsPresent.get(pipelineId)
+        ),
+      decommissionDestructiveAcknowledged: false,
+      ...state
+    },
+  }
+
+  // Deletion can succeed before ledger release. Ownership remains until the
+  // retry commits the tombstone.
+  action deleteBackendBeforeTombstoneCommit = all {
+    state.exclusiveMutationLease,
+    state.sharedReadLeases == 0,
+    state.controlLiveValidationRevision
+      == state.controlObservationRevision,
+    postgresObservedIdentityMatchesManifest(state),
+    state.controlDurableGeneration > 0,
+    not(state.pipelineNameTombstoned),
+    state.controlBackendIdentity == ControlBackendPrior,
+    controlBackendExecutableMatchesClassifiedIdentity(state),
+    not(state.controlBackendRunning),
+    not(state.controlBackendPaused),
+    state' = {
+      controlBackendIdentity: ControlBackendMissing,
+      controlBackendExecutableContentIdentity: 0,
+      controlBackendExecutableObservationAtomic: false,
+      controlBackendNormalizedRuntimeConfigIdentity: 0,
+      controlBackendPipelineUuid: 0,
+      controlBackendCoreVersion: 0,
+      controlCausalPipelineUuid: 0,
+      controlCausalCoreVersion: 0,
+      controlDeployResponseCausal: false,
+      controlDesiredBodyCausallyReasserted: false,
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      ...state
+    },
+  }
+
+  action decommissionControlPipeline = all {
+    controlDecommissionAdmissible(state),
+    state' = {
+      connectorSlotsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            false
+          else
+            state.connectorSlotsPresent.get(pipelineId)
+        ),
+      connectorRowsPresent:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (pipelineId.in(state.controlPriorPhysicalIds))
+            false
+          else
+            state.connectorRowsPresent.get(pipelineId)
+        ),
+      physicalOwner:
+        PHYSICAL_PIPELINE_IDS.mapBy(pipelineId =>
+          if (
+            state.physicalOwner.get(pipelineId)
+              == PhysicalOwnedByCurrent
+          )
+            PhysicalUnowned
+          else
+            state.physicalOwner.get(pipelineId)
+        ),
+      controlPriorPhysicalIds: Set(),
+      controlBackendIdentity: ControlBackendMissing,
+      controlBackendExecutableContentIdentity: 0,
+      controlBackendExecutableObservationAtomic: false,
+      controlBackendNormalizedRuntimeConfigIdentity: 0,
+      controlBackendPipelineUuid: 0,
+      controlBackendCoreVersion: 0,
+      controlCausalPipelineUuid: 0,
+      controlCausalCoreVersion: 0,
+      controlDeployResponseCausal: false,
+      controlDesiredBodyCausallyReasserted: false,
+      controlBackendRunning: false,
+      controlBackendPaused: false,
+      pipelineNameTombstoned: true,
+      resetDestructiveAcknowledged: false,
+      controlStartAcknowledged: false,
+      decommissionDestructiveAcknowledged: false,
+      verifiedResetCompleted: false,
+      resetMayBePartial: false,
+      resnapshotTokenPresent: false,
+      tokenPriorGeneration: 0,
+      tokenPriorManifestIdentity: 0,
+      tokenPriorProgramIdentity: 0,
+      tokenPriorPhysicalIds: Set(),
+      tokenTargetGeneration: 0,
+      tokenTargetManifestIdentity: 0,
+      tokenTargetProgramIdentity: 0,
+      tokenTargetPhysicalIds: Set(),
+      lastPreparedReadAdmitted: false,
+      lastPreparedReadUsedLockSession: false,
+      decommissionCommitOutcomeUncertain: false,
+      decommissionRetryObservedCommittedTombstone: false,
+      ...state
+    },
+  }
+
+  // PostgreSQL may commit the release while the client observes an error.
+  // Durable state is already the exact ownership-free tombstone; only the
+  // acknowledgement of that result is uncertain.
+  action loseCommittedDecommissionResult = all {
+    state.pipelineNameTombstoned,
+    state.controlBackendIdentity == ControlBackendMissing,
+    state.controlPriorPhysicalIds.size() == 0,
+    not(state.decommissionCommitOutcomeUncertain),
+    state' = {
+      decommissionCommitOutcomeUncertain: true,
+      decommissionRetryObservedCommittedTombstone: false,
+      ...state
+    },
+  }
+
+  // An exact retry probes the ledger before attempting another deletion. It
+  // recognizes only the same keyed generation/manifest tombstone, with no
+  // physical ownership and no backend, as a completed operation.
+  action retryCommittedDecommissionTombstone = all {
+    state.exclusiveMutationLease,
+    state.decommissionDestructiveAcknowledged,
+    state.decommissionCommitOutcomeUncertain,
+    state.pipelineNameTombstoned,
+    state.controlDurableGeneration
+      == state.controlTargetGeneration,
+    state.controlDurableManifestIdentity
+      == state.controlTargetManifestIdentity,
+    state.controlPriorProgramIdentity
+      == state.controlTargetProgramIdentity,
+    state.controlBackendIdentity == ControlBackendMissing,
+    state.controlPriorPhysicalIds.size() == 0,
+    PHYSICAL_PIPELINE_IDS.forall(pipelineId =>
+      state.physicalOwner.get(pipelineId)
+        != PhysicalOwnedByCurrent
+    ),
+    state' = {
+      decommissionDestructiveAcknowledged: false,
+      decommissionCommitOutcomeUncertain: false,
+      decommissionRetryObservedCommittedTombstone: true,
+      ...state
+    },
+  }
+
+  // The high-level plan may calculate hashes, contracts, preflight summaries,
+  // and output-only setup statements. Its frame excludes every modeled
+  // PostgreSQL, backend, ledger, lifecycle, queue, and DDL mutation. For a
+  // generation above one, its safe report exposes both acknowledgement flags
+  // and the exact RESNAPSHOT_ACKNOWLEDGEMENT_REQUIRED blocker.
+  action planNativePostgresPipeline = all {
+    not(state.ledgerLockHeld),
+    state' = {
+      planCompleted: true,
+      planObservedRevision: state.controlObservationRevision,
+      planMutationFree: true,
+      planExecutedSetupDdl: false,
+      planResnapshotBlocked:
+        state.generationResnapshotRequired
+          and not(state.generationResnapshotAcknowledged),
+      lastError:
+        if (
+          state.generationResnapshotRequired
+            and not(state.generationResnapshotAcknowledged)
+        )
+          ResnapshotAcknowledgementRequired
+        else
+          NoError,
+      ...state
+    },
+  }
+
+  // plan(...)/prepare(...) receive this literal independently of lifecycle
+  // start. It records caller intent for the currently configured generation;
+  // it proves no completed resnapshot and grants no mutation authority.
+  action acknowledgeGenerationResnapshot = all {
+    state.desiredGeneration > 1,
+    state.generationResnapshotRequired,
+    not(state.ledgerLockHeld),
+    state.status.in(Set(NotFound, Failed)),
+    state' = {
+      generationResnapshotAcknowledged: true,
+      planCompleted: false,
+      planResnapshotBlocked: false,
+      deploymentEnabled: false,
+      preflightRevalidated: false,
+      programValidation: ValidationNotRun,
+      validatedSchemaVersion: -1,
+      validatedGeneration: 0,
+      validatedManifestIdentity: 0,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // Inspection stores advisory point-in-time evidence only. The disposition is
+  // recomputed from current observations and can become stale immediately.
+  action inspectDeployment = all {
+    state.planCompleted,
+    not(state.ledgerLockHeld),
+    state' = {
+      inspectionCompleted: true,
+      inspectionDisposition:
+        expectedInspectionDisposition(state),
+      inspectionReason: expectedInspectionReason(state),
+      inspectionObservedRevision:
+        state.controlObservationRevision,
+      inspectionMutationFree: true,
+      inspectionAuthoritative: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // These actions represent each ownership-drift class that the read-only
+  // inspector must classify without mutation. Lists are the exact sorted
+  // unsigned physical IDs returned by the ledger reader; the consistency flag
+  // abstracts each row's generation/keyed-manifest equality with the logical
+  // ledger row.
+  action observeOrphanInspectionOwnership = all {
+    state.ledgerGeneration == 0,
+    state.ledgerPostgresPhysicalIds.length() == 0,
+    state' = {
+      ledgerPostgresPhysicalIds: List(0),
+      ledgerOwnershipRowsConsistent: true,
+      ...state
+    },
+  }
+
+  action observeMissingInspectionOwnership = all {
+    state.ledgerGeneration > 0,
+    state' = {
+      ledgerPostgresPhysicalIds: List(),
+      ledgerOwnershipRowsConsistent: true,
+      ...state
+    },
+  }
+
+  action observeWrongPhysicalInspectionOwnership = all {
+    state.ledgerGeneration > 0,
+    state.desiredPostgresPhysicalIds == List(0),
+    state' = {
+      ledgerPostgresPhysicalIds: List(1),
+      ledgerOwnershipRowsConsistent: true,
+      ...state
+    },
+  }
+
+  action observeMismatchedInspectionOwnershipIdentity = all {
+    state.ledgerGeneration > 0,
+    state.ledgerPostgresPhysicalIds.length() > 0,
+    state' = {
+      ledgerOwnershipRowsConsistent: false,
+      ...state
+    },
+  }
+
+  // This abstracts any relevant external state change between inspect and
+  // apply, or live source/publication drift while a pipeline is serving. It
+  // deliberately does not bless or rewrite the old disposition. Prepared
+  // reads do not consume this revision; that is the explicit v1 monitoring
+  // limitation exercised below.
+  action advanceInspectableState = all {
+    not(state.ledgerLockHeld),
+    state.controlObservationRevision < MAX_POSITION,
+    state' = {
+      controlObservationRevision:
+        state.controlObservationRevision + 1,
+      preflightRevalidated: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // Observer callbacks are synchronous and may delay the caller. This action
+  // models only exception isolation: failure changes an instrumentation fact,
+  // never the operation's outcome.
+  action failObserverCallback = all {
+    not(state.observerFailureObserved),
+    state' = {
+      observerFailureObserved: true,
+      observerChangedOperationOutcome: false,
+      ...state
+    },
+  }
+
+  action raiseControllerBodyError = all {
+    not(state.controllerBodyErrorActive),
+    state' = {
+      controllerBodyErrorActive: true,
+      controllerPrimaryBodyErrorPreserved: true,
+      controllerDriverDetailExposed: false,
+      ...state
+    },
+  }
+
+  action failControllerLifecycleCleanup = all {
+    not(state.controllerCleanupErrorObserved),
+    state' = {
+      controllerCleanupErrorObserved: true,
+      controllerPrimaryBodyErrorPreserved:
+        state.controllerBodyErrorActive,
+      controllerLifecycleErrorDetached: true,
+      controllerDriverDetailExposed: false,
+      ...state
+    },
+  }
+
+  // Execute/scalar uncertainty during try-lock or unlock, and a false unlock,
+  // poison the session. The concrete lock invalidates it before pool return;
+  // best-effort invalidation and cleanup never replace a primary body error.
+  action failControllerAdvisoryAcquireOrRelease = all {
+    not(state.controllerKnownLockContention),
+    not(state.controllerAdvisoryStateUncertain),
+    state' = {
+      controllerAdvisoryStateUncertain: true,
+      controllerConnectionInvalidated: true,
+      controllerPrimaryBodyErrorPreserved:
+        state.controllerPrimaryBodyErrorPreserved,
+      controllerLifecycleErrorDetached: true,
+      controllerDriverDetailExposed: false,
+      ...state
+    },
+  }
+
+  // A conclusive false try-lock is ordinary contention. No lock was acquired,
+  // so the otherwise healthy pooled connection is not invalidated.
+  action observeKnownControllerLockContention = all {
+    not(state.controllerKnownLockContention),
+    not(state.controllerAdvisoryStateUncertain),
+    not(state.controllerConnectionInvalidated),
+    state' = {
+      controllerKnownLockContention: true,
+      controllerLifecycleErrorDetached: true,
+      controllerDriverDetailExposed: false,
+      ...state
+    },
+  }
+
+  // Runtime expectation is selected once for this manager/catalog entry.
+  // Binding initializes the observation to the same tuple; the observation
+  // action below models a control plane reporting an additional digest.
   action bindRuntimeIdentity(identity) = all {
     runtimeIdentityOK(identity),
     state.status == NotFound,
@@ -1421,8 +4339,15 @@ module PgViewKit {
     state' = {
       runtimeIdentityBound: true,
       runtimeIdentity: identity,
+      observedRuntimeIdentity: identity,
       nativeCdcCapability: CdcUnknown,
       sessionIdentity: FactUnknown,
+      postgresIdentityObservable:
+        TABLES.mapBy(_ => false),
+      manifestPostgresIdentity:
+        INITIAL_POSTGRES_IDENTITIES,
+      observedPostgresIdentity:
+        INITIAL_POSTGRES_IDENTITIES,
       replicaIdentityFull:
         TABLES.mapBy(_ => FactUnknown),
       dedicatedPublication:
@@ -1435,7 +4360,25 @@ module PgViewKit {
       validatedRuntimeIdentity: identity,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  action observeRuntimeIdentity(identity) = all {
+    runtimeIdentityOK(identity),
+    state.runtimeIdentityBound,
+    not(state.deployed),
+    state.status == NotFound,
+    state' = {
+      observedRuntimeIdentity: identity,
+      nativeCdcCapability: CdcUnknown,
+      preflightRevalidated: false,
+      programValidation: ValidationNotRun,
+      validatedSchemaVersion: -1,
+      validatedGeneration: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1443,24 +4386,56 @@ module PgViewKit {
 
   action configureDeploymentGeneration(
     generation,
-    manifestFingerprint
+    manifestIdentity
   ) = all {
     generation.in(GENERATIONS),
     generation > 0,
-    manifestFingerprint.in(MANIFEST_FINGERPRINTS),
-    manifestFingerprint > 0,
+    manifestIdentity.in(MANIFEST_IDENTITIES),
+    manifestIdentity > 0,
     state.status.in(Set(NotFound, Failed)),
     not(state.ledgerLockHeld),
+    not(state.sourceContractChangePending)
+      or state.desiredCompiledSchemaVersion
+        != state.sourceSchemaVersion
+      or generation > state.sourceContractGenerationFloor,
     state' = {
       desiredGeneration: generation,
-      desiredManifestFingerprint: manifestFingerprint,
-      desiredProgramHash: manifestFingerprint,
+      desiredManifestIdentity: manifestIdentity,
+      desiredProgramIdentity: manifestIdentity,
+      generationResnapshotRequired: generation > 1,
+      generationResnapshotAcknowledged: false,
+      startResnapshotAcknowledged: false,
       deploymentEnabled: false,
       preflightRevalidated: false,
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
+      planCompleted: false,
+      planResnapshotBlocked: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // Every non-identical source-contract diff requires an explicitly newer
+  // desired generation before a freshly reflected contract can be compiled.
+  action recompileChangedSourceContract = all {
+    state.sourceContractChangePending,
+    state.desiredGeneration
+      > state.sourceContractGenerationFloor,
+    state.desiredCompiledSchemaVersion
+      != state.sourceSchemaVersion,
+    not(state.ledgerLockHeld),
+    state' = {
+      desiredCompiledSchemaVersion:
+        state.sourceSchemaVersion,
+      deploymentEnabled: false,
+      preflightRevalidated: false,
+      programValidation: ValidationNotRun,
+      validatedSchemaVersion: -1,
+      validatedGeneration: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1481,7 +4456,7 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1495,7 +4470,7 @@ module PgViewKit {
     not(state.deployed),
     state.status == NotFound,
     pinnedCapabilityObservationOK(
-      state.runtimeIdentity,
+      state.observedRuntimeIdentity,
       capability
     ),
     state' = {
@@ -1504,7 +4479,7 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1520,8 +4495,83 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
+      ...state
+    },
+  }
+
+  // Planning preflight observes the secret-free physical identity and binds
+  // that exact tuple into the evidence candidate. The concrete implementation
+  // uses one tuple per source connector.
+  action recordPostgresObservedIdentity(table, identity) = all {
+    table.in(TABLES),
+    postgresObservedIdentityOK(identity),
+    state.runtimeIdentityBound,
+    not(state.deployed),
+    state.status == NotFound,
+    state' = {
+      postgresIdentityObservable:
+        state.postgresIdentityObservable.set(table, true),
+      manifestPostgresIdentity:
+        state.manifestPostgresIdentity.set(table, identity),
+      observedPostgresIdentity:
+        state.observedPostgresIdentity.set(table, identity),
+      preflightEvidenceBound: false,
+      preflightRevalidated: false,
+      programValidation: ValidationNotRun,
+      validatedSchemaVersion: -1,
+      validatedGeneration: 0,
+      validatedManifestIdentity: 0,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // Missing control-function privilege or an unobservable catalog OID is a
+  // mandatory physical-identity failure, never an unknown-but-admissible fact.
+  action observePostgresIdentityUnavailable(table) = all {
+    table.in(TABLES),
+    not(state.exclusiveMutationLease),
+    state' = {
+      postgresIdentityObservable:
+        state.postgresIdentityObservable.set(table, false),
+      preflightRevalidated: false,
+      deploymentEnabled: false,
+      programValidation: ValidationNotRun,
+      lastError: PostgresPhysicalIdentityMismatch,
+      ...state
+    },
+  }
+
+  // This is a DNS/failover/restore/object-replacement observation. Evidence
+  // remains immutable; only the new live tuple changes. The observation makes
+  // prior validation unusable and advances the same revision consumed by
+  // fenced control revalidation.
+  action observePostgresPhysicalIdentityDrift(table) = all {
+    table.in(TABLES),
+    not(state.exclusiveMutationLease),
+    state.controlObservationRevision < MAX_POSITION,
+    state' = {
+      postgresIdentityObservable:
+        state.postgresIdentityObservable.set(table, true),
+      observedPostgresIdentity:
+        state.observedPostgresIdentity.set(
+          table,
+          if (
+            state.manifestPostgresIdentity.get(table)
+              == POSTGRES_IDENTITY_A
+          )
+            POSTGRES_IDENTITY_B
+          else
+            POSTGRES_IDENTITY_A
+        ),
+      controlObservationRevision:
+        state.controlObservationRevision + 1,
+      preflightRevalidated: false,
+      deploymentEnabled: false,
+      programValidation: ValidationNotRun,
+      lastError: PostgresPhysicalIdentityMismatch,
       ...state
     },
   }
@@ -1547,7 +4597,7 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1564,7 +4614,7 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1572,7 +4622,7 @@ module PgViewKit {
 
   // This action represents constructing one complete, successful,
   // credential-free preflight evidence set in compiled connector order. The
-  // desired manifest fingerprint cryptographically covers that evidence.
+  // desired keyed manifest identity authenticates that evidence.
   action bindPostgresPreflightEvidence = all {
     state.runtimeIdentityBound,
     not(state.deployed),
@@ -1581,11 +4631,13 @@ module PgViewKit {
     stateStoreAdmissible(state),
     state' = {
       preflightEvidenceBound: true,
+      manifestPostgresIdentity:
+        state.observedPostgresIdentity,
       preflightRevalidated: false,
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1601,7 +4653,7 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1622,7 +4674,7 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
@@ -1735,8 +4787,8 @@ module PgViewKit {
       validatedRuntimeIdentity: state.runtimeIdentity,
       validatedSchemaVersion: state.sourceSchemaVersion,
       validatedGeneration: state.desiredGeneration,
-      validatedManifestFingerprint:
-        state.desiredManifestFingerprint,
+      validatedManifestIdentity:
+        state.desiredManifestIdentity,
       preflightRevalidated: false,
       lastError: validationError(state),
       ...state
@@ -1767,14 +4819,20 @@ module PgViewKit {
     strictPostgresPreflightAdmissible(state),
     stateStoreAdmissible(state),
     not(state.ledgerLockHeld),
+    durableLedgerBackendIdentityAdmissible(state),
     state.desiredGeneration > state.ledgerGeneration,
     state' = {
       ledgerLockHeld: true,
       preflightRevalidated: true,
+      applyRevalidationObservedRevision:
+        state.controlObservationRevision,
       pendingLedgerGeneration: state.desiredGeneration,
-      pendingLedgerManifestFingerprint:
-        state.desiredManifestFingerprint,
-      pendingProgramHash: state.desiredProgramHash,
+      pendingLedgerManifestIdentity:
+        state.desiredManifestIdentity,
+      pendingProgramIdentity: state.desiredProgramIdentity,
+      pendingBackendPipelineUuid: 0,
+      pendingBackendCoreVersion: 0,
+      pendingBackendResponseCausal: false,
       backendApplySucceeded: false,
       deploymentEnabled: false,
       lastError: NoError,
@@ -1790,21 +4848,43 @@ module PgViewKit {
     deploymentAdmitted(state),
     state.pendingLedgerGeneration
       == state.desiredGeneration,
-    state.pendingLedgerManifestFingerprint
-      == state.desiredManifestFingerprint,
-    state.pendingProgramHash == state.desiredProgramHash,
+    state.pendingLedgerManifestIdentity
+      == state.desiredManifestIdentity,
+    state.pendingProgramIdentity == state.desiredProgramIdentity,
+    state.deployedBackendCoreVersion < 6,
     state' = {
       status: Provisioning,
       deployed: true,
       deploymentEnabled: false,
       initialized: false,
       deleted: false,
-      compiledSchemaVersion: state.sourceSchemaVersion,
+      compiledSchemaVersion:
+        state.desiredCompiledSchemaVersion,
       deployedGeneration: state.pendingLedgerGeneration,
-      deployedManifestFingerprint:
-        state.pendingLedgerManifestFingerprint,
-      deployedProgramHash: state.pendingProgramHash,
+      deployedManifestIdentity:
+        state.pendingLedgerManifestIdentity,
+      deployedProgramIdentity: state.pendingProgramIdentity,
+      deployedExecutableContentIdentity:
+        state.pendingProgramIdentity,
+      deployedExecutableObservationAtomic: true,
+      deployedNormalizedRuntimeConfigIdentity:
+        state.submittedNormalizedRuntimeConfigIdentity,
+      deployedBackendPipelineUuid:
+        if (state.deployedBackendPipelineUuid > 0)
+          state.deployedBackendPipelineUuid
+        else
+          1,
+      deployedBackendCoreVersion:
+        state.deployedBackendCoreVersion + 1,
       deployedRuntimeIdentity: state.runtimeIdentity,
+      pendingBackendPipelineUuid:
+        if (state.deployedBackendPipelineUuid > 0)
+          state.deployedBackendPipelineUuid
+        else
+          1,
+      pendingBackendCoreVersion:
+        state.deployedBackendCoreVersion + 1,
+      pendingBackendResponseCausal: true,
       backendApplySucceeded: true,
       lastError: NoError,
       ...state
@@ -1820,14 +4900,26 @@ module PgViewKit {
     state.deployed,
     state' = {
       ledgerGeneration: state.pendingLedgerGeneration,
-      ledgerManifestFingerprint:
-        state.pendingLedgerManifestFingerprint,
+      ledgerManifestIdentity:
+        state.pendingLedgerManifestIdentity,
       ledgerRuntimeIdentity: state.deployedRuntimeIdentity,
+      ledgerBackendPipelineUuid:
+        state.pendingBackendPipelineUuid,
+      ledgerBackendCoreVersion:
+        state.pendingBackendCoreVersion,
+      ledgerBackendIdentityTrusted: true,
+      ledgerPostgresPhysicalIds:
+        state.desiredPostgresPhysicalIds,
+      ledgerOwnershipRowsConsistent: true,
       ledgerLockHeld: false,
       pendingLedgerGeneration: 0,
-      pendingLedgerManifestFingerprint: 0,
-      pendingProgramHash: 0,
+      pendingLedgerManifestIdentity: 0,
+      pendingProgramIdentity: 0,
+      pendingBackendPipelineUuid: 0,
+      pendingBackendCoreVersion: 0,
+      pendingBackendResponseCausal: false,
       backendApplySucceeded: false,
+      sourceContractChangePending: false,
       deploymentEnabled: true,
       lastError: NoError,
       ...state
@@ -1842,8 +4934,11 @@ module PgViewKit {
     state' = {
       ledgerLockHeld: false,
       pendingLedgerGeneration: 0,
-      pendingLedgerManifestFingerprint: 0,
-      pendingProgramHash: 0,
+      pendingLedgerManifestIdentity: 0,
+      pendingProgramIdentity: 0,
+      pendingBackendPipelineUuid: 0,
+      pendingBackendCoreVersion: 0,
+      pendingBackendResponseCausal: false,
       backendApplySucceeded: false,
       preflightRevalidated: false,
       lastError: BackendUnavailable,
@@ -1863,8 +4958,11 @@ module PgViewKit {
       deploymentEnabled: false,
       ledgerLockHeld: false,
       pendingLedgerGeneration: 0,
-      pendingLedgerManifestFingerprint: 0,
-      pendingProgramHash: 0,
+      pendingLedgerManifestIdentity: 0,
+      pendingProgramIdentity: 0,
+      pendingBackendPipelineUuid: 0,
+      pendingBackendCoreVersion: 0,
+      pendingBackendResponseCausal: false,
       backendApplySucceeded: false,
       preflightRevalidated: false,
       lastError: LedgerUpdateFailed,
@@ -1885,12 +4983,14 @@ module PgViewKit {
       state.desiredGeneration < state.ledgerGeneration,
       and {
         state.desiredGeneration == state.ledgerGeneration,
-        state.desiredManifestFingerprint
-          != state.ledgerManifestFingerprint,
+        state.desiredManifestIdentity
+          != state.ledgerManifestIdentity,
       },
     },
     state' = {
       preflightRevalidated: true,
+      applyRevalidationObservedRevision:
+        state.controlObservationRevision,
       lastError: GenerationConflict,
       ...state
     },
@@ -1898,7 +4998,8 @@ module PgViewKit {
 
   // An exact generation/manifest retry still reruns strict preflight, then
   // returns a no-apply result only when backend status is usable and the
-  // reconstructed two-part Feldera tag equals the full desired program hash.
+  // reconstructed two-part Feldera tag equals the full desired keyed program
+  // identity.
   action reuseAppliedGeneration = all {
     deploymentAdmitted(state),
     state.preflightEvidenceBound,
@@ -1906,11 +5007,13 @@ module PgViewKit {
     stateStoreAdmissible(state),
     not(state.ledgerLockHeld),
     state.desiredGeneration == state.ledgerGeneration,
-    state.desiredManifestFingerprint
-      == state.ledgerManifestFingerprint,
+    state.desiredManifestIdentity
+      == state.ledgerManifestIdentity,
     backendUsableForIdempotentReuse(state),
     state' = {
       preflightRevalidated: true,
+      applyRevalidationObservedRevision:
+        state.controlObservationRevision,
       lastError: NoError,
       ...state
     },
@@ -1926,11 +5029,13 @@ module PgViewKit {
     stateStoreAdmissible(state),
     not(state.ledgerLockHeld),
     state.desiredGeneration == state.ledgerGeneration,
-    state.desiredManifestFingerprint
-      == state.ledgerManifestFingerprint,
+    state.desiredManifestIdentity
+      == state.ledgerManifestIdentity,
     not(backendUsableForIdempotentReuse(state)),
     state' = {
       preflightRevalidated: true,
+      applyRevalidationObservedRevision:
+        state.controlObservationRevision,
       lastError: ControllerDrift,
       ...state
     },
@@ -2080,8 +5185,28 @@ module PgViewKit {
         state.snapshotInProgress.set(table, false),
       snapshotCaptured:
         state.snapshotCaptured.set(table, true),
+      destructiveResnapshotOutstanding:
+        if (allTablesReadyAfter(state, table))
+          false
+        else
+          state.destructiveResnapshotOutstanding,
       hasLastApplied:
         state.hasLastApplied.set(table, false),
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // Every PreparedNativePostgresPipeline.start(...) call has its own literal
+  // acknowledgement, including generation one. This is deliberately separate
+  // from the higher-generation plan/prepare acknowledgement and is consumed by
+  // exactly one modeled start attempt.
+  action acknowledgeStartResnapshot = all {
+    state.deployed,
+    state.initialized,
+    state.status == Stopped,
+    state' = {
+      startResnapshotAcknowledged: true,
       lastError: NoError,
       ...state
     },
@@ -2091,10 +5216,12 @@ module PgViewKit {
     state.deployed,
     state.initialized,
     state.status == Stopped,
+    state.startResnapshotAcknowledged,
     state.compiledSchemaVersion
       == state.sourceSchemaVersion,
     state' = {
       status: Running,
+      startResnapshotAcknowledged: false,
       lastError: NoError,
       ...state
     },
@@ -2104,10 +5231,12 @@ module PgViewKit {
     state.deployed,
     state.initialized,
     state.status == Stopped,
+    state.startResnapshotAcknowledged,
     state.compiledSchemaVersion
       == state.sourceSchemaVersion,
     state' = {
       status: Paused,
+      startResnapshotAcknowledged: false,
       lastError: NoError,
       ...state
     },
@@ -2229,6 +5358,11 @@ module PgViewKit {
     state' = {
       status: NotFound,
       deployed: false,
+      deployedExecutableContentIdentity: 0,
+      deployedExecutableObservationAtomic: false,
+      deployedNormalizedRuntimeConfigIdentity: 0,
+      deployedBackendPipelineUuid: 0,
+      deployedBackendCoreVersion: 0,
       deploymentEnabled: false,
       initialized: false,
       deleted: true,
@@ -2627,11 +5761,29 @@ module PgViewKit {
     },
   }
 
-  action changeSourceSchema = all {
+  action changeSourceSchema(compatibility) = all {
     state.sourceSchemaVersion == 0,
     state.outputSequence < MAX_SEQUENCE,
+    state.controlObservationRevision < MAX_POSITION,
+    compatibility.in(Set(
+      ContractRecompile,
+      ContractRebuildResnapshot
+    )),
     state' = {
       sourceSchemaVersion: 1,
+      sourceContractCompatibility: compatibility,
+      sourceContractChangePending: true,
+      sourceContractGenerationFloor:
+        if (
+          state.ledgerGeneration > state.desiredGeneration
+        )
+          state.ledgerGeneration
+        else
+          state.desiredGeneration,
+      destructiveResnapshotOutstanding:
+        compatibility == ContractRebuildResnapshot,
+      controlObservationRevision:
+        state.controlObservationRevision + 1,
       preflightRevalidated: false,
       deploymentEnabled:
         if (state.deployed)
@@ -2641,7 +5793,7 @@ module PgViewKit {
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
       validatedGeneration: 0,
-      validatedManifestFingerprint: 0,
+      validatedManifestIdentity: 0,
       status:
         if (state.deployed)
           Failed
@@ -2653,27 +5805,47 @@ module PgViewKit {
         else
           state.initialized,
       sourceQueues:
-        if (state.deployed)
+        if (
+          state.deployed
+            and compatibility
+              == ContractRebuildResnapshot
+        )
           EMPTY_SOURCE_QUEUES
         else
           state.sourceQueues,
       connectorWalAvailable:
-        if (state.deployed)
+        if (
+          state.deployed
+            and compatibility
+              == ContractRebuildResnapshot
+        )
           TABLES.mapBy(_ => false)
         else
           state.connectorWalAvailable,
       snapshotRequired:
-        if (state.deployed)
+        if (
+          state.deployed
+            and compatibility
+              == ContractRebuildResnapshot
+        )
           TABLES.mapBy(_ => true)
         else
           state.snapshotRequired,
       snapshotInProgress:
-        if (state.deployed)
+        if (
+          state.deployed
+            and compatibility
+              == ContractRebuildResnapshot
+        )
           TABLES.mapBy(_ => false)
         else
           state.snapshotInProgress,
       snapshotCaptured:
-        if (state.deployed)
+        if (
+          state.deployed
+            and compatibility
+              == ContractRebuildResnapshot
+        )
           TABLES.mapBy(_ => false)
         else
           state.snapshotCaptured,
@@ -2713,10 +5885,17 @@ module PgViewKit {
     },
   }
 
+  pure def subscriptionAdmissible(s) = and {
+    s.status == Running,
+    s.initialized,
+  }
+
+  pure def subscriptionAdvanceAdmissible(s) =
+    subscriptionAdmissible(s)
+
   action subscribe(subscriber, mode, surface) = all {
     subscriber.in(SUBSCRIBERS),
-    state.status == Running,
-    state.initialized,
+    subscriptionAdmissible(state),
     not(state.subscriberActive.get(subscriber)),
     state.outputSequence < MAX_SEQUENCE,
     or {
@@ -2750,6 +5929,111 @@ module PgViewKit {
         ))
       ),
       lastError: NoError,
+      ...state
+    },
+  }
+
+  // The pinned HTTP endpoint has one sender for this modeled pipeline/view.
+  // Multiple public consumers are fan-out subscribers and do not each acquire
+  // an upstream sender.
+  action openUpstreamSender(subscriber, maxBatches) = all {
+    subscriber.in(SUBSCRIBERS),
+    maxBatches.in(UPSTREAM_BATCH_LIMITS),
+    subscriptionAdmissible(state),
+    state.subscriberActive.get(subscriber),
+    not(state.upstreamSenderActive),
+    state' = {
+      upstreamSenderActive: true,
+      upstreamSenderOwner: subscriber,
+      upstreamSenderMaxBatches: maxBatches,
+      upstreamSenderBatches: 0,
+      upstreamTerminalEmitted: false,
+      upstreamTerminalKind: End,
+      upstreamTerminalLossless: false,
+      upstreamTerminationCause: CleanEof,
+      upstreamCompletedByLimit: false,
+      upstreamConcurrentSenderRejected: false,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  action rejectConcurrentUpstreamSender = all {
+    state.upstreamSenderActive,
+    state' = {
+      upstreamConcurrentSenderRejected: true,
+      lastError: UpstreamSenderConflict,
+      ...state
+    },
+  }
+
+  action receiveUpstreamDataBatch = all {
+    state.upstreamSenderActive,
+    state.upstreamSenderBatches == 0,
+    state' = {
+      upstreamSenderBatches: 1,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // Reaching the caller's explicit positive max_batches count is the only
+  // modeled normal HTTP iterator completion and adds no resync envelope.
+  action completeUpstreamAtExplicitBatchLimit = all {
+    state.upstreamSenderActive,
+    state.upstreamSenderMaxBatches == 1,
+    state.upstreamSenderBatches == 1,
+    state' = {
+      upstreamSenderActive: false,
+      upstreamTerminalEmitted: false,
+      upstreamCompletedByLimit: true,
+      lastError: NoError,
+      ...state
+    },
+  }
+
+  // EOF, timeout, transport closure, and sender eviction are indistinguishable
+  // continuity failures in the pinned SDK. An unbounded end is terminal,
+  // explicitly non-lossless, and forces the owning consumer to resnapshot.
+  action terminateUpstreamUnexpectedly(cause) = all {
+    cause.in(Set(
+      CleanEof,
+      RequestsTimeout,
+      TruncatedChunk,
+      SenderEviction
+    )),
+    state.upstreamSenderActive,
+    not(
+      state.upstreamSenderMaxBatches == 1
+        and state.upstreamSenderBatches == 1
+    ),
+    state.outputSequence < MAX_SEQUENCE,
+    state' = {
+      upstreamSenderActive: false,
+      upstreamTerminalEmitted: true,
+      upstreamTerminalKind: ResyncRequired,
+      upstreamTerminalLossless: false,
+      upstreamTerminationCause: cause,
+      upstreamCompletedByLimit: false,
+      outputSequence: state.outputSequence + 1,
+      subscriberEnding: state.subscriberEnding.set(
+        state.upstreamSenderOwner,
+        true
+      ),
+      subscriberNeedsResync:
+        state.subscriberNeedsResync.set(
+          state.upstreamSenderOwner,
+          true
+        ),
+      subscriberQueues: state.subscriberQueues.set(
+        state.upstreamSenderOwner,
+        List(controlEnvelope(
+          state.outputSequence + 1,
+          ResyncRequired,
+          state.viewTotals
+        ))
+      ),
+      lastError: CursorUncertain,
       ...state
     },
   }
@@ -3084,11 +6368,99 @@ module PgViewKit {
   }
 
   action step = any {
+    acquireSharedReadLease,
+    releaseSharedReadLease,
+    acquireExclusiveMutationLease,
+    releaseExclusiveMutationLease,
+    revalidateControlRuntimeUnderExclusiveLease,
+    attemptPreparedRead(1),
+    attemptPreparedRead(2),
+    bufferPreparedDataCallbackResult(1),
+    bufferPreparedDataCallbackResult(2),
+    postVerifyPreparedDataCallback,
+    configureInvalidHttpReadTimeout,
+    configureInvalidHttpConnectTimeout,
+    restoreFinitePositiveHttpTimeouts,
+    beginSubscriptionHttpRead(1),
+    beginSubscriptionHttpRead(2),
+    completeSubscriptionHttpRead,
+    postProbeSubscriptionHttpRead,
+    configureDistinctLockAndLedgerConnectables,
+    configureCustomOwnershipTable(1),
+    configureCustomOwnershipTable(2),
+    claimPhysicalIdForForeignPipeline(0),
+    claimPhysicalIdForForeignPipeline(1),
+    rotateDeploymentIdentityKeyWithoutMigration,
+    restoreDeploymentIdentityKey,
+    observeRuntimeVersionEnvironmentOverride,
+    observePlatformCompilerEnvironmentOverride,
+    clearRuntimeCompilerEnvironmentOverrides,
+    omitExplicitPinnedRuntimeConfiguration,
+    restoreExplicitPinnedRuntimeConfiguration,
+    driftDeployedExecutableContentWithoutChangingTags,
+    observeIncompleteDeployedExecutableContent,
+    driftDeployedNormalizedRuntimeConfigRoot,
+    deleteRecreateDeployedBackendWithSameContentAndTags,
+    mutateRestoreDeployedBackendWithSameContentAndTags,
+    observeLegacyLedgerWithoutBackendIdentity,
+    driftControlExecutableContentWithoutChangingIdentity,
+    observeIncompleteControlExecutableContent,
+    driftControlNormalizedRuntimeConfigRoot,
+    deleteRecreateControlBackendWithSameContentAndTags,
+    mutateRestoreControlBackendWithSameContentAndTags,
+    observeLegacyControlLedgerWithoutBackendIdentity,
+    configureNextSameIdentityControlTarget,
+    configureNextChangedIdentityControlTarget,
+    configureCurrentGenerationControlReset,
+    acknowledgeControlResetDestruction,
+    acknowledgeControlStartResnapshot,
+    acknowledgeControlDecommissionDestruction,
+    makeTargetConnectorStateDirty(0),
+    makeTargetConnectorStateDirty(1),
+    failResetAfterNontransactionalSlotDrop,
+    finishVerifiedControlReset,
+    loseProcessLocalResnapshotToken,
+    changeTargetIdentityAfterToken,
+    tamperResnapshotTokenTargetBinding,
+    tamperResnapshotTokenPriorCompiledProgram,
+    deployControlTargetBackend,
+    commitControlLedgerAndOwnership,
+    requestControlStartRunning,
+    requestControlStartPaused,
+    startControlBackend,
+    loseControlStartResponseAfterApplied,
+    retryExactTargetControlStart,
+    resumeControlBackend,
+    forceStopControlBackend,
+    resetExternalCdcStateBeforeDecommissionTransition,
+    deleteBackendBeforeTombstoneCommit,
+    decommissionControlPipeline,
+    loseCommittedDecommissionResult,
+    retryCommittedDecommissionTombstone,
+    planNativePostgresPipeline,
+    acknowledgeGenerationResnapshot,
+    inspectDeployment,
+    observeOrphanInspectionOwnership,
+    observeMissingInspectionOwnership,
+    observeWrongPhysicalInspectionOwnership,
+    observeMismatchedInspectionOwnershipIdentity,
+    advanceInspectableState,
+    failObserverCallback,
+    raiseControllerBodyError,
+    failControllerLifecycleCleanup,
+    failControllerAdvisoryAcquireOrRelease,
+    observeKnownControllerLockContention,
     bindRuntimeIdentity(STOCK_RUNTIME),
     bindRuntimeIdentity(CDC_RUNTIME),
+    observeRuntimeIdentity(STOCK_RUNTIME),
+    observeRuntimeIdentity(
+      STOCK_RUNTIME_WITH_OBSERVED_DIGEST
+    ),
+    observeRuntimeIdentity(CDC_RUNTIME),
     configureDeploymentGeneration(1, 1),
     configureDeploymentGeneration(2, 2),
     configureDeploymentGeneration(3, 3),
+    recompileChangedSourceContract,
     recordCompiledDeploymentContract(false, true),
     recordCompiledDeploymentContract(true, false),
     recordCompiledDeploymentContract(true, true),
@@ -3099,6 +6471,18 @@ module PgViewKit {
     recordSessionIdentity(FactUnknown),
     recordSessionIdentity(FactFailed),
     recordSessionIdentity(FactVerified),
+    recordPostgresObservedIdentity(
+      CUSTOMERS,
+      POSTGRES_IDENTITY_A
+    ),
+    recordPostgresObservedIdentity(
+      ORDERS,
+      POSTGRES_IDENTITY_A
+    ),
+    observePostgresIdentityUnavailable(CUSTOMERS),
+    observePostgresIdentityUnavailable(ORDERS),
+    observePostgresPhysicalIdentityDrift(CUSTOMERS),
+    observePostgresPhysicalIdentityDrift(ORDERS),
     recordTableReplicationPreflight(
       CUSTOMERS,
       FactVerified,
@@ -3154,6 +6538,7 @@ module PgViewKit {
     finishInitialization,
     beginSomeTableSnapshot,
     finishSomeTableSnapshot,
+    acknowledgeStartResnapshot,
     startRuntime,
     startPaused,
     resumeRuntime,
@@ -3186,9 +6571,21 @@ module PgViewKit {
     discardSomeReplay,
     loseSomeTableWal,
     invalidateSomeCursor,
-    changeSourceSchema,
+    changeSourceSchema(ContractRecompile),
+    changeSourceSchema(ContractRebuildResnapshot),
     reportBackpressure,
     subscribeSomeClient,
+    openUpstreamSender(0, 0),
+    openUpstreamSender(0, 1),
+    openUpstreamSender(1, 0),
+    openUpstreamSender(1, 1),
+    rejectConcurrentUpstreamSender,
+    receiveUpstreamDataBatch,
+    completeUpstreamAtExplicitBatchLimit,
+    terminateUpstreamUnexpectedly(CleanEof),
+    terminateUpstreamUnexpectedly(RequestsTimeout),
+    terminateUpstreamUnexpectedly(TruncatedChunk),
+    terminateUpstreamUnexpectedly(SenderEviction),
     acknowledgeSomeSubscriber,
     signalSomeResync,
     completeSomeResync,
