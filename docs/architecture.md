@@ -51,10 +51,11 @@ Feldera supplies capabilities that would otherwise have to be rebuilt:
 
 The integration still adds useful application-level behavior: deterministic schema
 compilation, explicit compatibility diagnostics, fail-closed runtime admission,
-deployment ownership, FastAPI lifespan and dependencies, bounded stream fan-out,
-redacted operational diagnostics, and tests that compare incremental results with
-PostgreSQL. Executable connector SQL contains the injected PostgreSQL URI and is
-therefore secret material; this package does not claim otherwise.
+deployment ownership, FastAPI lifespan and dependencies, bounded subscription
+workers, redacted operational diagnostics, and tests that compare incremental
+results with PostgreSQL. Executable connector SQL contains the injected
+PostgreSQL URI and is therefore secret material; this package does not claim
+otherwise.
 
 ### Version 0.3 composition and reconciliation boundary
 
