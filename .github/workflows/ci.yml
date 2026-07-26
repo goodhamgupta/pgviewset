@@ -83,6 +83,8 @@ jobs:
         run: |
           podman --version
           podman compose version
+      - name: Start Podman API service
+        run: bash scripts/ci_podman_service.sh start
       - run: uv sync --locked --all-extras --dev
       - run: podman compose -f compose.e2e.yaml up -d --wait postgres
       - run: uv run pytest -m integration
@@ -90,6 +92,9 @@ jobs:
         run: podman compose -f compose.e2e.yaml logs postgres
       - if: always()
         run: podman compose -f compose.e2e.yaml down --volumes
+      - name: Stop Podman API service
+        if: always()
+        run: bash scripts/ci_podman_service.sh stop
 
   feldera-e2e:
     # The stock-negative identity asserted by the E2E suite is linux/arm64.
@@ -108,6 +113,8 @@ jobs:
         run: |
           podman --version
           podman compose version
+      - name: Start Podman API service
+        run: bash scripts/ci_podman_service.sh start
       - run: uv sync --locked --all-extras --dev
       - run: podman compose -f compose.e2e.yaml up -d --wait
       - run: uv run pytest -m e2e
@@ -119,3 +126,6 @@ jobs:
         run: podman compose -f compose.e2e.yaml logs
       - if: always()
         run: podman compose -f compose.e2e.yaml down --volumes
+      - name: Stop Podman API service
+        if: always()
+        run: bash scripts/ci_podman_service.sh stop
