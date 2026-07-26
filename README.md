@@ -121,10 +121,7 @@ pipeline = NativePostgresPipeline(
     views=(
         MaterializedView(
             name="orders_by_customer",
-            query=(
-                "SELECT customer_id, COUNT(*) AS order_count "
-                "FROM orders GROUP BY customer_id"
-            ),
+            query=("SELECT customer_id, COUNT(*) AS order_count FROM orders GROUP BY customer_id"),
             primary_key=("customer_id",),
         ),
     ),
