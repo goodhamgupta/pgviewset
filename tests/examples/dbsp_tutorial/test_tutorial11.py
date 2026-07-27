@@ -57,7 +57,8 @@ def test_tutorial11_sql_uses_lexicographic_arg_min_and_composite_cdc_key() -> No
     spec = tutorial11.build_pipeline_spec(_cdc())
     program = compile_pipeline(spec)
 
-    assert spec.description.startswith(tutorial11.CONTROLLER_ADMISSION_WARNING)
+    assert spec.description == tutorial11.CONTROLLER_ADMISSION_WARNING
+    assert len(spec.description) <= 300
     assert spec.sources[0].primary_key == ("from_node", "to_node", "edge_weight")
     assert program.prelude_statement_count == 1
     assert program.sources[0].structured is True

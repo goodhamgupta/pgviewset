@@ -64,7 +64,8 @@ def test_tutorial12_spec_has_seven_structured_sources_and_one_recursive_scc() ->
     spec = tutorial12.build_pipeline_spec(_cdc_by_source())
     program = compile_pipeline(spec)
 
-    assert spec.description.startswith(tutorial12.CONTROLLER_ADMISSION_WARNING)
+    assert spec.description == tutorial12.CONTROLLER_ADMISSION_WARNING
+    assert len(spec.description) <= 300
     assert len(spec.sources) == 7
     assert all(
         source.primary_key == tuple(column.name for column in source.columns)
@@ -78,6 +79,12 @@ def test_tutorial12_spec_has_seven_structured_sources_and_one_recursive_scc() ->
     assert program.prelude_statement_count == 2
     assert program.sql.count("DECLARE RECURSIVE VIEW") == 2
     assert 'FROM "tutorial12_call_graph" AS calls' in program.sql
+    assert 'FROM "tutorial12_virtual_call" AS vc' in program.sql
+    assert 'SELECT vc."site" AS "site"' in program.sql
+    assert 'ON vc."recv" = receiver_points."var"' in program.sql
+    assert 'AND vc."sig" = dispatch."sig"' in program.sql
+    assert "AS call\n" not in program.sql
+    assert 'call."' not in program.sql
     assert 'JOIN "tutorial12_var_points_to" AS receiver_points' in program.sql
     assert "GROUP BY" not in program.sql
     assert " OVER " not in program.sql

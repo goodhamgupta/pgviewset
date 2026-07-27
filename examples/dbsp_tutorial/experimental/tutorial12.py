@@ -19,7 +19,6 @@ from typing import TypeAlias
 from pgviewkit import ColumnSpec, MaterializedView, PipelineSpec, PostgresCDCConfig
 
 from ._shared import (
-    CONTROLLER_ADMISSION_EXPLANATION,
     CONTROLLER_ADMISSION_WARNING,
     structured_cdc_source,
 )
@@ -211,15 +210,15 @@ def build_pipeline_spec(
     call_graph = MaterializedView(
         name="tutorial12_call_graph",
         query="""
-            SELECT call."site" AS "site", dispatch."meth" AS "meth"
-            FROM "tutorial12_virtual_call" AS call
+            SELECT vc."site" AS "site", dispatch."meth" AS "meth"
+            FROM "tutorial12_virtual_call" AS vc
             JOIN "tutorial12_var_points_to" AS receiver_points
-              ON call."recv" = receiver_points."var"
+              ON vc."recv" = receiver_points."var"
             JOIN "tutorial12_heap_type" AS heap
               ON receiver_points."obj" = heap."obj"
             JOIN "tutorial12_dispatch" AS dispatch
               ON heap."ty" = dispatch."ty"
-             AND call."sig" = dispatch."sig"
+             AND vc."sig" = dispatch."sig"
         """,
         description="Mutually recursive CallGraph relation from tutorial 12.",
     )
@@ -241,7 +240,10 @@ def build_pipeline_spec(
             )
             """,
         ),
-        description=f"{CONTROLLER_ADMISSION_WARNING}. {CONTROLLER_ADMISSION_EXPLANATION}",
+        # Feldera limits pipeline descriptions to 300 characters.  Keep the
+        # machine-readable warning exact; the module docstring carries the
+        # longer deployment explanation.
+        description=CONTROLLER_ADMISSION_WARNING,
     )
 
 

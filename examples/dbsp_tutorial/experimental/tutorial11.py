@@ -18,7 +18,6 @@ from collections.abc import Iterable
 from pgviewkit import ColumnSpec, MaterializedView, PipelineSpec, PostgresCDCConfig
 
 from ._shared import (
-    CONTROLLER_ADMISSION_EXPLANATION,
     CONTROLLER_ADMISSION_WARNING,
     structured_cdc_source,
 )
@@ -134,7 +133,10 @@ def build_pipeline_spec(cdc: PostgresCDCConfig) -> PipelineSpec:
             )
             """,
         ),
-        description=f"{CONTROLLER_ADMISSION_WARNING}. {CONTROLLER_ADMISSION_EXPLANATION}",
+        # Feldera limits pipeline descriptions to 300 characters.  Keep the
+        # machine-readable warning exact; the module docstring carries the
+        # longer deployment explanation.
+        description=CONTROLLER_ADMISSION_WARNING,
     )
 
 

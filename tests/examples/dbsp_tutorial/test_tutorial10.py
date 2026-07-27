@@ -53,7 +53,8 @@ def test_tutorial10_spec_is_structured_but_not_controller_admitted() -> None:
     assert tutorial10.CONTROLLER_ADMISSION_WARNING == (
         "mode=experimental-low-level controller_admission=none safety_contract=not-applied"
     )
-    assert spec.description.startswith(tutorial10.CONTROLLER_ADMISSION_WARNING)
+    assert spec.description == tutorial10.CONTROLLER_ADMISSION_WARNING
+    assert len(spec.description) <= 300
     assert spec.sources[0].primary_key == ("from_node", "to_node", "edge_weight")
     assert spec.sources[0].postgres_source_schema == "public"
     assert spec.sources[0].postgres_source_table == "tutorial10_edges"
