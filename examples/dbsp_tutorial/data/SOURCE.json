@@ -1,0 +1,65 @@
+{
+  "dataset": "Our World in Data COVID-19 vaccination data",
+  "source": {
+    "repository": "https://github.com/owid/covid-19-data",
+    "commit": "88ab53d1081ef7651b16212658ea43bd175d572a",
+    "path": "public/data/vaccinations/vaccinations.csv",
+    "raw_url": "https://raw.githubusercontent.com/owid/covid-19-data/88ab53d1081ef7651b16212658ea43bd175d572a/public/data/vaccinations/vaccinations.csv",
+    "git_blob_sha1": "6e493b4376a7cf7b96e1e3f422bc7eed5654f0ea",
+    "sha256": "a685fa127b9c3b07191641f6346563e11ed7b2745fd5837d3ca7a5a39c2a4a13",
+    "bytes": 12493450,
+    "data_rows": 169304
+  },
+  "tutorial": {
+    "repository": "https://github.com/feldera/feldera",
+    "version": "0.324.0",
+    "commit": "79b56b76bc4f23b7d518ce5d48c6f5b21b269214",
+    "source_path": "crates/dbsp/src/tutorial.rs",
+    "fixture_path": "crates/dbsp/examples/tutorial/vaccinations.csv"
+  },
+  "transform": {
+    "version": 1,
+    "script": "scripts/build_dbsp_vaccinations_fixture.py",
+    "preserve_source_order": true,
+    "locations": [
+      "England",
+      "Northern Ireland",
+      "Scotland",
+      "United States",
+      "Wales"
+    ],
+    "excluded_keys": [
+      [
+        "England",
+        "2023-04-03"
+      ]
+    ],
+    "columns": [
+      "location",
+      "date",
+      "daily_vaccinations"
+    ],
+    "null_encoding": "unquoted empty field",
+    "line_endings": "LF with final LF"
+  },
+  "fixture": {
+    "path": "examples/dbsp_tutorial/data/vaccinations.csv",
+    "sha256": "9e51e2117960f6da0e890d92d178084e563d77ef48221f25bb7cf795b984cc73",
+    "bytes": 110492,
+    "data_rows": 3961,
+    "null_daily_vaccinations": 12,
+    "uk_rows": 3083,
+    "location_rows": {
+      "England": 813,
+      "Northern Ireland": 851,
+      "Scotland": 610,
+      "United States": 878,
+      "Wales": 809
+    }
+  },
+  "license": {
+    "spdx": "CC-BY-4.0",
+    "owid_terms": "https://github.com/owid/covid-19-data/blob/88ab53d1081ef7651b16212658ea43bd175d572a/public/data/README.md#license",
+    "notice": "examples/dbsp_tutorial/data/NOTICE.md"
+  }
+}

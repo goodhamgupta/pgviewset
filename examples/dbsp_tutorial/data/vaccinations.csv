@@ -1,0 +1,3962 @@
+location,date,daily_vaccinations
+England,2021-01-10,
+England,2021-01-11,140441
+England,2021-01-12,164043
+England,2021-01-13,192088
+England,2021-01-14,213978
+England,2021-01-15,236124
+England,2021-01-16,242972
+England,2021-01-17,230525
+England,2021-01-18,234877
+England,2021-01-19,251122
+England,2021-01-20,261507
+England,2021-01-21,272972
+England,2021-01-22,287384
+England,2021-01-23,311226
+England,2021-01-24,317419
+England,2021-01-25,326745
+England,2021-01-26,320880
+England,2021-01-27,311182
+England,2021-01-28,308977
+England,2021-01-29,310733
+England,2021-01-30,325853
+England,2021-01-31,339126
+England,2021-02-01,345688
+England,2021-02-02,351581
+England,2021-02-03,369879
+England,2021-02-04,376532
+England,2021-02-05,371631
+England,2021-02-06,358628
+England,2021-02-07,349729
+England,2021-02-08,345669
+England,2021-02-09,347421
+England,2021-02-10,341974
+England,2021-02-11,342023
+England,2021-02-12,347321
+England,2021-02-13,343430
+England,2021-02-14,337467
+England,2021-02-15,332885
+England,2021-02-16,333166
+England,2021-02-17,345184
+England,2021-02-18,346533
+England,2021-02-19,330396
+England,2021-02-20,312804
+England,2021-02-21,302554
+England,2021-02-22,293813
+England,2021-02-23,290768
+England,2021-02-24,288492
+England,2021-02-25,295272
+England,2021-02-26,315458
+England,2021-02-27,326659
+England,2021-02-28,334461
+England,2021-03-01,336288
+England,2021-03-02,324072
+England,2021-03-03,304623
+England,2021-03-04,292788
+England,2021-03-05,286204
+England,2021-03-06,288826
+England,2021-03-07,285726
+England,2021-03-08,290629
+England,2021-03-09,293388
+England,2021-03-10,293770
+England,2021-03-11,281719
+England,2021-03-12,275621
+England,2021-03-13,288616
+England,2021-03-14,301209
+England,2021-03-15,323384
+England,2021-03-16,352737
+England,2021-03-17,382165
+England,2021-03-18,421451
+England,2021-03-19,458021
+England,2021-03-20,495249
+England,2021-03-21,507875
+England,2021-03-22,505624
+England,2021-03-23,501259
+England,2021-03-24,501290
+England,2021-03-25,487031
+England,2021-03-26,481138
+England,2021-03-27,454260
+England,2021-03-28,461928
+England,2021-03-29,458605
+England,2021-03-30,459561
+England,2021-03-31,466118
+England,2021-04-01,477283
+England,2021-04-02,432863
+England,2021-04-03,384819
+England,2021-04-04,340055
+England,2021-04-05,304362
+England,2021-04-06,276772
+England,2021-04-07,262688
+England,2021-04-08,251880
+England,2021-04-09,277944
+England,2021-04-10,317812
+England,2021-04-11,336519
+England,2021-04-12,353339
+England,2021-04-13,364814
+England,2021-04-14,356285
+England,2021-04-15,355977
+England,2021-04-16,367666
+England,2021-04-17,376163
+England,2021-04-18,385879
+England,2021-04-19,401464
+England,2021-04-20,410137
+England,2021-04-21,418848
+England,2021-04-22,417858
+England,2021-04-23,411215
+England,2021-04-24,415771
+England,2021-04-25,419153
+England,2021-04-26,421514
+England,2021-04-27,427355
+England,2021-04-28,436645
+England,2021-04-29,444695
+England,2021-04-30,441170
+England,2021-05-01,419731
+England,2021-05-02,408221
+England,2021-05-03,385599
+England,2021-05-04,373059
+England,2021-05-05,367179
+England,2021-05-06,369294
+England,2021-05-07,375740
+England,2021-05-08,388415
+England,2021-05-09,392054
+England,2021-05-10,407759
+England,2021-05-11,421549
+England,2021-05-12,434851
+England,2021-05-13,439372
+England,2021-05-14,440691
+England,2021-05-15,443293
+England,2021-05-16,447515
+England,2021-05-17,451452
+England,2021-05-18,453805
+England,2021-05-19,453168
+England,2021-05-20,460238
+England,2021-05-21,464807
+England,2021-05-22,482884
+England,2021-05-23,491250
+England,2021-05-24,502503
+England,2021-05-25,511167
+England,2021-05-26,515433
+England,2021-05-27,514804
+England,2021-05-28,513662
+England,2021-05-29,492379
+England,2021-05-30,486217
+England,2021-05-31,464855
+England,2021-06-01,446346
+England,2021-06-02,424455
+England,2021-06-03,406357
+England,2021-06-04,394423
+England,2021-06-05,402046
+England,2021-06-06,407542
+England,2021-06-07,422989
+England,2021-06-08,423957
+England,2021-06-09,421388
+England,2021-06-10,414421
+England,2021-06-11,408255
+England,2021-06-12,396014
+England,2021-06-13,390329
+England,2021-06-14,383918
+England,2021-06-15,379430
+England,2021-06-16,371908
+England,2021-06-17,367797
+England,2021-06-18,357725
+England,2021-06-19,350022
+England,2021-06-20,341951
+England,2021-06-21,335426
+England,2021-06-22,322974
+England,2021-06-23,318004
+England,2021-06-24,310254
+England,2021-06-25,303485
+England,2021-06-26,294052
+England,2021-06-27,293415
+England,2021-06-28,289219
+England,2021-06-29,287457
+England,2021-06-30,279356
+England,2021-07-01,272039
+England,2021-07-02,263374
+England,2021-07-03,249409
+England,2021-07-04,239703
+England,2021-07-05,233706
+England,2021-07-06,226537
+England,2021-07-07,218187
+England,2021-07-08,208246
+England,2021-07-09,204149
+England,2021-07-10,199812
+England,2021-07-11,194994
+England,2021-07-12,191160
+England,2021-07-13,190302
+England,2021-07-14,190344
+England,2021-07-15,190542
+England,2021-07-16,189488
+England,2021-07-17,189316
+England,2021-07-18,191949
+England,2021-07-19,191808
+England,2021-07-20,189688
+England,2021-07-21,187369
+England,2021-07-22,183949
+England,2021-07-23,180872
+England,2021-07-24,175323
+England,2021-07-25,172707
+England,2021-07-26,172297
+England,2021-07-27,170539
+England,2021-07-28,167458
+England,2021-07-29,165389
+England,2021-07-30,162639
+England,2021-07-31,162478
+England,2021-08-01,161928
+England,2021-08-02,158461
+England,2021-08-03,156457
+England,2021-08-04,156002
+England,2021-08-05,155029
+England,2021-08-06,153716
+England,2021-08-07,154046
+England,2021-08-08,154328
+England,2021-08-09,156663
+England,2021-08-10,159314
+England,2021-08-11,161993
+England,2021-08-12,165721
+England,2021-08-13,167430
+England,2021-08-14,166732
+England,2021-08-15,168699
+England,2021-08-16,170667
+England,2021-08-17,171003
+England,2021-08-18,172170
+England,2021-08-19,172314
+England,2021-08-20,175292
+England,2021-08-21,178447
+England,2021-08-22,178727
+England,2021-08-23,179297
+England,2021-08-24,179408
+England,2021-08-25,181206
+England,2021-08-26,177193
+England,2021-08-27,170998
+England,2021-08-28,159476
+England,2021-08-29,153274
+England,2021-08-30,141372
+England,2021-08-31,139152
+England,2021-09-01,130587
+England,2021-09-02,125492
+England,2021-09-03,121792
+England,2021-09-04,121183
+England,2021-09-05,119740
+England,2021-09-06,122650
+England,2021-09-07,116400
+England,2021-09-08,110120
+England,2021-09-09,105952
+England,2021-09-10,102082
+England,2021-09-11,96322
+England,2021-09-12,93389
+England,2021-09-13,90858
+England,2021-09-14,87766
+England,2021-09-15,85089
+England,2021-09-16,80706
+England,2021-09-17,76701
+England,2021-09-18,73525
+England,2021-09-19,71550
+England,2021-09-20,69663
+England,2021-09-21,67083
+England,2021-09-22,64358
+England,2021-09-23,62272
+England,2021-09-24,60676
+England,2021-09-25,56803
+England,2021-09-26,55302
+England,2021-09-27,54186
+England,2021-09-28,54480
+England,2021-09-29,54368
+England,2021-09-30,177104
+England,2021-10-01,199061
+England,2021-10-02,225159
+England,2021-10-03,237468
+England,2021-10-04,255839
+England,2021-10-05,278032
+England,2021-10-06,299702
+England,2021-10-07,200147
+England,2021-10-08,201298
+England,2021-10-09,209144
+England,2021-10-10,209169
+England,2021-10-11,207371
+England,2021-10-12,207300
+England,2021-10-13,212843
+England,2021-10-14,220040
+England,2021-10-15,225206
+England,2021-10-16,230583
+England,2021-10-17,231592
+England,2021-10-18,237448
+England,2021-10-19,243961
+England,2021-10-20,249989
+England,2021-10-21,256565
+England,2021-10-22,264135
+England,2021-10-23,271132
+England,2021-10-24,278010
+England,2021-10-25,282638
+England,2021-10-26,284637
+England,2021-10-27,285386
+England,2021-10-28,283241
+England,2021-10-29,280604
+England,2021-10-30,280489
+England,2021-10-31,279610
+England,2021-11-01,280811
+England,2021-11-02,285798
+England,2021-11-03,290409
+England,2021-11-04,293938
+England,2021-11-05,298539
+England,2021-11-06,304803
+England,2021-11-07,309790
+England,2021-11-08,313100
+England,2021-11-09,316773
+England,2021-11-10,359330
+England,2021-11-11,363281
+England,2021-11-12,366766
+England,2021-11-13,372041
+England,2021-11-14,372953
+England,2021-11-15,373692
+England,2021-11-16,372788
+England,2021-11-17,335005
+England,2021-11-18,335052
+England,2021-11-19,334785
+England,2021-11-20,333752
+England,2021-11-21,334819
+England,2021-11-22,336360
+England,2021-11-23,338657
+England,2021-11-24,338106
+England,2021-11-25,340303
+England,2021-11-26,342216
+England,2021-11-27,344218
+England,2021-11-28,350864
+England,2021-11-29,352980
+England,2021-11-30,358396
+England,2021-12-01,363320
+England,2021-12-02,367279
+England,2021-12-03,369866
+England,2021-12-04,369892
+England,2021-12-05,369547
+England,2021-12-06,370430
+England,2021-12-07,367672
+England,2021-12-08,366595
+England,2021-12-09,372898
+England,2021-12-10,377188
+England,2021-12-11,387066
+England,2021-12-12,404124
+England,2021-12-13,426408
+England,2021-12-14,462169
+England,2021-12-15,505139
+England,2021-12-16,556593
+England,2021-12-17,613435
+England,2021-12-18,665676
+England,2021-12-19,724914
+England,2021-12-20,777962
+England,2021-12-21,818250
+England,2021-12-22,831591
+England,2021-12-23,796633
+England,2021-12-24,706583
+England,2021-12-25,578824
+England,2021-12-26,469031
+England,2021-12-27,384680
+England,2021-12-28,300763
+England,2021-12-29,248845
+England,2021-12-30,224328
+England,2021-12-31,223599
+England,2022-01-01,225087
+England,2022-01-02,240334
+England,2022-01-03,227860
+England,2022-01-04,218730
+England,2022-01-05,195445
+England,2022-01-06,173288
+England,2022-01-07,181342
+England,2022-01-08,217699
+England,2022-01-09,221128
+England,2022-01-10,220651
+England,2022-01-11,207160
+England,2022-01-12,190949
+England,2022-01-13,176128
+England,2022-01-14,161871
+England,2022-01-15,144365
+England,2022-01-16,134444
+England,2022-01-17,125443
+England,2022-01-18,118387
+England,2022-01-19,111755
+England,2022-01-20,105979
+England,2022-01-21,102163
+England,2022-01-22,96872
+England,2022-01-23,94221
+England,2022-01-24,93363
+England,2022-01-25,90675
+England,2022-01-26,89676
+England,2022-01-27,88437
+England,2022-01-28,86681
+England,2022-01-29,83760
+England,2022-01-30,82715
+England,2022-01-31,79613
+England,2022-02-01,77461
+England,2022-02-02,74745
+England,2022-02-03,72319
+England,2022-02-04,69450
+England,2022-02-05,65460
+England,2022-02-06,61966
+England,2022-02-07,60726
+England,2022-02-08,59506
+England,2022-02-09,58260
+England,2022-02-10,57234
+England,2022-02-11,56533
+England,2022-02-12,56772
+England,2022-02-13,56235
+England,2022-02-14,54998
+England,2022-02-15,54050
+England,2022-02-16,53739
+England,2022-02-17,52757
+England,2022-02-18,48481
+England,2022-02-19,45738
+England,2022-02-20,44686
+England,2022-02-21,43951
+England,2022-02-22,43262
+England,2022-02-23,41905
+England,2022-02-24,40371
+England,2022-02-25,41407
+England,2022-02-26,41039
+England,2022-02-27,41183
+England,2022-02-28,40456
+England,2022-03-01,38972
+England,2022-03-02,37772
+England,2022-03-03,38747
+England,2022-03-04,38302
+England,2022-03-05,37802
+England,2022-03-06,37396
+England,2022-03-07,36682
+England,2022-03-08,36222
+England,2022-03-09,68721
+England,2022-03-10,66907
+England,2022-03-11,66682
+England,2022-03-12,67147
+England,2022-03-13,67467
+England,2022-03-14,67651
+England,2022-03-15,68149
+England,2022-03-16,35369
+England,2022-03-17,34970
+England,2022-03-18,34511
+England,2022-03-19,33892
+England,2022-03-20,33476
+England,2022-03-21,62265
+England,2022-03-22,66877
+England,2022-03-23,74140
+England,2022-03-24,82044
+England,2022-03-25,91183
+England,2022-03-26,99476
+England,2022-03-27,101958
+England,2022-03-28,80785
+England,2022-03-29,85119
+England,2022-03-30,88593
+England,2022-03-31,92590
+England,2022-04-01,94552
+England,2022-04-02,99318
+England,2022-04-03,102053
+England,2022-04-04,104477
+England,2022-04-05,106778
+England,2022-04-06,108927
+England,2022-04-07,110571
+England,2022-04-08,113531
+England,2022-04-09,120434
+England,2022-04-10,122506
+England,2022-04-11,123655
+England,2022-04-12,126339
+England,2022-04-13,128844
+England,2022-04-14,130330
+England,2022-04-15,117809
+England,2022-04-16,103196
+England,2022-04-17,95342
+England,2022-04-18,82931
+England,2022-04-19,79571
+England,2022-04-20,77332
+England,2022-04-21,75632
+England,2022-04-22,85790
+England,2022-04-23,103187
+England,2022-04-24,110097
+England,2022-04-25,120069
+England,2022-04-26,120201
+England,2022-04-27,118961
+England,2022-04-28,117047
+England,2022-04-29,115642
+England,2022-04-30,105738
+England,2022-05-01,101997
+England,2022-05-02,91283
+England,2022-05-03,86219
+England,2022-05-04,83353
+England,2022-05-05,79981
+England,2022-05-06,77442
+England,2022-05-07,75704
+England,2022-05-08,75753
+England,2022-05-09,82904
+England,2022-05-10,83930
+England,2022-05-11,81576
+England,2022-05-12,80563
+England,2022-05-13,77731
+England,2022-05-14,72920
+England,2022-05-15,72037
+England,2022-05-16,69970
+England,2022-05-17,67321
+England,2022-05-18,64645
+England,2022-05-19,62689
+England,2022-05-20,61249
+England,2022-05-21,60195
+England,2022-05-22,58811
+England,2022-05-23,57875
+England,2022-05-24,56722
+England,2022-05-25,55488
+England,2022-05-26,56576
+England,2022-05-27,55184
+England,2022-05-28,51833
+England,2022-05-29,51618
+England,2022-05-30,51097
+England,2022-05-31,50443
+England,2022-06-01,49084
+England,2022-06-02,39477
+England,2022-06-03,33117
+England,2022-06-04,28118
+England,2022-06-05,26133
+England,2022-06-06,24096
+England,2022-06-07,21936
+England,2022-06-08,21415
+England,2022-06-09,25332
+England,2022-06-10,29546
+England,2022-06-11,33179
+England,2022-06-12,34743
+England,2022-06-13,34112
+England,2022-06-14,32940
+England,2022-06-15,31295
+England,2022-06-16,30691
+England,2022-06-17,29790
+England,2022-06-18,28462
+England,2022-06-19,27706
+England,2022-06-20,37775
+England,2022-06-21,38193
+England,2022-06-22,38496
+England,2022-06-23,38352
+England,2022-06-24,38765
+England,2022-06-25,40074
+England,2022-06-26,40659
+England,2022-06-27,31141
+England,2022-06-28,31406
+England,2022-06-29,31533
+England,2022-06-30,39720
+England,2022-07-01,39557
+England,2022-07-02,39186
+England,2022-07-03,39214
+England,2022-07-04,39055
+England,2022-07-05,38741
+England,2022-07-06,38381
+England,2022-07-07,30247
+England,2022-07-08,30439
+England,2022-07-09,30421
+England,2022-07-10,30332
+England,2022-07-11,29747
+England,2022-07-12,29064
+England,2022-07-13,28618
+England,2022-07-14,28060
+England,2022-07-15,27578
+England,2022-07-16,27558
+England,2022-07-17,27558
+England,2022-07-18,26731
+England,2022-07-19,25507
+England,2022-07-20,24947
+England,2022-07-21,24420
+England,2022-07-22,24273
+England,2022-07-23,23277
+England,2022-07-24,22901
+England,2022-07-25,23936
+England,2022-07-26,24888
+England,2022-07-27,24893
+England,2022-07-28,24948
+England,2022-07-29,24222
+England,2022-07-30,22907
+England,2022-07-31,22582
+England,2022-08-01,21526
+England,2022-08-02,20567
+England,2022-08-03,19761
+England,2022-08-04,21093
+England,2022-08-05,20463
+England,2022-08-06,19514
+England,2022-08-07,19177
+England,2022-08-08,18840
+England,2022-08-09,18409
+England,2022-08-10,17922
+England,2022-08-11,15221
+England,2022-08-12,14698
+England,2022-08-13,14211
+England,2022-08-14,13888
+England,2022-08-15,15029
+England,2022-08-16,14995
+England,2022-08-17,14888
+England,2022-08-18,14710
+England,2022-08-19,14606
+England,2022-08-20,14467
+England,2022-08-21,14223
+England,2022-08-22,12699
+England,2022-08-23,12696
+England,2022-08-24,12942
+England,2022-08-25,13460
+England,2022-08-26,13443
+England,2022-08-27,13022
+England,2022-08-28,12845
+England,2022-08-29,11477
+England,2022-08-30,11542
+England,2022-08-31,11317
+England,2022-09-01,10336
+England,2022-09-02,9754
+England,2022-09-03,9362
+England,2022-09-04,9243
+England,2022-09-05,9904
+England,2022-09-06,9860
+England,2022-09-07,10501
+England,2022-09-08,12344
+England,2022-09-09,15096
+England,2022-09-10,17608
+England,2022-09-11,19145
+England,2022-09-12,39188
+England,2022-09-13,61145
+England,2022-09-14,83003
+England,2022-09-15,110643
+England,2022-09-16,136731
+England,2022-09-17,147649
+England,2022-09-18,186396
+England,2022-09-19,172538
+England,2022-09-20,181066
+England,2022-09-21,191707
+England,2022-09-22,204308
+England,2022-09-23,208206
+England,2022-09-24,248434
+England,2022-09-25,226040
+England,2022-09-26,255980
+England,2022-09-27,259666
+England,2022-09-28,263485
+England,2022-09-29,260173
+England,2022-09-30,263515
+England,2022-10-01,275563
+England,2022-10-02,276640
+England,2022-10-03,278746
+England,2022-10-04,278834
+England,2022-10-05,278517
+England,2022-10-06,277244
+England,2022-10-07,275153
+England,2022-10-08,277404
+England,2022-10-09,277208
+England,2022-10-10,313157
+England,2022-10-11,316060
+England,2022-10-12,317843
+England,2022-10-13,319013
+England,2022-10-14,322740
+England,2022-10-15,333108
+England,2022-10-16,336517
+England,2022-10-17,300637
+England,2022-10-18,301190
+England,2022-10-19,302640
+England,2022-10-20,304551
+England,2022-10-21,302964
+England,2022-10-22,291178
+England,2022-10-23,295657
+England,2022-10-24,285989
+England,2022-10-25,280190
+England,2022-10-26,270521
+England,2022-10-27,262024
+England,2022-10-28,255744
+England,2022-10-29,240411
+England,2022-10-30,229101
+England,2022-10-31,224030
+England,2022-11-01,217141
+England,2022-11-02,211292
+England,2022-11-03,205271
+England,2022-11-04,200659
+England,2022-11-05,196243
+England,2022-11-06,193726
+England,2022-11-07,189721
+England,2022-11-08,184578
+England,2022-11-09,178873
+England,2022-11-10,171811
+England,2022-11-11,164811
+England,2022-11-12,148920
+England,2022-11-13,143826
+England,2022-11-14,139041
+England,2022-11-15,132580
+England,2022-11-16,126030
+England,2022-11-17,120044
+England,2022-11-18,114239
+England,2022-11-19,105488
+England,2022-11-20,102503
+England,2022-11-21,99025
+England,2022-11-22,95503
+England,2022-11-23,92115
+England,2022-11-24,88160
+England,2022-11-25,84804
+England,2022-11-26,77012
+England,2022-11-27,75143
+England,2022-11-28,71500
+England,2022-11-29,68351
+England,2022-11-30,65768
+England,2022-12-01,62120
+England,2022-12-02,58361
+England,2022-12-03,51097
+England,2022-12-04,49521
+England,2022-12-05,47229
+England,2022-12-06,44451
+England,2022-12-07,41766
+England,2022-12-08,40394
+England,2022-12-09,38906
+England,2022-12-10,36841
+England,2022-12-11,36489
+England,2022-12-12,34931
+England,2022-12-13,33391
+England,2022-12-14,32383
+England,2022-12-15,30913
+England,2022-12-16,29750
+England,2022-12-17,27652
+England,2022-12-18,27182
+England,2022-12-19,27189
+England,2022-12-20,26280
+England,2022-12-21,24914
+England,2022-12-22,23450
+England,2022-12-23,21156
+England,2022-12-24,16854
+England,2022-12-25,15704
+England,2022-12-26,10895
+England,2022-12-27,7618
+England,2022-12-28,6382
+England,2022-12-29,6004
+England,2022-12-30,6179
+England,2022-12-31,6604
+England,2023-01-01,6623
+England,2023-01-02,6863
+England,2023-01-03,8820
+England,2023-01-04,9532
+England,2023-01-05,9823
+England,2023-01-06,10799
+England,2023-01-07,13556
+England,2023-01-08,14220
+England,2023-01-09,16328
+England,2023-01-10,16072
+England,2023-01-11,15370
+England,2023-01-12,14737
+England,2023-01-13,13846
+England,2023-01-14,12767
+England,2023-01-15,12644
+England,2023-01-16,11714
+England,2023-01-17,11063
+England,2023-01-18,10272
+England,2023-01-19,9729
+England,2023-01-20,9234
+England,2023-01-21,8980
+England,2023-01-22,8841
+England,2023-01-23,8529
+England,2023-01-24,8357
+England,2023-01-25,8392
+England,2023-01-26,8350
+England,2023-01-27,8363
+England,2023-01-28,7932
+England,2023-01-29,7888
+England,2023-01-30,7968
+England,2023-01-31,7879
+England,2023-02-01,7769
+England,2023-02-02,7584
+England,2023-02-03,7227
+England,2023-02-04,7197
+England,2023-02-05,7356
+England,2023-02-06,7704
+England,2023-02-07,8151
+England,2023-02-08,8899
+England,2023-02-09,9856
+England,2023-02-10,11004
+England,2023-02-11,12247
+England,2023-02-12,12488
+England,2023-02-13,11406
+England,2023-02-14,10262
+England,2023-02-15,8785
+England,2023-02-16,7094
+England,2023-02-17,5168
+England,2023-02-18,2540
+England,2023-02-19,1809
+England,2023-02-20,1536
+England,2023-02-21,1431
+England,2023-02-22,1315
+England,2023-02-23,1203
+England,2023-02-24,1111
+England,2023-02-25,1019
+England,2023-02-26,1155
+England,2023-02-27,1037
+England,2023-02-28,1038
+England,2023-03-01,1016
+England,2023-03-02,970
+England,2023-03-03,928
+England,2023-03-04,857
+England,2023-03-05,704
+England,2023-03-06,857
+England,2023-03-07,815
+England,2023-03-08,808
+England,2023-03-09,788
+England,2023-03-10,773
+England,2023-03-11,725
+England,2023-03-12,736
+England,2023-03-13,624
+England,2023-03-14,630
+England,2023-03-15,634
+England,2023-03-16,643
+England,2023-03-17,639
+England,2023-03-18,479
+England,2023-03-19,456
+England,2023-03-20,369
+England,2023-03-21,358
+England,2023-03-22,330
+England,2023-03-23,312
+England,2023-03-24,289
+England,2023-03-25,410
+England,2023-03-26,410
+England,2023-03-27,467
+England,2023-03-28,454
+England,2023-03-29,445
+England,2023-03-30,415
+England,2023-03-31,410
+England,2023-04-01,329
+England,2023-04-02,308
+Northern Ireland,2021-01-10,
+Northern Ireland,2021-01-11,7521
+Northern Ireland,2021-01-12,8652
+Northern Ireland,2021-01-13,9919
+Northern Ireland,2021-01-14,10469
+Northern Ireland,2021-01-15,9085
+Northern Ireland,2021-01-16,8101
+Northern Ireland,2021-01-17,7826
+Northern Ireland,2021-01-18,7852
+Northern Ireland,2021-01-19,7306
+Northern Ireland,2021-01-20,6404
+Northern Ireland,2021-01-21,5674
+Northern Ireland,2021-01-22,5664
+Northern Ireland,2021-01-23,5396
+Northern Ireland,2021-01-24,5089
+Northern Ireland,2021-01-25,4525
+Northern Ireland,2021-01-26,4379
+Northern Ireland,2021-01-27,4668
+Northern Ireland,2021-01-28,6665
+Northern Ireland,2021-01-29,7312
+Northern Ireland,2021-01-30,8656
+Northern Ireland,2021-01-31,9152
+Northern Ireland,2021-02-01,10314
+Northern Ireland,2021-02-02,11539
+Northern Ireland,2021-02-03,12866
+Northern Ireland,2021-02-04,11583
+Northern Ireland,2021-02-05,12601
+Northern Ireland,2021-02-06,12028
+Northern Ireland,2021-02-07,12074
+Northern Ireland,2021-02-08,12412
+Northern Ireland,2021-02-09,12801
+Northern Ireland,2021-02-10,13231
+Northern Ireland,2021-02-11,14384
+Northern Ireland,2021-02-12,14327
+Northern Ireland,2021-02-13,13851
+Northern Ireland,2021-02-14,13615
+Northern Ireland,2021-02-15,13359
+Northern Ireland,2021-02-16,12322
+Northern Ireland,2021-02-17,10812
+Northern Ireland,2021-02-18,9223
+Northern Ireland,2021-02-19,8137
+Northern Ireland,2021-02-20,8106
+Northern Ireland,2021-02-21,8940
+Northern Ireland,2021-02-22,8643
+Northern Ireland,2021-02-23,8842
+Northern Ireland,2021-02-24,9378
+Northern Ireland,2021-02-25,10080
+Northern Ireland,2021-02-26,10661
+Northern Ireland,2021-02-27,10978
+Northern Ireland,2021-02-28,9967
+Northern Ireland,2021-03-01,10508
+Northern Ireland,2021-03-02,10472
+Northern Ireland,2021-03-03,10519
+Northern Ireland,2021-03-04,10387
+Northern Ireland,2021-03-05,10146
+Northern Ireland,2021-03-06,10212
+Northern Ireland,2021-03-07,10437
+Northern Ireland,2021-03-08,9766
+Northern Ireland,2021-03-09,9307
+Northern Ireland,2021-03-10,8398
+Northern Ireland,2021-03-11,7747
+Northern Ireland,2021-03-12,7457
+Northern Ireland,2021-03-13,7494
+Northern Ireland,2021-03-14,7492
+Northern Ireland,2021-03-15,7306
+Northern Ireland,2021-03-16,8103
+Northern Ireland,2021-03-17,8250
+Northern Ireland,2021-03-18,8894
+Northern Ireland,2021-03-19,9539
+Northern Ireland,2021-03-20,9807
+Northern Ireland,2021-03-21,13159
+Northern Ireland,2021-03-22,13057
+Northern Ireland,2021-03-23,12339
+Northern Ireland,2021-03-24,13550
+Northern Ireland,2021-03-25,14146
+Northern Ireland,2021-03-26,14475
+Northern Ireland,2021-03-27,14827
+Northern Ireland,2021-03-28,11325
+Northern Ireland,2021-03-29,12727
+Northern Ireland,2021-03-30,13783
+Northern Ireland,2021-03-31,13361
+Northern Ireland,2021-04-01,13307
+Northern Ireland,2021-04-02,13270
+Northern Ireland,2021-04-03,12793
+Northern Ireland,2021-04-04,12609
+Northern Ireland,2021-04-05,11160
+Northern Ireland,2021-04-06,10169
+Northern Ireland,2021-04-07,10202
+Northern Ireland,2021-04-08,9909
+Northern Ireland,2021-04-09,10095
+Northern Ireland,2021-04-10,10722
+Northern Ireland,2021-04-11,11737
+Northern Ireland,2021-04-12,13071
+Northern Ireland,2021-04-13,14771
+Northern Ireland,2021-04-14,15483
+Northern Ireland,2021-04-15,16108
+Northern Ireland,2021-04-16,16511
+Northern Ireland,2021-04-17,16287
+Northern Ireland,2021-04-18,15917
+Northern Ireland,2021-04-19,15779
+Northern Ireland,2021-04-20,16096
+Northern Ireland,2021-04-21,16300
+Northern Ireland,2021-04-22,17225
+Northern Ireland,2021-04-23,16932
+Northern Ireland,2021-04-24,17040
+Northern Ireland,2021-04-25,17450
+Northern Ireland,2021-04-26,17554
+Northern Ireland,2021-04-27,17183
+Northern Ireland,2021-04-28,16747
+Northern Ireland,2021-04-29,17673
+Northern Ireland,2021-04-30,16770
+Northern Ireland,2021-05-01,16675
+Northern Ireland,2021-05-02,16488
+Northern Ireland,2021-05-03,15127
+Northern Ireland,2021-05-04,14566
+Northern Ireland,2021-05-05,14848
+Northern Ireland,2021-05-06,13136
+Northern Ireland,2021-05-07,13660
+Northern Ireland,2021-05-08,13681
+Northern Ireland,2021-05-09,13606
+Northern Ireland,2021-05-10,14792
+Northern Ireland,2021-05-11,14848
+Northern Ireland,2021-05-12,14133
+Northern Ireland,2021-05-13,13315
+Northern Ireland,2021-05-14,12964
+Northern Ireland,2021-05-15,12559
+Northern Ireland,2021-05-16,12385
+Northern Ireland,2021-05-17,11846
+Northern Ireland,2021-05-18,11158
+Northern Ireland,2021-05-19,10972
+Northern Ireland,2021-05-20,10682
+Northern Ireland,2021-05-21,10760
+Northern Ireland,2021-05-22,10831
+Northern Ireland,2021-05-23,11037
+Northern Ireland,2021-05-24,11309
+Northern Ireland,2021-05-25,11693
+Northern Ireland,2021-05-26,11637
+Northern Ireland,2021-05-27,11658
+Northern Ireland,2021-05-28,11281
+Northern Ireland,2021-05-29,11164
+Northern Ireland,2021-05-30,10822
+Northern Ireland,2021-05-31,10414
+Northern Ireland,2021-06-01,10878
+Northern Ireland,2021-06-02,12021
+Northern Ireland,2021-06-03,12102
+Northern Ireland,2021-06-04,12468
+Northern Ireland,2021-06-05,12631
+Northern Ireland,2021-06-06,12996
+Northern Ireland,2021-06-07,13453
+Northern Ireland,2021-06-08,12784
+Northern Ireland,2021-06-09,11378
+Northern Ireland,2021-06-10,11149
+Northern Ireland,2021-06-11,11483
+Northern Ireland,2021-06-12,10461
+Northern Ireland,2021-06-13,10035
+Northern Ireland,2021-06-14,9128
+Northern Ireland,2021-06-15,10428
+Northern Ireland,2021-06-16,10489
+Northern Ireland,2021-06-17,10493
+Northern Ireland,2021-06-18,9960
+Northern Ireland,2021-06-19,11031
+Northern Ireland,2021-06-20,11455
+Northern Ireland,2021-06-21,11747
+Northern Ireland,2021-06-22,10207
+Northern Ireland,2021-06-23,9924
+Northern Ireland,2021-06-24,9467
+Northern Ireland,2021-06-25,9179
+Northern Ireland,2021-06-26,8851
+Northern Ireland,2021-06-27,8398
+Northern Ireland,2021-06-28,8256
+Northern Ireland,2021-06-29,8095
+Northern Ireland,2021-06-30,8193
+Northern Ireland,2021-07-01,8180
+Northern Ireland,2021-07-02,8209
+Northern Ireland,2021-07-03,8410
+Northern Ireland,2021-07-04,8649
+Northern Ireland,2021-07-05,8795
+Northern Ireland,2021-07-06,8809
+Northern Ireland,2021-07-07,8731
+Northern Ireland,2021-07-08,8817
+Northern Ireland,2021-07-09,8759
+Northern Ireland,2021-07-10,8711
+Northern Ireland,2021-07-11,8161
+Northern Ireland,2021-07-12,7188
+Northern Ireland,2021-07-13,6886
+Northern Ireland,2021-07-14,6661
+Northern Ireland,2021-07-15,6505
+Northern Ireland,2021-07-16,6096
+Northern Ireland,2021-07-17,5780
+Northern Ireland,2021-07-18,5818
+Northern Ireland,2021-07-19,6513
+Northern Ireland,2021-07-20,6653
+Northern Ireland,2021-07-21,6701
+Northern Ireland,2021-07-22,6060
+Northern Ireland,2021-07-23,6025
+Northern Ireland,2021-07-24,5823
+Northern Ireland,2021-07-25,5719
+Northern Ireland,2021-07-26,5674
+Northern Ireland,2021-07-27,5707
+Northern Ireland,2021-07-28,6706
+Northern Ireland,2021-07-29,7540
+Northern Ireland,2021-07-30,7849
+Northern Ireland,2021-07-31,8352
+Northern Ireland,2021-08-01,8503
+Northern Ireland,2021-08-02,8761
+Northern Ireland,2021-08-03,8633
+Northern Ireland,2021-08-04,7502
+Northern Ireland,2021-08-05,7060
+Northern Ireland,2021-08-06,7916
+Northern Ireland,2021-08-07,7725
+Northern Ireland,2021-08-08,7811
+Northern Ireland,2021-08-09,8441
+Northern Ireland,2021-08-10,8403
+Northern Ireland,2021-08-11,8222
+Northern Ireland,2021-08-12,8369
+Northern Ireland,2021-08-13,7347
+Northern Ireland,2021-08-14,7078
+Northern Ireland,2021-08-15,6959
+Northern Ireland,2021-08-16,5841
+Northern Ireland,2021-08-17,5862
+Northern Ireland,2021-08-18,5715
+Northern Ireland,2021-08-19,5563
+Northern Ireland,2021-08-20,5562
+Northern Ireland,2021-08-21,5994
+Northern Ireland,2021-08-22,6117
+Northern Ireland,2021-08-23,5875
+Northern Ireland,2021-08-24,5400
+Northern Ireland,2021-08-25,5564
+Northern Ireland,2021-08-26,5587
+Northern Ireland,2021-08-27,5303
+Northern Ireland,2021-08-28,4648
+Northern Ireland,2021-08-29,4095
+Northern Ireland,2021-08-30,4010
+Northern Ireland,2021-08-31,3913
+Northern Ireland,2021-09-01,3468
+Northern Ireland,2021-09-02,3086
+Northern Ireland,2021-09-03,3018
+Northern Ireland,2021-09-04,3054
+Northern Ireland,2021-09-05,3301
+Northern Ireland,2021-09-06,3468
+Northern Ireland,2021-09-07,3658
+Northern Ireland,2021-09-08,3847
+Northern Ireland,2021-09-09,4049
+Northern Ireland,2021-09-10,4276
+Northern Ireland,2021-09-11,4280
+Northern Ireland,2021-09-12,3988
+Northern Ireland,2021-09-13,3758
+Northern Ireland,2021-09-14,3398
+Northern Ireland,2021-09-15,3050
+Northern Ireland,2021-09-16,2742
+Northern Ireland,2021-09-17,2218
+Northern Ireland,2021-09-18,1930
+Northern Ireland,2021-09-19,1821
+Northern Ireland,2021-09-20,1646
+Northern Ireland,2021-09-21,1451
+Northern Ireland,2021-09-22,1350
+Northern Ireland,2021-09-23,1187
+Northern Ireland,2021-09-24,1178
+Northern Ireland,2021-09-25,1250
+Northern Ireland,2021-09-26,1264
+Northern Ireland,2021-09-27,1337
+Northern Ireland,2021-09-28,1377
+Northern Ireland,2021-09-29,1391
+Northern Ireland,2021-09-30,2100
+Northern Ireland,2021-10-01,2214
+Northern Ireland,2021-10-02,2302
+Northern Ireland,2021-10-03,2524
+Northern Ireland,2021-10-04,2723
+Northern Ireland,2021-10-05,3020
+Northern Ireland,2021-10-06,3191
+Northern Ireland,2021-10-07,2739
+Northern Ireland,2021-10-08,2829
+Northern Ireland,2021-10-09,2831
+Northern Ireland,2021-10-10,2771
+Northern Ireland,2021-10-11,2864
+Northern Ireland,2021-10-12,3048
+Northern Ireland,2021-10-13,3048
+Northern Ireland,2021-10-14,3378
+Northern Ireland,2021-10-15,3341
+Northern Ireland,2021-10-16,3299
+Northern Ireland,2021-10-17,3226
+Northern Ireland,2021-10-18,3174
+Northern Ireland,2021-10-19,4632
+Northern Ireland,2021-10-20,5040
+Northern Ireland,2021-10-21,5206
+Northern Ireland,2021-10-22,5606
+Northern Ireland,2021-10-23,5913
+Northern Ireland,2021-10-24,6199
+Northern Ireland,2021-10-25,6734
+Northern Ireland,2021-10-26,5764
+Northern Ireland,2021-10-27,6265
+Northern Ireland,2021-10-28,6387
+Northern Ireland,2021-10-29,6428
+Northern Ireland,2021-10-30,6407
+Northern Ireland,2021-10-31,6422
+Northern Ireland,2021-11-01,6662
+Northern Ireland,2021-11-02,6958
+Northern Ireland,2021-11-03,7368
+Northern Ireland,2021-11-04,8150
+Northern Ireland,2021-11-05,8508
+Northern Ireland,2021-11-06,8978
+Northern Ireland,2021-11-07,9267
+Northern Ireland,2021-11-08,9806
+Northern Ireland,2021-11-09,10471
+Northern Ireland,2021-11-10,11296
+Northern Ireland,2021-11-11,11852
+Northern Ireland,2021-11-12,12321
+Northern Ireland,2021-11-13,12237
+Northern Ireland,2021-11-14,12360
+Northern Ireland,2021-11-15,12919
+Northern Ireland,2021-11-16,13366
+Northern Ireland,2021-11-17,13971
+Northern Ireland,2021-11-18,14298
+Northern Ireland,2021-11-19,14346
+Northern Ireland,2021-11-20,14248
+Northern Ireland,2021-11-21,14455
+Northern Ireland,2021-11-22,14504
+Northern Ireland,2021-11-23,14672
+Northern Ireland,2021-11-24,14116
+Northern Ireland,2021-11-25,13619
+Northern Ireland,2021-11-26,13203
+Northern Ireland,2021-11-27,13654
+Northern Ireland,2021-11-28,13713
+Northern Ireland,2021-11-29,13944
+Northern Ireland,2021-11-30,13794
+Northern Ireland,2021-12-01,13932
+Northern Ireland,2021-12-02,14223
+Northern Ireland,2021-12-03,14226
+Northern Ireland,2021-12-04,14939
+Northern Ireland,2021-12-05,15653
+Northern Ireland,2021-12-06,14735
+Northern Ireland,2021-12-07,14383
+Northern Ireland,2021-12-08,14085
+Northern Ireland,2021-12-09,13779
+Northern Ireland,2021-12-10,14425
+Northern Ireland,2021-12-11,13578
+Northern Ireland,2021-12-12,13017
+Northern Ireland,2021-12-13,14901
+Northern Ireland,2021-12-14,16130
+Northern Ireland,2021-12-15,17976
+Northern Ireland,2021-12-16,19520
+Northern Ireland,2021-12-17,20339
+Northern Ireland,2021-12-18,20850
+Northern Ireland,2021-12-19,21743
+Northern Ireland,2021-12-20,22580
+Northern Ireland,2021-12-21,23766
+Northern Ireland,2021-12-22,23257
+Northern Ireland,2021-12-23,21764
+Northern Ireland,2021-12-24,19466
+Northern Ireland,2021-12-25,17857
+Northern Ireland,2021-12-26,16000
+Northern Ireland,2021-12-27,12528
+Northern Ireland,2021-12-28,9161
+Northern Ireland,2021-12-29,7094
+Northern Ireland,2021-12-30,6540
+Northern Ireland,2021-12-31,6612
+Northern Ireland,2022-01-01,6772
+Northern Ireland,2022-01-02,6905
+Northern Ireland,2022-01-03,6700
+Northern Ireland,2022-01-04,6569
+Northern Ireland,2022-01-05,6571
+Northern Ireland,2022-01-06,6274
+Northern Ireland,2022-01-07,7081
+Northern Ireland,2022-01-08,7524
+Northern Ireland,2022-01-09,7576
+Northern Ireland,2022-01-10,7871
+Northern Ireland,2022-01-11,7791
+Northern Ireland,2022-01-12,7409
+Northern Ireland,2022-01-13,6976
+Northern Ireland,2022-01-14,6579
+Northern Ireland,2022-01-15,6476
+Northern Ireland,2022-01-16,6185
+Northern Ireland,2022-01-17,5841
+Northern Ireland,2022-01-18,5466
+Northern Ireland,2022-01-19,4857
+Northern Ireland,2022-01-20,4547
+Northern Ireland,2022-01-21,4297
+Northern Ireland,2022-01-22,4104
+Northern Ireland,2022-01-23,4072
+Northern Ireland,2022-01-24,3657
+Northern Ireland,2022-01-25,3346
+Northern Ireland,2022-01-26,3085
+Northern Ireland,2022-01-27,2888
+Northern Ireland,2022-01-28,2645
+Northern Ireland,2022-01-29,2695
+Northern Ireland,2022-01-30,2617
+Northern Ireland,2022-01-31,2521
+Northern Ireland,2022-02-01,2436
+Northern Ireland,2022-02-02,2309
+Northern Ireland,2022-02-03,2200
+Northern Ireland,2022-02-04,2130
+Northern Ireland,2022-02-05,2071
+Northern Ireland,2022-02-06,2146
+Northern Ireland,2022-02-07,2256
+Northern Ireland,2022-02-08,2257
+Northern Ireland,2022-02-09,2126
+Northern Ireland,2022-02-10,2217
+Northern Ireland,2022-02-11,2230
+Northern Ireland,2022-02-12,2140
+Northern Ireland,2022-02-13,2064
+Northern Ireland,2022-02-14,2050
+Northern Ireland,2022-02-15,2034
+Northern Ireland,2022-02-16,2209
+Northern Ireland,2022-02-17,2057
+Northern Ireland,2022-02-18,2013
+Northern Ireland,2022-02-19,2030
+Northern Ireland,2022-02-20,1994
+Northern Ireland,2022-02-21,1821
+Northern Ireland,2022-02-22,1756
+Northern Ireland,2022-02-23,1637
+Northern Ireland,2022-02-24,1539
+Northern Ireland,2022-02-25,1509
+Northern Ireland,2022-02-26,1478
+Northern Ireland,2022-02-27,1502
+Northern Ireland,2022-02-28,1532
+Northern Ireland,2022-03-01,1481
+Northern Ireland,2022-03-02,1465
+Northern Ireland,2022-03-03,1438
+Northern Ireland,2022-03-04,1379
+Northern Ireland,2022-03-05,1343
+Northern Ireland,2022-03-06,1283
+Northern Ireland,2022-03-07,1255
+Northern Ireland,2022-03-08,1222
+Northern Ireland,2022-03-09,1171
+Northern Ireland,2022-03-10,1158
+Northern Ireland,2022-03-11,1105
+Northern Ireland,2022-03-12,1193
+Northern Ireland,2022-03-13,1183
+Northern Ireland,2022-03-14,1210
+Northern Ireland,2022-03-15,1204
+Northern Ireland,2022-03-16,1189
+Northern Ireland,2022-03-17,1098
+Northern Ireland,2022-03-18,1132
+Northern Ireland,2022-03-19,1021
+Northern Ireland,2022-03-20,1021
+Northern Ireland,2022-03-21,988
+Northern Ireland,2022-03-22,1045
+Northern Ireland,2022-03-23,1056
+Northern Ireland,2022-03-24,1056
+Northern Ireland,2022-03-25,1036
+Northern Ireland,2022-03-26,1058
+Northern Ireland,2022-03-27,1052
+Northern Ireland,2022-03-28,994
+Northern Ireland,2022-03-29,885
+Northern Ireland,2022-03-30,854
+Northern Ireland,2022-03-31,885
+Northern Ireland,2022-04-01,895
+Northern Ireland,2022-04-02,917
+Northern Ireland,2022-04-03,964
+Northern Ireland,2022-04-04,944
+Northern Ireland,2022-04-05,949
+Northern Ireland,2022-04-06,936
+Northern Ireland,2022-04-07,998
+Northern Ireland,2022-04-08,988
+Northern Ireland,2022-04-09,963
+Northern Ireland,2022-04-10,952
+Northern Ireland,2022-04-11,995
+Northern Ireland,2022-04-12,1075
+Northern Ireland,2022-04-13,1237
+Northern Ireland,2022-04-14,1307
+Northern Ireland,2022-04-15,1340
+Northern Ireland,2022-04-16,1308
+Northern Ireland,2022-04-17,1175
+Northern Ireland,2022-04-18,1079
+Northern Ireland,2022-04-19,973
+Northern Ireland,2022-04-20,949
+Northern Ireland,2022-04-21,951
+Northern Ireland,2022-04-22,1053
+Northern Ireland,2022-04-23,1153
+Northern Ireland,2022-04-24,1387
+Northern Ireland,2022-04-25,1704
+Northern Ireland,2022-04-26,2454
+Northern Ireland,2022-04-27,3309
+Northern Ireland,2022-04-28,4098
+Northern Ireland,2022-04-29,4392
+Northern Ireland,2022-04-30,4464
+Northern Ireland,2022-05-01,4372
+Northern Ireland,2022-05-02,4146
+Northern Ireland,2022-05-03,3867
+Northern Ireland,2022-05-04,3697
+Northern Ireland,2022-05-05,3614
+Northern Ireland,2022-05-06,3696
+Northern Ireland,2022-05-07,4008
+Northern Ireland,2022-05-08,4032
+Northern Ireland,2022-05-09,4709
+Northern Ireland,2022-05-10,5140
+Northern Ireland,2022-05-11,5180
+Northern Ireland,2022-05-12,5184
+Northern Ireland,2022-05-13,5155
+Northern Ireland,2022-05-14,4816
+Northern Ireland,2022-05-15,4811
+Northern Ireland,2022-05-16,4555
+Northern Ireland,2022-05-17,4284
+Northern Ireland,2022-05-18,3928
+Northern Ireland,2022-05-19,3782
+Northern Ireland,2022-05-20,3689
+Northern Ireland,2022-05-21,3743
+Northern Ireland,2022-05-22,3591
+Northern Ireland,2022-05-23,3085
+Northern Ireland,2022-05-24,2410
+Northern Ireland,2022-05-25,1787
+Northern Ireland,2022-05-26,1374
+Northern Ireland,2022-05-27,1136
+Northern Ireland,2022-05-28,1042
+Northern Ireland,2022-05-29,1138
+Northern Ireland,2022-05-30,1325
+Northern Ireland,2022-05-31,1563
+Northern Ireland,2022-06-01,1873
+Northern Ireland,2022-06-02,1522
+Northern Ireland,2022-06-03,1244
+Northern Ireland,2022-06-04,1102
+Northern Ireland,2022-06-05,1050
+Northern Ireland,2022-06-06,1009
+Northern Ireland,2022-06-07,882
+Northern Ireland,2022-06-08,694
+Northern Ireland,2022-06-09,868
+Northern Ireland,2022-06-10,977
+Northern Ireland,2022-06-11,1131
+Northern Ireland,2022-06-12,1168
+Northern Ireland,2022-06-13,1147
+Northern Ireland,2022-06-14,1081
+Northern Ireland,2022-06-15,1075
+Northern Ireland,2022-06-16,994
+Northern Ireland,2022-06-17,961
+Northern Ireland,2022-06-18,858
+Northern Ireland,2022-06-19,848
+Northern Ireland,2022-06-20,786
+Northern Ireland,2022-06-21,798
+Northern Ireland,2022-06-22,788
+Northern Ireland,2022-06-23,749
+Northern Ireland,2022-06-24,737
+Northern Ireland,2022-06-25,773
+Northern Ireland,2022-06-26,756
+Northern Ireland,2022-06-27,749
+Northern Ireland,2022-06-28,731
+Northern Ireland,2022-06-29,707
+Northern Ireland,2022-06-30,717
+Northern Ireland,2022-07-01,761
+Northern Ireland,2022-07-02,758
+Northern Ireland,2022-07-03,770
+Northern Ireland,2022-07-04,767
+Northern Ireland,2022-07-05,766
+Northern Ireland,2022-07-06,753
+Northern Ireland,2022-07-07,710
+Northern Ireland,2022-07-08,712
+Northern Ireland,2022-07-09,673
+Northern Ireland,2022-07-10,608
+Northern Ireland,2022-07-11,564
+Northern Ireland,2022-07-12,504
+Northern Ireland,2022-07-13,457
+Northern Ireland,2022-07-14,456
+Northern Ireland,2022-07-15,383
+Northern Ireland,2022-07-16,383
+Northern Ireland,2022-07-17,401
+Northern Ireland,2022-07-18,408
+Northern Ireland,2022-07-19,442
+Northern Ireland,2022-07-20,484
+Northern Ireland,2022-07-21,480
+Northern Ireland,2022-07-22,482
+Northern Ireland,2022-07-23,424
+Northern Ireland,2022-07-24,454
+Northern Ireland,2022-07-25,438
+Northern Ireland,2022-07-26,445
+Northern Ireland,2022-07-27,408
+Northern Ireland,2022-07-28,410
+Northern Ireland,2022-07-29,389
+Northern Ireland,2022-07-30,413
+Northern Ireland,2022-07-31,381
+Northern Ireland,2022-08-01,385
+Northern Ireland,2022-08-02,375
+Northern Ireland,2022-08-03,445
+Northern Ireland,2022-08-04,448
+Northern Ireland,2022-08-05,439
+Northern Ireland,2022-08-06,421
+Northern Ireland,2022-08-07,414
+Northern Ireland,2022-08-08,405
+Northern Ireland,2022-08-09,409
+Northern Ireland,2022-08-10,316
+Northern Ireland,2022-08-11,288
+Northern Ireland,2022-08-12,268
+Northern Ireland,2022-08-13,250
+Northern Ireland,2022-08-14,232
+Northern Ireland,2022-08-15,225
+Northern Ireland,2022-08-16,207
+Northern Ireland,2022-08-17,221
+Northern Ireland,2022-08-18,210
+Northern Ireland,2022-08-19,200
+Northern Ireland,2022-08-20,210
+Northern Ireland,2022-08-21,205
+Northern Ireland,2022-08-22,210
+Northern Ireland,2022-08-23,211
+Northern Ireland,2022-08-24,198
+Northern Ireland,2022-08-25,194
+Northern Ireland,2022-08-26,210
+Northern Ireland,2022-08-27,203
+Northern Ireland,2022-08-28,201
+Northern Ireland,2022-08-29,190
+Northern Ireland,2022-08-30,197
+Northern Ireland,2022-08-31,205
+Northern Ireland,2022-09-01,203
+Northern Ireland,2022-09-02,197
+Northern Ireland,2022-09-03,172
+Northern Ireland,2022-09-04,189
+Northern Ireland,2022-09-05,208
+Northern Ireland,2022-09-06,196
+Northern Ireland,2022-09-07,182
+Northern Ireland,2022-09-08,171
+Northern Ireland,2022-09-09,170
+Northern Ireland,2022-09-10,174
+Northern Ireland,2022-09-11,158
+Northern Ireland,2022-09-12,148
+Northern Ireland,2022-09-13,159
+Northern Ireland,2022-09-14,152
+Northern Ireland,2022-09-15,156
+Northern Ireland,2022-09-16,148
+Northern Ireland,2022-09-17,143
+Northern Ireland,2022-09-18,155
+Northern Ireland,2022-09-19,148
+Northern Ireland,2022-09-20,233
+Northern Ireland,2022-09-21,347
+Northern Ireland,2022-09-22,570
+Northern Ireland,2022-09-23,793
+Northern Ireland,2022-09-24,913
+Northern Ireland,2022-09-25,992
+Northern Ireland,2022-09-26,1308
+Northern Ireland,2022-09-27,1569
+Northern Ireland,2022-09-28,2192
+Northern Ireland,2022-09-29,2547
+Northern Ireland,2022-09-30,2762
+Northern Ireland,2022-10-01,3296
+Northern Ireland,2022-10-02,3323
+Northern Ireland,2022-10-03,3870
+Northern Ireland,2022-10-04,4678
+Northern Ireland,2022-10-05,5313
+Northern Ireland,2022-10-06,6247
+Northern Ireland,2022-10-07,7018
+Northern Ireland,2022-10-08,8185
+Northern Ireland,2022-10-09,8270
+Northern Ireland,2022-10-10,8555
+Northern Ireland,2022-10-11,9299
+Northern Ireland,2022-10-12,9306
+Northern Ireland,2022-10-13,9429
+Northern Ireland,2022-10-14,9601
+Northern Ireland,2022-10-15,10054
+Northern Ireland,2022-10-16,10086
+Northern Ireland,2022-10-17,10446
+Northern Ireland,2022-10-18,10354
+Northern Ireland,2022-10-19,11033
+Northern Ireland,2022-10-20,11363
+Northern Ireland,2022-10-21,11369
+Northern Ireland,2022-10-22,10844
+Northern Ireland,2022-10-23,10847
+Northern Ireland,2022-10-24,11377
+Northern Ireland,2022-10-25,11733
+Northern Ireland,2022-10-26,10929
+Northern Ireland,2022-10-27,10809
+Northern Ireland,2022-10-28,10775
+Northern Ireland,2022-10-29,9637
+Northern Ireland,2022-10-30,9392
+Northern Ireland,2022-10-31,8848
+Northern Ireland,2022-11-01,7929
+Northern Ireland,2022-11-02,8006
+Northern Ireland,2022-11-03,7279
+Northern Ireland,2022-11-04,6734
+Northern Ireland,2022-11-05,6891
+Northern Ireland,2022-11-06,6969
+Northern Ireland,2022-11-07,6358
+Northern Ireland,2022-11-08,6420
+Northern Ireland,2022-11-09,6395
+Northern Ireland,2022-11-10,6463
+Northern Ireland,2022-11-11,6610
+Northern Ireland,2022-11-12,6857
+Northern Ireland,2022-11-13,6973
+Northern Ireland,2022-11-14,7027
+Northern Ireland,2022-11-15,6875
+Northern Ireland,2022-11-16,6751
+Northern Ireland,2022-11-17,5537
+Northern Ireland,2022-11-18,6269
+Northern Ireland,2022-11-19,5487
+Northern Ireland,2022-11-20,5352
+Northern Ireland,2022-11-21,5030
+Northern Ireland,2022-11-22,4572
+Northern Ireland,2022-11-23,4235
+Northern Ireland,2022-11-24,4235
+Northern Ireland,2022-11-25,3156
+Northern Ireland,2022-11-26,3345
+Northern Ireland,2022-11-27,3550
+Northern Ireland,2022-11-28,2994
+Northern Ireland,2022-11-29,2632
+Northern Ireland,2022-11-30,2249
+Northern Ireland,2022-12-01,2771
+Northern Ireland,2022-12-02,2151
+Northern Ireland,2022-12-03,1692
+Northern Ireland,2022-12-04,1427
+Northern Ireland,2022-12-05,1359
+Northern Ireland,2022-12-06,2537
+Northern Ireland,2022-12-07,2381
+Northern Ireland,2022-12-08,2219
+Northern Ireland,2022-12-09,2219
+Northern Ireland,2022-12-10,2586
+Northern Ireland,2022-12-11,2607
+Northern Ireland,2022-12-12,2757
+Northern Ireland,2022-12-13,1453
+Northern Ireland,2022-12-14,1357
+Northern Ireland,2022-12-15,1237
+Northern Ireland,2022-12-16,1372
+Northern Ireland,2022-12-17,1078
+Northern Ireland,2022-12-18,1070
+Northern Ireland,2022-12-19,1061
+Northern Ireland,2022-12-20,993
+Northern Ireland,2022-12-21,913
+Northern Ireland,2022-12-22,758
+Northern Ireland,2022-12-23,682
+Northern Ireland,2022-12-24,611
+Northern Ireland,2022-12-25,600
+Northern Ireland,2022-12-26,459
+Northern Ireland,2022-12-27,296
+Northern Ireland,2022-12-28,220
+Northern Ireland,2022-12-29,196
+Northern Ireland,2022-12-30,202
+Northern Ireland,2022-12-31,207
+Northern Ireland,2023-01-01,206
+Northern Ireland,2023-01-02,212
+Northern Ireland,2023-01-03,295
+Northern Ireland,2023-01-04,331
+Northern Ireland,2023-01-05,387
+Northern Ireland,2023-01-06,394
+Northern Ireland,2023-01-07,481
+Northern Ireland,2023-01-08,485
+Northern Ireland,2023-01-09,571
+Northern Ireland,2023-01-10,565
+Northern Ireland,2023-01-11,587
+Northern Ireland,2023-01-12,597
+Northern Ireland,2023-01-13,610
+Northern Ireland,2023-01-14,602
+Northern Ireland,2023-01-15,624
+Northern Ireland,2023-01-16,586
+Northern Ireland,2023-01-17,682
+Northern Ireland,2023-01-18,554
+Northern Ireland,2023-01-19,505
+Northern Ireland,2023-01-20,480
+Northern Ireland,2023-01-21,458
+Northern Ireland,2023-01-22,439
+Northern Ireland,2023-01-23,417
+Northern Ireland,2023-01-24,283
+Northern Ireland,2023-01-25,322
+Northern Ireland,2023-01-26,278
+Northern Ireland,2023-01-27,246
+Northern Ireland,2023-01-28,217
+Northern Ireland,2023-01-29,216
+Northern Ireland,2023-01-30,202
+Northern Ireland,2023-01-31,199
+Northern Ireland,2023-02-01,186
+Northern Ireland,2023-02-02,183
+Northern Ireland,2023-02-03,165
+Northern Ireland,2023-02-04,140
+Northern Ireland,2023-02-05,145
+Northern Ireland,2023-02-06,159
+Northern Ireland,2023-02-07,152
+Northern Ireland,2023-02-08,150
+Northern Ireland,2023-02-09,132
+Northern Ireland,2023-02-10,148
+Northern Ireland,2023-02-11,157
+Northern Ireland,2023-02-12,151
+Northern Ireland,2023-02-13,136
+Northern Ireland,2023-02-14,128
+Northern Ireland,2023-02-15,117
+Northern Ireland,2023-02-16,110
+Northern Ireland,2023-02-17,97
+Northern Ireland,2023-02-18,93
+Northern Ireland,2023-02-19,89
+Northern Ireland,2023-02-20,77
+Northern Ireland,2023-02-21,57
+Northern Ireland,2023-02-22,60
+Northern Ireland,2023-02-23,70
+Northern Ireland,2023-02-24,68
+Northern Ireland,2023-02-25,60
+Northern Ireland,2023-02-26,62
+Northern Ireland,2023-02-27,65
+Northern Ireland,2023-02-28,75
+Northern Ireland,2023-03-01,68
+Northern Ireland,2023-03-02,62
+Northern Ireland,2023-03-03,54
+Northern Ireland,2023-03-04,51
+Northern Ireland,2023-03-05,53
+Northern Ireland,2023-03-06,51
+Northern Ireland,2023-03-07,44
+Northern Ireland,2023-03-08,45
+Northern Ireland,2023-03-09,58
+Northern Ireland,2023-03-10,68
+Northern Ireland,2023-03-11,78
+Northern Ireland,2023-03-12,89
+Northern Ireland,2023-03-13,107
+Northern Ireland,2023-03-14,109
+Northern Ireland,2023-03-15,121
+Northern Ireland,2023-03-16,103
+Northern Ireland,2023-03-17,89
+Northern Ireland,2023-03-18,74
+Northern Ireland,2023-03-19,78
+Northern Ireland,2023-03-20,58
+Northern Ireland,2023-03-21,58
+Northern Ireland,2023-03-22,65
+Northern Ireland,2023-03-23,64
+Northern Ireland,2023-03-24,72
+Northern Ireland,2023-03-25,93
+Northern Ireland,2023-03-26,76
+Northern Ireland,2023-03-27,74
+Northern Ireland,2023-03-28,73
+Northern Ireland,2023-03-29,63
+Northern Ireland,2023-03-30,62
+Northern Ireland,2023-03-31,59
+Northern Ireland,2023-04-01,42
+Northern Ireland,2023-04-02,42
+Northern Ireland,2023-04-03,46
+Northern Ireland,2023-04-04,38
+Northern Ireland,2023-04-05,48
+Northern Ireland,2023-04-06,59
+Northern Ireland,2023-04-07,68
+Northern Ireland,2023-04-08,64
+Northern Ireland,2023-04-09,64
+Northern Ireland,2023-04-10,77
+Northern Ireland,2023-04-11,94
+Northern Ireland,2023-04-12,87
+Northern Ireland,2023-04-13,73
+Northern Ireland,2023-04-14,216
+Northern Ireland,2023-04-15,321
+Northern Ireland,2023-04-16,342
+Northern Ireland,2023-04-17,324
+Northern Ireland,2023-04-18,458
+Northern Ireland,2023-04-19,982
+Northern Ireland,2023-04-20,2282
+Northern Ireland,2023-04-21,2429
+Northern Ireland,2023-04-22,2623
+Northern Ireland,2023-04-23,2637
+Northern Ireland,2023-04-24,2990
+Northern Ireland,2023-04-25,3611
+Northern Ireland,2023-04-26,3990
+Northern Ireland,2023-04-27,4130
+Northern Ireland,2023-04-28,3906
+Northern Ireland,2023-04-29,3608
+Northern Ireland,2023-04-30,3600
+Northern Ireland,2023-05-01,3296
+Northern Ireland,2023-05-02,2902
+Northern Ireland,2023-05-03,2650
+Northern Ireland,2023-05-04,1850
+Northern Ireland,2023-05-05,2015
+Northern Ireland,2023-05-06,2049
+Northern Ireland,2023-05-07,2055
+Northern Ireland,2023-05-08,2059
+Northern Ireland,2023-05-09,2089
+Northern Ireland,2023-05-10,2019
+Scotland,2021-01-10,
+Scotland,2021-01-11,12664
+Scotland,2021-01-12,14410
+Scotland,2021-01-13,15087
+Scotland,2021-01-14,15509
+Scotland,2021-01-15,15860
+Scotland,2021-01-16,16277
+Scotland,2021-01-17,14651
+Scotland,2021-01-18,15667
+Scotland,2021-01-19,17018
+Scotland,2021-01-20,18277
+Scotland,2021-01-21,19282
+Scotland,2021-01-22,20060
+Scotland,2021-01-23,20803
+Scotland,2021-01-24,21750
+Scotland,2021-01-25,22213
+Scotland,2021-01-26,22087
+Scotland,2021-01-27,22729
+Scotland,2021-01-28,22830
+Scotland,2021-01-29,23593
+Scotland,2021-01-30,23520
+Scotland,2021-01-31,23258
+Scotland,2021-02-01,25023
+Scotland,2021-02-02,27047
+Scotland,2021-02-03,29277
+Scotland,2021-02-04,32727
+Scotland,2021-02-05,35107
+Scotland,2021-02-06,39398
+Scotland,2021-02-07,41967
+Scotland,2021-02-08,45894
+Scotland,2021-02-09,48631
+Scotland,2021-02-10,51223
+Scotland,2021-02-11,53593
+Scotland,2021-02-12,55814
+Scotland,2021-02-13,55458
+Scotland,2021-02-14,56025
+Scotland,2021-02-15,52109
+Scotland,2021-02-16,48864
+Scotland,2021-02-17,45313
+Scotland,2021-02-18,41139
+Scotland,2021-02-19,36952
+Scotland,2021-02-20,32767
+Scotland,2021-02-21,30448
+Scotland,2021-02-22,29043
+Scotland,2021-02-23,28245
+Scotland,2021-02-24,27644
+Scotland,2021-02-25,27586
+Scotland,2021-02-26,28031
+Scotland,2021-02-27,28969
+Scotland,2021-02-28,29659
+Scotland,2021-03-01,30052
+Scotland,2021-03-02,30890
+Scotland,2021-03-03,30861
+Scotland,2021-03-04,31086
+Scotland,2021-03-05,30803
+Scotland,2021-03-06,29353
+Scotland,2021-03-07,28993
+Scotland,2021-03-08,27751
+Scotland,2021-03-09,26784
+Scotland,2021-03-10,25510
+Scotland,2021-03-11,24025
+Scotland,2021-03-12,23632
+Scotland,2021-03-13,24722
+Scotland,2021-03-14,25364
+Scotland,2021-03-15,28762
+Scotland,2021-03-16,31683
+Scotland,2021-03-17,35410
+Scotland,2021-03-18,39121
+Scotland,2021-03-19,42668
+Scotland,2021-03-20,45199
+Scotland,2021-03-21,48080
+Scotland,2021-03-22,47992
+Scotland,2021-03-23,47881
+Scotland,2021-03-24,47692
+Scotland,2021-03-25,47822
+Scotland,2021-03-26,47353
+Scotland,2021-03-27,48321
+Scotland,2021-03-28,47822
+Scotland,2021-03-29,47976
+Scotland,2021-03-30,48397
+Scotland,2021-03-31,49063
+Scotland,2021-04-01,46806
+Scotland,2021-04-02,45330
+Scotland,2021-04-03,43074
+Scotland,2021-04-04,39915
+Scotland,2021-04-05,36488
+Scotland,2021-04-06,33647
+Scotland,2021-04-07,30974
+Scotland,2021-04-08,31443
+Scotland,2021-04-09,32056
+Scotland,2021-04-10,31651
+Scotland,2021-04-11,33892
+Scotland,2021-04-12,35177
+Scotland,2021-04-13,36603
+Scotland,2021-04-14,37351
+Scotland,2021-04-15,37208
+Scotland,2021-04-16,36268
+Scotland,2021-04-17,36600
+Scotland,2021-04-18,35130
+Scotland,2021-04-19,37070
+Scotland,2021-04-20,38691
+Scotland,2021-04-21,40391
+Scotland,2021-04-22,42395
+Scotland,2021-04-23,44098
+Scotland,2021-04-24,47271
+Scotland,2021-04-25,48238
+Scotland,2021-04-26,48219
+Scotland,2021-04-27,47528
+Scotland,2021-04-28,46862
+Scotland,2021-04-29,45629
+Scotland,2021-04-30,45345
+Scotland,2021-05-01,43124
+Scotland,2021-05-02,44154
+Scotland,2021-05-03,42423
+Scotland,2021-05-04,41113
+Scotland,2021-05-05,39927
+Scotland,2021-05-06,39118
+Scotland,2021-05-07,36997
+Scotland,2021-05-08,35836
+Scotland,2021-05-09,34700
+Scotland,2021-05-10,36252
+Scotland,2021-05-11,36397
+Scotland,2021-05-12,36940
+Scotland,2021-05-13,37212
+Scotland,2021-05-14,38382
+Scotland,2021-05-15,39299
+Scotland,2021-05-16,39982
+Scotland,2021-05-17,39864
+Scotland,2021-05-18,40040
+Scotland,2021-05-19,40887
+Scotland,2021-05-20,41424
+Scotland,2021-05-21,41920
+Scotland,2021-05-22,42340
+Scotland,2021-05-23,42828
+Scotland,2021-05-24,43566
+Scotland,2021-05-25,44824
+Scotland,2021-05-26,44482
+Scotland,2021-05-27,45109
+Scotland,2021-05-28,45412
+Scotland,2021-05-29,45613
+Scotland,2021-05-30,45895
+Scotland,2021-05-31,46134
+Scotland,2021-06-01,46128
+Scotland,2021-06-02,46620
+Scotland,2021-06-03,47074
+Scotland,2021-06-04,47744
+Scotland,2021-06-05,48033
+Scotland,2021-06-06,48884
+Scotland,2021-06-07,49078
+Scotland,2021-06-08,49098
+Scotland,2021-06-09,48995
+Scotland,2021-06-10,48248
+Scotland,2021-06-11,47384
+Scotland,2021-06-12,47120
+Scotland,2021-06-13,46703
+Scotland,2021-06-14,45082
+Scotland,2021-06-15,44139
+Scotland,2021-06-16,43056
+Scotland,2021-06-17,41876
+Scotland,2021-06-18,40928
+Scotland,2021-06-19,39873
+Scotland,2021-06-20,38558
+Scotland,2021-06-21,37955
+Scotland,2021-06-22,36282
+Scotland,2021-06-23,34149
+Scotland,2021-06-24,32822
+Scotland,2021-06-25,32908
+Scotland,2021-06-26,32092
+Scotland,2021-06-27,31821
+Scotland,2021-06-28,30823
+Scotland,2021-06-29,30376
+Scotland,2021-06-30,30306
+Scotland,2021-07-01,30274
+Scotland,2021-07-02,28117
+Scotland,2021-07-03,27553
+Scotland,2021-07-04,26601
+Scotland,2021-07-05,26778
+Scotland,2021-07-06,26768
+Scotland,2021-07-07,26825
+Scotland,2021-07-08,26573
+Scotland,2021-07-09,26787
+Scotland,2021-07-10,26571
+Scotland,2021-07-11,26331
+Scotland,2021-07-12,24943
+Scotland,2021-07-13,23467
+Scotland,2021-07-14,22418
+Scotland,2021-07-15,21225
+Scotland,2021-07-16,20507
+Scotland,2021-07-17,19477
+Scotland,2021-07-18,19002
+Scotland,2021-07-19,19199
+Scotland,2021-07-20,19176
+Scotland,2021-07-21,19217
+Scotland,2021-07-22,19061
+Scotland,2021-07-23,19217
+Scotland,2021-07-24,19217
+Scotland,2021-07-25,18576
+Scotland,2021-07-26,18581
+Scotland,2021-07-27,18716
+Scotland,2021-07-28,18891
+Scotland,2021-07-29,19016
+Scotland,2021-07-30,18635
+Scotland,2021-07-31,18909
+Scotland,2021-08-01,19510
+Scotland,2021-08-02,19422
+Scotland,2021-08-03,19622
+Scotland,2021-08-04,19565
+Scotland,2021-08-05,19518
+Scotland,2021-08-06,19781
+Scotland,2021-08-07,19908
+Scotland,2021-08-08,20227
+Scotland,2021-08-09,20248
+Scotland,2021-08-10,20571
+Scotland,2021-08-11,20819
+Scotland,2021-08-12,21448
+Scotland,2021-08-13,21833
+Scotland,2021-08-14,22346
+Scotland,2021-08-15,22488
+Scotland,2021-08-16,22370
+Scotland,2021-08-17,22040
+Scotland,2021-08-18,21193
+Scotland,2021-08-19,20184
+Scotland,2021-08-20,19456
+Scotland,2021-08-21,18814
+Scotland,2021-08-22,18349
+Scotland,2021-08-23,18403
+Scotland,2021-08-24,18299
+Scotland,2021-08-25,18358
+Scotland,2021-08-26,18093
+Scotland,2021-08-27,17383
+Scotland,2021-08-28,17165
+Scotland,2021-08-29,16713
+Scotland,2021-08-30,16353
+Scotland,2021-08-31,15364
+Scotland,2021-09-01,14397
+Scotland,2021-09-02,14134
+Scotland,2021-09-03,13684
+Scotland,2021-09-04,13162
+Scotland,2021-09-05,13042
+Scotland,2021-09-06,12094
+Scotland,2021-09-07,11534
+Scotland,2021-09-08,11454
+Scotland,2021-09-09,10545
+Scotland,2021-09-10,10328
+Scotland,2021-09-11,9907
+Scotland,2021-09-12,9282
+Scotland,2021-09-13,8804
+Scotland,2021-09-14,8262
+Scotland,2021-09-15,7670
+Scotland,2021-09-16,7343
+Scotland,2021-09-17,6698
+Scotland,2021-09-18,6279
+Scotland,2021-09-19,5770
+Scotland,2021-09-20,5847
+Scotland,2021-09-21,5814
+Scotland,2021-09-22,5693
+Scotland,2021-09-23,5624
+Scotland,2021-09-24,6104
+Scotland,2021-09-25,5988
+Scotland,2021-09-26,6159
+Scotland,2021-09-27,6099
+Scotland,2021-09-28,6088
+Scotland,2021-09-29,6129
+Scotland,2021-09-30,6572
+Scotland,2021-10-01,6582
+Scotland,2021-10-02,7112
+Scotland,2021-10-03,7651
+Scotland,2021-10-04,8043
+Scotland,2021-10-05,8498
+Scotland,2021-10-06,8933
+Scotland,2021-10-07,9138
+Scotland,2021-10-08,9031
+Scotland,2021-10-09,8848
+Scotland,2021-10-10,8677
+Scotland,2021-10-11,8393
+Scotland,2021-10-12,8220
+Scotland,2021-10-13,46574
+Scotland,2021-10-14,49232
+Scotland,2021-10-15,51991
+Scotland,2021-10-16,54251
+Scotland,2021-10-17,56041
+Scotland,2021-10-18,59368
+Scotland,2021-10-19,63002
+Scotland,2021-10-20,28331
+Scotland,2021-10-21,29408
+Scotland,2021-10-22,30305
+Scotland,2021-10-23,31962
+Scotland,2021-10-24,32874
+Scotland,2021-10-25,33225
+Scotland,2021-10-26,33250
+Scotland,2021-10-27,33156
+Scotland,2021-10-28,33145
+Scotland,2021-10-29,33045
+Scotland,2021-10-30,32393
+Scotland,2021-10-31,31912
+Scotland,2021-11-01,31107
+Scotland,2021-11-02,30486
+Scotland,2021-11-03,34598
+Scotland,2021-11-04,34814
+Scotland,2021-11-05,35412
+Scotland,2021-11-06,35615
+Scotland,2021-11-07,36559
+Scotland,2021-11-08,37472
+Scotland,2021-11-09,38566
+Scotland,2021-11-10,34959
+Scotland,2021-11-11,34867
+Scotland,2021-11-12,34517
+Scotland,2021-11-13,34394
+Scotland,2021-11-14,34317
+Scotland,2021-11-15,34134
+Scotland,2021-11-16,34092
+Scotland,2021-11-17,34551
+Scotland,2021-11-18,35019
+Scotland,2021-11-19,35234
+Scotland,2021-11-20,35551
+Scotland,2021-11-21,35501
+Scotland,2021-11-22,35805
+Scotland,2021-11-23,35807
+Scotland,2021-11-24,35078
+Scotland,2021-11-25,34593
+Scotland,2021-11-26,34112
+Scotland,2021-11-27,33748
+Scotland,2021-11-28,33939
+Scotland,2021-11-29,33481
+Scotland,2021-11-30,33752
+Scotland,2021-12-01,33895
+Scotland,2021-12-02,34269
+Scotland,2021-12-03,34744
+Scotland,2021-12-04,35561
+Scotland,2021-12-05,35747
+Scotland,2021-12-06,36515
+Scotland,2021-12-07,37589
+Scotland,2021-12-08,38456
+Scotland,2021-12-09,39096
+Scotland,2021-12-10,39617
+Scotland,2021-12-11,40351
+Scotland,2021-12-12,41676
+Scotland,2021-12-13,43083
+Scotland,2021-12-14,45114
+Scotland,2021-12-15,48163
+Scotland,2021-12-16,51679
+Scotland,2021-12-17,55220
+Scotland,2021-12-18,58804
+Scotland,2021-12-19,61642
+Scotland,2021-12-20,65753
+Scotland,2021-12-21,69162
+Scotland,2021-12-22,71226
+Scotland,2021-12-23,70668
+Scotland,2021-12-24,62899
+Scotland,2021-12-25,54452
+Scotland,2021-12-26,46807
+Scotland,2021-12-27,37547
+Scotland,2021-12-28,29599
+Scotland,2021-12-29,25122
+Scotland,2021-12-30,21632
+Scotland,2021-12-31,22461
+Scotland,2022-01-01,21083
+Scotland,2022-01-02,19707
+Scotland,2022-01-03,21250
+Scotland,2022-01-04,19513
+Scotland,2022-01-05,17728
+Scotland,2022-01-06,15943
+Scotland,2022-01-07,17290
+Scotland,2022-01-08,20784
+Scotland,2022-01-09,23367
+Scotland,2022-01-10,23218
+Scotland,2022-01-11,23820
+Scotland,2022-01-12,21389
+Scotland,2022-01-13,19996
+Scotland,2022-01-14,19041
+Scotland,2022-01-15,19104
+Scotland,2022-01-16,19377
+Scotland,2022-01-17,18502
+Scotland,2022-01-18,17500
+Scotland,2022-01-19,16515
+Scotland,2022-01-20,16095
+Scotland,2022-01-21,15120
+Scotland,2022-01-22,13116
+Scotland,2022-01-23,11530
+Scotland,2022-01-24,11129
+Scotland,2022-01-25,10731
+Scotland,2022-01-26,10424
+Scotland,2022-01-27,9657
+Scotland,2022-01-28,9402
+Scotland,2022-01-29,8949
+Scotland,2022-01-30,8777
+Scotland,2022-01-31,8772
+Scotland,2022-02-01,8250
+Scotland,2022-02-02,7981
+Scotland,2022-02-03,7592
+Scotland,2022-02-04,7149
+Scotland,2022-02-05,6910
+Scotland,2022-02-06,6502
+Scotland,2022-02-07,5913
+Scotland,2022-02-08,5873
+Scotland,2022-02-09,5747
+Scotland,2022-02-10,5885
+Scotland,2022-02-11,6217
+Scotland,2022-02-12,6274
+Scotland,2022-02-13,6294
+Scotland,2022-02-14,6613
+Scotland,2022-02-15,7088
+Scotland,2022-02-16,7345
+Scotland,2022-02-17,7613
+Scotland,2022-02-18,7541
+Scotland,2022-02-19,7753
+Scotland,2022-02-20,8210
+Scotland,2022-02-21,8182
+Scotland,2022-02-22,8054
+Scotland,2022-02-23,7928
+Scotland,2022-02-24,7487
+Scotland,2022-02-25,7247
+Scotland,2022-02-26,6810
+Scotland,2022-02-27,6119
+Scotland,2022-02-28,5557
+Scotland,2022-03-01,5081
+Scotland,2022-03-02,4732
+Scotland,2022-03-03,4616
+Scotland,2022-03-04,4220
+Scotland,2022-03-05,4018
+Scotland,2022-03-06,4038
+Scotland,2022-03-07,4010
+Scotland,2022-03-08,3959
+Scotland,2022-03-09,3867
+Scotland,2022-03-10,3688
+Scotland,2022-03-11,3618
+Scotland,2022-03-12,3606
+Scotland,2022-03-13,3588
+Scotland,2022-03-14,3462
+Scotland,2022-03-15,3299
+Scotland,2022-03-16,3186
+Scotland,2022-03-17,3127
+Scotland,2022-03-18,3017
+Scotland,2022-03-19,3180
+Scotland,2022-03-20,3326
+Scotland,2022-03-21,3341
+Scotland,2022-03-22,3326
+Scotland,2022-03-23,9127
+Scotland,2022-03-24,9604
+Scotland,2022-03-25,9756
+Scotland,2022-03-26,10003
+Scotland,2022-03-27,10720
+Scotland,2022-03-28,11990
+Scotland,2022-03-29,13074
+Scotland,2022-03-30,8308
+Scotland,2022-03-31,8973
+Scotland,2022-04-01,10096
+Scotland,2022-04-02,10400
+Scotland,2022-04-03,10142
+Scotland,2022-04-04,9671
+Scotland,2022-04-05,9433
+Scotland,2022-04-06,10921
+Scotland,2022-04-07,11157
+Scotland,2022-04-08,11261
+Scotland,2022-04-09,11446
+Scotland,2022-04-10,11752
+Scotland,2022-04-11,13391
+Scotland,2022-04-12,14904
+Scotland,2022-04-13,14630
+Scotland,2022-04-14,15588
+Scotland,2022-04-15,14852
+Scotland,2022-04-16,15179
+Scotland,2022-04-17,15193
+Scotland,2022-04-18,12950
+Scotland,2022-04-19,12254
+Scotland,2022-04-20,11484
+Scotland,2022-04-21,11081
+Scotland,2022-04-22,12279
+Scotland,2022-04-23,12386
+Scotland,2022-04-24,12521
+Scotland,2022-04-25,13949
+Scotland,2022-04-26,13838
+Scotland,2022-04-27,13800
+Scotland,2022-04-28,13081
+Scotland,2022-04-29,13001
+Scotland,2022-04-30,12502
+Scotland,2022-05-01,11948
+Scotland,2022-05-02,10382
+Scotland,2022-05-03,10200
+Scotland,2022-05-04,9770
+Scotland,2022-05-05,9394
+Scotland,2022-05-06,8676
+Scotland,2022-05-07,8544
+Scotland,2022-05-08,8435
+Scotland,2022-05-09,9268
+Scotland,2022-05-10,8739
+Scotland,2022-05-11,8629
+Scotland,2022-05-12,8380
+Scotland,2022-05-13,8007
+Scotland,2022-05-14,7768
+Scotland,2022-05-15,7680
+Scotland,2022-05-16,7308
+Scotland,2022-05-17,6899
+Scotland,2022-05-18,6506
+Scotland,2022-05-19,6335
+Scotland,2022-05-20,6049
+Scotland,2022-05-21,5718
+Scotland,2022-05-22,5470
+Scotland,2022-05-23,5121
+Scotland,2022-05-24,4851
+Scotland,2022-05-25,4528
+Scotland,2022-05-26,4420
+Scotland,2022-05-27,4423
+Scotland,2022-05-28,4390
+Scotland,2022-05-29,4366
+Scotland,2022-05-30,4524
+Scotland,2022-05-31,4523
+Scotland,2022-06-01,4703
+Scotland,2022-06-02,4580
+Scotland,2022-06-03,3933
+Scotland,2022-06-04,3937
+Scotland,2022-06-05,7000
+Scotland,2022-06-06,6595
+Scotland,2022-06-07,6439
+Scotland,2022-06-08,6139
+Scotland,2022-06-09,6037
+Scotland,2022-06-10,6447
+Scotland,2022-06-11,6439
+Scotland,2022-06-12,3288
+Scotland,2022-06-13,3294
+Scotland,2022-06-14,3217
+Scotland,2022-06-15,3130
+Scotland,2022-06-16,3097
+Scotland,2022-06-17,2957
+Scotland,2022-06-18,3056
+Scotland,2022-06-19,3302
+Scotland,2022-06-20,3324
+Scotland,2022-06-21,3295
+Scotland,2022-06-22,3246
+Scotland,2022-06-23,3177
+Scotland,2022-06-24,3161
+Scotland,2022-06-25,3234
+Scotland,2022-06-26,3163
+Scotland,2022-06-27,3175
+Scotland,2022-06-28,3226
+Scotland,2022-06-29,3330
+Scotland,2022-06-30,3521
+Scotland,2022-07-01,3466
+Scotland,2022-07-02,2842
+Scotland,2022-07-03,2708
+Scotland,2022-07-04,2761
+Scotland,2022-07-05,2697
+Scotland,2022-07-06,2620
+Scotland,2022-07-07,2487
+Scotland,2022-07-08,2493
+Scotland,2022-07-09,2846
+Scotland,2022-07-10,2639
+Scotland,2022-07-11,2367
+Scotland,2022-07-12,2333
+Scotland,2022-07-13,2252
+Scotland,2022-07-14,2144
+Scotland,2022-07-15,2085
+Scotland,2022-07-16,1999
+Scotland,2022-07-17,1884
+Scotland,2022-07-18,1845
+Scotland,2022-07-19,1732
+Scotland,2022-07-20,1666
+Scotland,2022-07-21,1571
+Scotland,2022-07-22,1665
+Scotland,2022-07-23,1625
+Scotland,2022-07-24,1674
+Scotland,2022-07-25,1694
+Scotland,2022-07-26,1690
+Scotland,2022-07-27,1678
+Scotland,2022-07-28,1642
+Scotland,2022-07-29,1535
+Scotland,2022-07-30,1493
+Scotland,2022-07-31,1462
+Scotland,2022-08-01,1402
+Scotland,2022-08-02,1374
+Scotland,2022-08-03,1344
+Scotland,2022-08-04,1345
+Scotland,2022-08-05,1284
+Scotland,2022-08-06,1261
+Scotland,2022-08-07,1238
+Scotland,2022-08-08,1217
+Scotland,2022-08-09,1219
+Scotland,2022-08-10,1139
+Scotland,2022-08-11,1218
+Scotland,2022-08-12,1147
+Scotland,2022-08-13,1168
+Scotland,2022-08-14,1140
+Scotland,2022-08-15,1139
+Scotland,2022-08-16,1122
+Scotland,2022-08-17,1126
+Scotland,2022-08-18,989
+Scotland,2022-08-19,990
+Scotland,2022-08-20,1008
+Scotland,2022-08-21,1044
+Scotland,2022-08-22,1044
+Scotland,2022-08-23,1008
+Scotland,2022-08-24,1000
+Scotland,2022-08-25,953
+Scotland,2022-08-26,926
+Scotland,2022-08-27,892
+Scotland,2022-08-28,900
+Scotland,2022-08-29,839
+Scotland,2022-08-30,829
+Scotland,2022-08-31,855
+Scotland,2022-09-01,882
+Scotland,2022-09-02,877
+Scotland,2022-09-03,879
+Scotland,2022-09-04,839
+Scotland,2022-09-05,
+Scotland,2022-09-06,
+Scotland,2022-09-07,
+Scotland,2022-09-08,
+Scotland,2022-09-09,
+Scotland,2022-09-10,
+Scotland,2022-09-11,
+United States,2020-12-13,
+United States,2020-12-14,4848
+United States,2020-12-15,26366
+United States,2020-12-16,70961
+United States,2020-12-17,122030
+United States,2020-12-18,181834
+United States,2020-12-19,182230
+United States,2020-12-20,171512
+United States,2020-12-21,226119
+United States,2020-12-22,283746
+United States,2020-12-23,343482
+United States,2020-12-24,332434
+United States,2020-12-25,274119
+United States,2020-12-26,268308
+United States,2020-12-27,266832
+United States,2020-12-28,296893
+United States,2020-12-29,336588
+United States,2020-12-30,375247
+United States,2020-12-31,407933
+United States,2021-01-01,425793
+United States,2021-01-02,443709
+United States,2021-01-03,450071
+United States,2021-01-04,459810
+United States,2021-01-05,475759
+United States,2021-01-06,501715
+United States,2021-01-07,609002
+United States,2021-01-08,767128
+United States,2021-01-09,801939
+United States,2021-01-10,817894
+United States,2021-01-11,876957
+United States,2021-01-12,937692
+United States,2021-01-13,981157
+United States,2021-01-14,1002304
+United States,2021-01-15,1005711
+United States,2021-01-16,1025590
+United States,2021-01-17,1032650
+United States,2021-01-18,1005887
+United States,2021-01-19,1018442
+United States,2021-01-20,1058496
+United States,2021-01-21,1104481
+United States,2021-01-22,1158521
+United States,2021-01-23,1195891
+United States,2021-01-24,1210371
+United States,2021-01-25,1280804
+United States,2021-01-26,1326099
+United States,2021-01-27,1372226
+United States,2021-01-28,1418348
+United States,2021-01-29,1458098
+United States,2021-01-30,1473634
+United States,2021-01-31,1482195
+United States,2021-02-01,1487034
+United States,2021-02-02,1493026
+United States,2021-02-03,1523847
+United States,2021-02-04,1579060
+United States,2021-02-05,1642312
+United States,2021-02-06,1683043
+United States,2021-02-07,1680143
+United States,2021-02-08,1704200
+United States,2021-02-09,1742649
+United States,2021-02-10,1766134
+United States,2021-02-11,1775339
+United States,2021-02-12,1809237
+United States,2021-02-13,1833702
+United States,2021-02-14,1854830
+United States,2021-02-15,1799377
+United States,2021-02-16,1748582
+United States,2021-02-17,1699474
+United States,2021-02-18,1619739
+United States,2021-02-19,1529221
+United States,2021-02-20,1505355
+United States,2021-02-21,1506831
+United States,2021-02-22,1545559
+United States,2021-02-23,1591287
+United States,2021-02-24,1671486
+United States,2021-02-25,1826222
+United States,2021-02-26,1990581
+United States,2021-02-27,2088405
+United States,2021-02-28,2124824
+United States,2021-03-01,2214511
+United States,2021-03-02,2289948
+United States,2021-03-03,2344331
+United States,2021-03-04,2381996
+United States,2021-03-05,2399133
+United States,2021-03-06,2409485
+United States,2021-03-07,2420479
+United States,2021-03-08,2431384
+United States,2021-03-09,2467021
+United States,2021-03-10,2499757
+United States,2021-03-11,2536720
+United States,2021-03-12,2566875
+United States,2021-03-13,2585933
+United States,2021-03-14,2593402
+United States,2021-03-15,2608866
+United States,2021-03-16,2633115
+United States,2021-03-17,2637533
+United States,2021-03-18,2628017
+United States,2021-03-19,2609056
+United States,2021-03-20,2603838
+United States,2021-03-21,2609841
+United States,2021-03-22,2620473
+United States,2021-03-23,2644185
+United States,2021-03-24,2698082
+United States,2021-03-25,2758421
+United States,2021-03-26,2828803
+United States,2021-03-27,2873156
+United States,2021-03-28,2899438
+United States,2021-03-29,2967615
+United States,2021-03-30,3043800
+United States,2021-03-31,3132209
+United States,2021-04-01,3240378
+United States,2021-04-02,3216591
+United States,2021-04-03,3192561
+United States,2021-04-04,3128761
+United States,2021-04-05,3167217
+United States,2021-04-06,3221788
+United States,2021-04-07,3248620
+United States,2021-04-08,3237451
+United States,2021-04-09,3333157
+United States,2021-04-10,3417042
+United States,2021-04-11,3508126
+United States,2021-04-12,3497188
+United States,2021-04-13,3427241
+United States,2021-04-14,3334168
+United States,2021-04-15,3228039
+United States,2021-04-16,3127921
+United States,2021-04-17,3052968
+United States,2021-04-18,3014943
+United States,2021-04-19,2952878
+United States,2021-04-20,2917771
+United States,2021-04-21,2886773
+United States,2021-04-22,2850998
+United States,2021-04-23,2807666
+United States,2021-04-24,2785657
+United States,2021-04-25,2765597
+United States,2021-04-26,2738301
+United States,2021-04-27,2690417
+United States,2021-04-28,2634173
+United States,2021-04-29,2570304
+United States,2021-04-30,2515052
+United States,2021-05-01,2466030
+United States,2021-05-02,2449788
+United States,2021-05-03,2388627
+United States,2021-05-04,2332468
+United States,2021-05-05,2256142
+United States,2021-05-06,2180771
+United States,2021-05-07,2123268
+United States,2021-05-08,2076177
+United States,2021-05-09,2038290
+United States,2021-05-10,1986770
+United States,2021-05-11,1921942
+United States,2021-05-12,1845224
+United States,2021-05-13,1810123
+United States,2021-05-14,1801903
+United States,2021-05-15,1846802
+United States,2021-05-16,1892604
+United States,2021-05-17,1924012
+United States,2021-05-18,1927733
+United States,2021-05-19,1937892
+United States,2021-05-20,1900700
+United States,2021-05-21,1844575
+United States,2021-05-22,1787115
+United States,2021-05-23,1747490
+United States,2021-05-24,1675550
+United States,2021-05-25,1584553
+United States,2021-05-26,1491303
+United States,2021-05-27,1395349
+United States,2021-05-28,1291006
+United States,2021-05-29,1193232
+United States,2021-05-30,1154175
+United States,2021-05-31,993575
+United States,2021-06-01,970970
+United States,2021-06-02,925401
+United States,2021-06-03,911022
+United States,2021-06-04,921635
+United States,2021-06-05,965771
+United States,2021-06-06,984860
+United States,2021-06-07,1110118
+United States,2021-06-08,1095082
+United States,2021-06-09,1101934
+United States,2021-06-10,1090491
+United States,2021-06-11,1065415
+United States,2021-06-12,1039560
+United States,2021-06-13,1021692
+United States,2021-06-14,998652
+United States,2021-06-15,970400
+United States,2021-06-16,938499
+United States,2021-06-17,898883
+United States,2021-06-18,854232
+United States,2021-06-19,808301
+United States,2021-06-20,791546
+United States,2021-06-21,740925
+United States,2021-06-22,708750
+United States,2021-06-23,678697
+United States,2021-06-24,650677
+United States,2021-06-25,628242
+United States,2021-06-26,617413
+United States,2021-06-27,616040
+United States,2021-06-28,614900
+United States,2021-06-29,596409
+United States,2021-06-30,581534
+United States,2021-07-01,569255
+United States,2021-07-02,548181
+United States,2021-07-03,527762
+United States,2021-07-04,496638
+United States,2021-07-05,473973
+United States,2021-07-06,467748
+United States,2021-07-07,458803
+United States,2021-07-08,451686
+United States,2021-07-09,453247
+United States,2021-07-10,459468
+United States,2021-07-11,483257
+United States,2021-07-12,501021
+United States,2021-07-13,492825
+United States,2021-07-14,487266
+United States,2021-07-15,483912
+United States,2021-07-16,482580
+United States,2021-07-17,482398
+United States,2021-07-18,484824
+United States,2021-07-19,491387
+United States,2021-07-20,502085
+United States,2021-07-21,516086
+United States,2021-07-22,531751
+United States,2021-07-23,549245
+United States,2021-07-24,558119
+United States,2021-07-25,561813
+United States,2021-07-26,572785
+United States,2021-07-27,587056
+United States,2021-07-28,600032
+United States,2021-07-29,610078
+United States,2021-07-30,623443
+United States,2021-07-31,631511
+United States,2021-08-01,642849
+United States,2021-08-02,654225
+United States,2021-08-03,663281
+United States,2021-08-04,671809
+United States,2021-08-05,682515
+United States,2021-08-06,693157
+United States,2021-08-07,699447
+United States,2021-08-08,701475
+United States,2021-08-09,710585
+United States,2021-08-10,716144
+United States,2021-08-11,715034
+United States,2021-08-12,716694
+United States,2021-08-13,722297
+United States,2021-08-14,731813
+United States,2021-08-15,738858
+United States,2021-08-16,751349
+United States,2021-08-17,769137
+United States,2021-08-18,795558
+United States,2021-08-19,815813
+United States,2021-08-20,838848
+United States,2021-08-21,844978
+United States,2021-08-22,843679
+United States,2021-08-23,850679
+United States,2021-08-24,854262
+United States,2021-08-25,856044
+United States,2021-08-26,862293
+United States,2021-08-27,871081
+United States,2021-08-28,877335
+United States,2021-08-29,882942
+United States,2021-08-30,884728
+United States,2021-08-31,883021
+United States,2021-09-01,880190
+United States,2021-09-02,866485
+United States,2021-09-03,847552
+United States,2021-09-04,825448
+United States,2021-09-05,816062
+United States,2021-09-06,707441
+United States,2021-09-07,703495
+United States,2021-09-08,689026
+United States,2021-09-09,682568
+United States,2021-09-10,682253
+United States,2021-09-11,688271
+United States,2021-09-12,686392
+United States,2021-09-13,773381
+United States,2021-09-14,750517
+United States,2021-09-15,738975
+United States,2021-09-16,726492
+United States,2021-09-17,707240
+United States,2021-09-18,695833
+United States,2021-09-19,689586
+United States,2021-09-20,677762
+United States,2021-09-21,667326
+United States,2021-09-22,652969
+United States,2021-09-23,640587
+United States,2021-09-24,652355
+United States,2021-09-25,673918
+United States,2021-09-26,688268
+United States,2021-09-27,735415
+United States,2021-09-28,800489
+United States,2021-09-29,868613
+United States,2021-09-30,939013
+United States,2021-10-01,990508
+United States,2021-10-02,984616
+United States,2021-10-03,978518
+United States,2021-10-04,972508
+United States,2021-10-05,956161
+United States,2021-10-06,940974
+United States,2021-10-07,922127
+United States,2021-10-08,896099
+United States,2021-10-09,882466
+United States,2021-10-10,875118
+United States,2021-10-11,856122
+United States,2021-10-12,843529
+United States,2021-10-13,825812
+United States,2021-10-14,808413
+United States,2021-10-15,793581
+United States,2021-10-16,787425
+United States,2021-10-17,780903
+United States,2021-10-18,778066
+United States,2021-10-19,763028
+United States,2021-10-20,752929
+United States,2021-10-21,745743
+United States,2021-10-22,792157
+United States,2021-10-23,840386
+United States,2021-10-24,869548
+United States,2021-10-25,969373
+United States,2021-10-26,1075835
+United States,2021-10-27,1188556
+United States,2021-10-28,1296226
+United States,2021-10-29,1355393
+United States,2021-10-30,1354248
+United States,2021-10-31,1349333
+United States,2021-11-01,1344778
+United States,2021-11-02,1336368
+United States,2021-11-03,1329261
+United States,2021-11-04,1334400
+United States,2021-11-05,1353678
+United States,2021-11-06,1385941
+United States,2021-11-07,1403469
+United States,2021-11-08,1400261
+United States,2021-11-09,1420410
+United States,2021-11-10,1450518
+United States,2021-11-11,1444565
+United States,2021-11-12,1455070
+United States,2021-11-13,1474681
+United States,2021-11-14,1477694
+United States,2021-11-15,1490250
+United States,2021-11-16,1496507
+United States,2021-11-17,1494376
+United States,2021-11-18,1521776
+United States,2021-11-19,1534416
+United States,2021-11-20,1542877
+United States,2021-11-21,1552744
+United States,2021-11-22,1590707
+United States,2021-11-23,1606000
+United States,2021-11-24,1551983
+United States,2021-11-25,1297660
+United States,2021-11-26,1171980
+United States,2021-11-27,1122843
+United States,2021-11-28,1114892
+United States,2021-11-29,1093098
+United States,2021-11-30,1113479
+United States,2021-12-01,1228558
+United States,2021-12-02,1538256
+United States,2021-12-03,1717963
+United States,2021-12-04,1803410
+United States,2021-12-05,1823545
+United States,2021-12-06,1847858
+United States,2021-12-07,1845184
+United States,2021-12-08,1808056
+United States,2021-12-09,1772460
+United States,2021-12-10,1724173
+United States,2021-12-11,1691152
+United States,2021-12-12,1676778
+United States,2021-12-13,1645315
+United States,2021-12-14,1617834
+United States,2021-12-15,1588241
+United States,2021-12-16,1554141
+United States,2021-12-17,1528364
+United States,2021-12-18,1508476
+United States,2021-12-19,1509612
+United States,2021-12-20,1541860
+United States,2021-12-21,1577826
+United States,2021-12-22,1598127
+United States,2021-12-23,1564906
+United States,2021-12-24,1339594
+United States,2021-12-25,1178949
+United States,2021-12-26,1155622
+United States,2021-12-27,1109935
+United States,2021-12-28,1069506
+United States,2021-12-29,1042099
+United States,2021-12-30,1052560
+United States,2021-12-31,1086427
+United States,2022-01-01,1102612
+United States,2022-01-02,1105073
+United States,2022-01-03,1063909
+United States,2022-01-04,1022967
+United States,2022-01-05,990007
+United States,2022-01-06,979135
+United States,2022-01-07,1127888
+United States,2022-01-08,1261459
+United States,2022-01-09,1261534
+United States,2022-01-10,1263819
+United States,2022-01-11,1248544
+United States,2022-01-12,1228650
+United States,2022-01-13,1204055
+United States,2022-01-14,1178144
+United States,2022-01-15,1140982
+United States,2022-01-16,1125635
+United States,2022-01-17,1063124
+United States,2022-01-18,1019062
+United States,2022-01-19,971377
+United States,2022-01-20,920436
+United States,2022-01-21,865039
+United States,2022-01-22,840912
+United States,2022-01-23,832362
+United States,2022-01-24,828450
+United States,2022-01-25,800239
+United States,2022-01-26,773265
+United States,2022-01-27,752163
+United States,2022-01-28,733813
+United States,2022-01-29,712043
+United States,2022-01-30,702482
+United States,2022-01-31,678639
+United States,2022-02-01,651956
+United States,2022-02-02,620403
+United States,2022-02-03,581680
+United States,2022-02-04,538648
+United States,2022-02-05,534229
+United States,2022-02-06,526882
+United States,2022-02-07,505797
+United States,2022-02-08,489187
+United States,2022-02-09,480384
+United States,2022-02-10,478784
+United States,2022-02-11,473977
+United States,2022-02-12,460564
+United States,2022-02-13,451822
+United States,2022-02-14,431395
+United States,2022-02-15,417044
+United States,2022-02-16,403064
+United States,2022-02-17,388425
+United States,2022-02-18,374509
+United States,2022-02-19,365365
+United States,2022-02-20,365589
+United States,2022-02-21,361894
+United States,2022-02-22,354828
+United States,2022-02-23,344559
+United States,2022-02-24,333226
+United States,2022-02-25,314175
+United States,2022-02-26,308529
+United States,2022-02-27,304033
+United States,2022-02-28,304019
+United States,2022-03-01,293677
+United States,2022-03-02,281434
+United States,2022-03-03,270636
+United States,2022-03-04,259932
+United States,2022-03-05,251155
+United States,2022-03-06,246242
+United States,2022-03-07,231137
+United States,2022-03-08,221497
+United States,2022-03-09,215018
+United States,2022-03-10,209116
+United States,2022-03-11,200437
+United States,2022-03-12,194652
+United States,2022-03-13,192502
+United States,2022-03-14,190199
+United States,2022-03-15,188821
+United States,2022-03-16,188080
+United States,2022-03-17,185870
+United States,2022-03-18,184913
+United States,2022-03-19,185358
+United States,2022-03-20,185646
+United States,2022-03-21,184756
+United States,2022-03-22,181572
+United States,2022-03-23,179343
+United States,2022-03-24,177942
+United States,2022-03-25,174876
+United States,2022-03-26,171798
+United States,2022-03-27,170113
+United States,2022-03-28,167674
+United States,2022-03-29,169668
+United States,2022-03-30,199575
+United States,2022-03-31,252161
+United States,2022-04-01,313900
+United States,2022-04-02,345720
+United States,2022-04-03,366566
+United States,2022-04-04,422153
+United States,2022-04-05,473545
+United States,2022-04-06,498794
+United States,2022-04-07,502847
+United States,2022-04-08,504605
+United States,2022-04-09,503599
+United States,2022-04-10,501731
+United States,2022-04-11,504691
+United States,2022-04-12,513354
+United States,2022-04-13,514169
+United States,2022-04-14,515091
+United States,2022-04-15,499875
+United States,2022-04-16,488608
+United States,2022-04-17,468983
+United States,2022-04-18,459691
+United States,2022-04-19,449350
+United States,2022-04-20,442744
+United States,2022-04-21,430734
+United States,2022-04-22,420499
+United States,2022-04-23,420603
+United States,2022-04-24,431295
+United States,2022-04-25,418683
+United States,2022-04-26,406251
+United States,2022-04-27,397472
+United States,2022-04-28,393721
+United States,2022-04-29,395823
+United States,2022-04-30,393183
+United States,2022-05-01,393300
+United States,2022-05-02,388234
+United States,2022-05-03,383027
+United States,2022-05-04,374682
+United States,2022-05-05,364824
+United States,2022-05-06,356552
+United States,2022-05-07,351402
+United States,2022-05-08,345054
+United States,2022-05-09,344649
+United States,2022-05-10,344884
+United States,2022-05-11,345752
+United States,2022-05-12,348983
+United States,2022-05-13,351626
+United States,2022-05-14,356280
+United States,2022-05-15,362071
+United States,2022-05-16,361654
+United States,2022-05-17,359960
+United States,2022-05-18,359461
+United States,2022-05-19,360462
+United States,2022-05-20,366136
+United States,2022-05-21,370582
+United States,2022-05-22,373851
+United States,2022-05-23,381064
+United States,2022-05-24,383580
+United States,2022-05-25,382909
+United States,2022-05-26,377441
+United States,2022-05-27,368005
+United States,2022-05-28,358116
+United States,2022-05-29,352125
+United States,2022-05-30,293759
+United States,2022-05-31,286297
+United States,2022-06-01,280154
+United States,2022-06-02,274016
+United States,2022-06-03,267491
+United States,2022-06-04,266153
+United States,2022-06-05,265346
+United States,2022-06-06,306685
+United States,2022-06-07,298300
+United States,2022-06-08,290897
+United States,2022-06-09,283994
+United States,2022-06-10,276101
+United States,2022-06-11,271847
+United States,2022-06-12,268939
+United States,2022-06-13,261706
+United States,2022-06-14,255899
+United States,2022-06-15,250250
+United States,2022-06-16,245680
+United States,2022-06-17,238744
+United States,2022-06-18,234260
+United States,2022-06-19,230752
+United States,2022-06-20,225788
+United States,2022-06-21,224478
+United States,2022-06-22,224798
+United States,2022-06-23,225412
+United States,2022-06-24,226887
+United States,2022-06-25,231406
+United States,2022-06-26,233796
+United States,2022-06-27,236437
+United States,2022-06-28,236083
+United States,2022-06-29,234225
+United States,2022-06-30,233605
+United States,2022-07-01,229315
+United States,2022-07-02,222323
+United States,2022-07-03,219417
+United States,2022-07-04,184905
+United States,2022-07-05,182709
+United States,2022-07-06,181730
+United States,2022-07-07,180502
+United States,2022-07-08,184401
+United States,2022-07-09,189100
+United States,2022-07-10,191883
+United States,2022-07-11,228745
+United States,2022-07-12,235904
+United States,2022-07-13,247410
+United States,2022-07-14,260815
+United States,2022-07-15,276325
+United States,2022-07-16,285793
+United States,2022-07-17,291162
+United States,2022-07-18,304078
+United States,2022-07-19,312407
+United States,2022-07-20,312137
+United States,2022-07-21,311826
+United States,2022-07-22,311580
+United States,2022-07-23,309945
+United States,2022-07-24,307601
+United States,2022-07-25,300511
+United States,2022-07-26,294948
+United States,2022-07-27,289841
+United States,2022-07-28,281598
+United States,2022-07-29,268578
+United States,2022-07-30,259747
+United States,2022-07-31,255399
+United States,2022-08-01,245692
+United States,2022-08-02,236626
+United States,2022-08-03,228525
+United States,2022-08-04,220126
+United States,2022-08-05,212053
+United States,2022-08-06,209726
+United States,2022-08-07,208939
+United States,2022-08-08,205631
+United States,2022-08-09,201299
+United States,2022-08-10,195782
+United States,2022-08-11,191290
+United States,2022-08-12,187335
+United States,2022-08-13,184866
+United States,2022-08-14,183289
+United States,2022-08-15,179964
+United States,2022-08-16,176545
+United States,2022-08-17,174721
+United States,2022-08-18,171381
+United States,2022-08-19,167563
+United States,2022-08-20,164803
+United States,2022-08-21,163494
+United States,2022-08-22,159109
+United States,2022-08-23,155065
+United States,2022-08-24,151123
+United States,2022-08-25,147744
+United States,2022-08-26,143048
+United States,2022-08-27,141678
+United States,2022-08-28,140916
+United States,2022-08-29,137278
+United States,2022-08-30,133281
+United States,2022-08-31,127550
+United States,2022-09-01,117210
+United States,2022-09-02,104367
+United States,2022-09-03,101239
+United States,2022-09-04,101898
+United States,2022-09-05,83600
+United States,2022-09-06,87812
+United States,2022-09-07,125924
+United States,2022-09-08,173575
+United States,2022-09-09,241548
+United States,2022-09-10,279122
+United States,2022-09-11,301981
+United States,2022-09-12,379040
+United States,2022-09-13,430132
+United States,2022-09-14,455184
+United States,2022-09-15,476883
+United States,2022-09-16,496805
+United States,2022-09-17,499778
+United States,2022-09-18,498628
+United States,2022-09-19,507990
+United States,2022-09-20,521531
+United States,2022-09-21,537447
+United States,2022-09-22,551496
+United States,2022-09-23,567127
+United States,2022-09-24,572954
+United States,2022-09-25,576082
+United States,2022-09-26,589999
+United States,2022-09-27,601465
+United States,2022-09-28,608070
+United States,2022-09-29,613298
+United States,2022-09-30,615134
+United States,2022-10-01,614906
+United States,2022-10-02,613824
+United States,2022-10-03,614568
+United States,2022-10-04,616994
+United States,2022-10-05,626038
+United States,2022-10-06,634436
+United States,2022-10-07,641548
+United States,2022-10-08,645936
+United States,2022-10-09,647808
+United States,2022-10-10,650754
+United States,2022-10-11,655873
+United States,2022-10-12,659642
+United States,2022-10-13,660642
+United States,2022-10-14,662654
+United States,2022-10-15,659425
+United States,2022-10-16,658109
+United States,2022-10-17,661305
+United States,2022-10-18,661167
+United States,2022-10-19,657542
+United States,2022-10-20,655470
+United States,2022-10-21,650550
+United States,2022-10-22,650196
+United States,2022-10-23,649675
+United States,2022-10-24,647301
+United States,2022-10-25,648155
+United States,2022-10-26,654747
+United States,2022-10-27,657397
+United States,2022-10-28,657857
+United States,2022-10-29,655968
+United States,2022-10-30,653733
+United States,2022-10-31,633890
+United States,2022-11-01,615546
+United States,2022-11-02,588670
+United States,2022-11-03,567627
+United States,2022-11-04,552777
+United States,2022-11-05,548696
+United States,2022-11-06,546747
+United States,2022-11-07,543327
+United States,2022-11-08,532557
+United States,2022-11-09,518190
+United States,2022-11-10,506236
+United States,2022-11-11,484016
+United States,2022-11-12,475352
+United States,2022-11-13,472299
+United States,2022-11-14,462594
+United States,2022-11-15,456756
+United States,2022-11-16,452731
+United States,2022-11-17,446164
+United States,2022-11-18,441434
+United States,2022-11-19,439204
+United States,2022-11-20,437219
+United States,2022-11-21,428486
+United States,2022-11-22,414192
+United States,2022-11-23,390039
+United States,2022-11-24,317727
+United States,2022-11-25,271918
+United States,2022-11-26,261139
+United States,2022-11-27,257415
+United States,2022-11-28,240282
+United States,2022-11-29,229530
+United States,2022-11-30,240199
+United States,2022-12-01,294781
+United States,2022-12-02,322128
+United States,2022-12-03,323924
+United States,2022-12-04,323327
+United States,2022-12-05,325521
+United States,2022-12-06,327958
+United States,2022-12-07,319748
+United States,2022-12-08,318499
+United States,2022-12-09,316737
+United States,2022-12-10,318414
+United States,2022-12-11,319748
+United States,2022-12-12,322004
+United States,2022-12-13,322385
+United States,2022-12-14,318621
+United States,2022-12-15,310731
+United States,2022-12-16,304177
+United States,2022-12-17,301517
+United States,2022-12-18,300070
+United States,2022-12-19,295927
+United States,2022-12-20,288665
+United States,2022-12-21,279980
+United States,2022-12-22,266433
+United States,2022-12-23,233997
+United States,2022-12-24,211390
+United States,2022-12-25,195476
+United States,2022-12-26,162987
+United States,2022-12-27,155715
+United States,2022-12-28,151812
+United States,2022-12-29,156838
+United States,2022-12-30,169703
+United States,2022-12-31,173231
+United States,2023-01-01,174293
+United States,2023-01-02,176256
+United States,2023-01-03,170826
+United States,2023-01-04,164495
+United States,2023-01-05,159273
+United States,2023-01-06,163436
+United States,2023-01-07,173527
+United States,2023-01-08,181939
+United States,2023-01-09,193697
+United States,2023-01-10,190052
+United States,2023-01-11,187641
+United States,2023-01-12,183297
+United States,2023-01-13,175965
+United States,2023-01-14,171569
+United States,2023-01-15,168530
+United States,2023-01-16,155215
+United States,2023-01-17,147779
+United States,2023-01-18,140168
+United States,2023-01-19,132143
+United States,2023-01-20,122981
+United States,2023-01-21,117472
+United States,2023-01-22,115084
+United States,2023-01-23,116013
+United States,2023-01-24,112007
+United States,2023-01-25,107410
+United States,2023-01-26,104454
+United States,2023-01-27,100688
+United States,2023-01-28,98909
+United States,2023-01-29,98369
+United States,2023-01-30,95722
+United States,2023-01-31,92804
+United States,2023-02-01,90612
+United States,2023-02-02,87590
+United States,2023-02-03,84843
+United States,2023-02-04,83982
+United States,2023-02-05,83689
+United States,2023-02-06,82696
+United States,2023-02-07,81655
+United States,2023-02-08,80753
+United States,2023-02-09,79614
+United States,2023-02-10,77937
+United States,2023-02-11,77354
+United States,2023-02-12,76455
+United States,2023-02-13,74348
+United States,2023-02-14,71332
+United States,2023-02-15,69843
+United States,2023-02-16,68074
+United States,2023-02-17,66425
+United States,2023-02-18,65236
+United States,2023-02-19,65090
+United States,2023-02-20,62661
+United States,2023-02-21,62934
+United States,2023-02-22,61368
+United States,2023-02-23,60178
+United States,2023-02-24,58835
+United States,2023-02-25,58516
+United States,2023-02-26,58351
+United States,2023-02-27,59727
+United States,2023-02-28,59156
+United States,2023-03-01,59084
+United States,2023-03-02,59019
+United States,2023-03-03,58895
+United States,2023-03-04,58873
+United States,2023-03-05,58888
+United States,2023-03-06,58139
+United States,2023-03-07,57534
+United States,2023-03-08,56823
+United States,2023-03-09,56167
+United States,2023-03-10,55289
+United States,2023-03-11,55027
+United States,2023-03-12,54880
+United States,2023-03-13,54127
+United States,2023-03-14,53047
+United States,2023-03-15,52677
+United States,2023-03-16,52085
+United States,2023-03-17,51319
+United States,2023-03-18,50919
+United States,2023-03-19,50728
+United States,2023-03-20,50552
+United States,2023-03-21,50487
+United States,2023-03-22,49820
+United States,2023-03-23,49365
+United States,2023-03-24,49138
+United States,2023-03-25,48914
+United States,2023-03-26,48921
+United States,2023-03-27,48318
+United States,2023-03-28,47889
+United States,2023-03-29,47690
+United States,2023-03-30,47421
+United States,2023-03-31,46536
+United States,2023-04-01,46007
+United States,2023-04-02,45696
+United States,2023-04-03,44914
+United States,2023-04-04,44143
+United States,2023-04-05,43149
+United States,2023-04-06,42497
+United States,2023-04-07,40880
+United States,2023-04-08,40852
+United States,2023-04-09,39997
+United States,2023-04-10,39841
+United States,2023-04-11,39535
+United States,2023-04-12,39243
+United States,2023-04-13,38469
+United States,2023-04-14,38791
+United States,2023-04-15,38520
+United States,2023-04-16,39047
+United States,2023-04-17,38066
+United States,2023-04-18,37242
+United States,2023-04-19,36475
+United States,2023-04-20,38228
+United States,2023-04-21,42538
+United States,2023-04-22,45920
+United States,2023-04-23,48183
+United States,2023-04-24,54261
+United States,2023-04-25,60087
+United States,2023-04-26,66477
+United States,2023-04-27,70921
+United States,2023-04-28,73366
+United States,2023-04-29,72872
+United States,2023-04-30,72630
+United States,2023-05-01,73415
+United States,2023-05-02,74872
+United States,2023-05-03,76210
+United States,2023-05-04,78159
+United States,2023-05-05,79390
+United States,2023-05-06,79498
+United States,2023-05-07,79119
+United States,2023-05-08,74120
+United States,2023-05-09,62309
+Wales,2021-01-10,
+Wales,2021-01-11,5218
+Wales,2021-01-12,7680
+Wales,2021-01-13,8992
+Wales,2021-01-14,10096
+Wales,2021-01-15,9773
+Wales,2021-01-16,9557
+Wales,2021-01-17,9403
+Wales,2021-01-18,10123
+Wales,2021-01-19,10672
+Wales,2021-01-20,11105
+Wales,2021-01-21,12318
+Wales,2021-01-22,15148
+Wales,2021-01-23,17371
+Wales,2021-01-24,17063
+Wales,2021-01-25,18279
+Wales,2021-01-26,19537
+Wales,2021-01-27,20845
+Wales,2021-01-28,21463
+Wales,2021-01-29,19705
+Wales,2021-01-30,19885
+Wales,2021-01-31,20824
+Wales,2021-02-01,21508
+Wales,2021-02-02,21530
+Wales,2021-02-03,22149
+Wales,2021-02-04,23101
+Wales,2021-02-05,25788
+Wales,2021-02-06,26854
+Wales,2021-02-07,27089
+Wales,2021-02-08,27364
+Wales,2021-02-09,27921
+Wales,2021-02-10,28015
+Wales,2021-02-11,27897
+Wales,2021-02-12,27743
+Wales,2021-02-13,26285
+Wales,2021-02-14,26206
+Wales,2021-02-15,24418
+Wales,2021-02-16,23033
+Wales,2021-02-17,22012
+Wales,2021-02-18,20649
+Wales,2021-02-19,18891
+Wales,2021-02-20,17376
+Wales,2021-02-21,16398
+Wales,2021-02-22,16601
+Wales,2021-02-23,16778
+Wales,2021-02-24,16735
+Wales,2021-02-25,16843
+Wales,2021-02-26,17069
+Wales,2021-02-27,17452
+Wales,2021-02-28,17784
+Wales,2021-03-01,17974
+Wales,2021-03-02,18430
+Wales,2021-03-03,18838
+Wales,2021-03-04,19924
+Wales,2021-03-05,20885
+Wales,2021-03-06,21584
+Wales,2021-03-07,21792
+Wales,2021-03-08,22031
+Wales,2021-03-09,22687
+Wales,2021-03-10,23580
+Wales,2021-03-11,24612
+Wales,2021-03-12,26110
+Wales,2021-03-13,28540
+Wales,2021-03-14,29307
+Wales,2021-03-15,30490
+Wales,2021-03-16,31547
+Wales,2021-03-17,32646
+Wales,2021-03-18,32705
+Wales,2021-03-19,32429
+Wales,2021-03-20,32405
+Wales,2021-03-21,33151
+Wales,2021-03-22,32678
+Wales,2021-03-23,31906
+Wales,2021-03-24,30631
+Wales,2021-03-25,29744
+Wales,2021-03-26,29248
+Wales,2021-03-27,28931
+Wales,2021-03-28,28338
+Wales,2021-03-29,28018
+Wales,2021-03-30,27906
+Wales,2021-03-31,27777
+Wales,2021-04-01,27053
+Wales,2021-04-02,24284
+Wales,2021-04-03,21296
+Wales,2021-04-04,20063
+Wales,2021-04-05,17817
+Wales,2021-04-06,16156
+Wales,2021-04-07,15868
+Wales,2021-04-08,16398
+Wales,2021-04-09,18529
+Wales,2021-04-10,21230
+Wales,2021-04-11,22571
+Wales,2021-04-12,25384
+Wales,2021-04-13,27466
+Wales,2021-04-14,27919
+Wales,2021-04-15,28025
+Wales,2021-04-16,28045
+Wales,2021-04-17,26975
+Wales,2021-04-18,25603
+Wales,2021-04-19,24263
+Wales,2021-04-20,23487
+Wales,2021-04-21,23311
+Wales,2021-04-22,23456
+Wales,2021-04-23,23772
+Wales,2021-04-24,24125
+Wales,2021-04-25,24520
+Wales,2021-04-26,25210
+Wales,2021-04-27,25853
+Wales,2021-04-28,26569
+Wales,2021-04-29,26265
+Wales,2021-04-30,26201
+Wales,2021-05-01,24110
+Wales,2021-05-02,23680
+Wales,2021-05-03,21497
+Wales,2021-05-04,20060
+Wales,2021-05-05,19172
+Wales,2021-05-06,18768
+Wales,2021-05-07,18412
+Wales,2021-05-08,20075
+Wales,2021-05-09,21216
+Wales,2021-05-10,23742
+Wales,2021-05-11,24124
+Wales,2021-05-12,24326
+Wales,2021-05-13,24473
+Wales,2021-05-14,24427
+Wales,2021-05-15,24272
+Wales,2021-05-16,23436
+Wales,2021-05-17,22857
+Wales,2021-05-18,22849
+Wales,2021-05-19,22428
+Wales,2021-05-20,22431
+Wales,2021-05-21,21984
+Wales,2021-05-22,22528
+Wales,2021-05-23,22530
+Wales,2021-05-24,23061
+Wales,2021-05-25,23616
+Wales,2021-05-26,23991
+Wales,2021-05-27,24265
+Wales,2021-05-28,24632
+Wales,2021-05-29,22975
+Wales,2021-05-30,22442
+Wales,2021-05-31,20160
+Wales,2021-06-01,20061
+Wales,2021-06-02,20060
+Wales,2021-06-03,20237
+Wales,2021-06-04,20786
+Wales,2021-06-05,23371
+Wales,2021-06-06,24669
+Wales,2021-06-07,27195
+Wales,2021-06-08,27334
+Wales,2021-06-09,27274
+Wales,2021-06-10,26752
+Wales,2021-06-11,25985
+Wales,2021-06-12,24872
+Wales,2021-06-13,23997
+Wales,2021-06-14,24713
+Wales,2021-06-15,24618
+Wales,2021-06-16,24244
+Wales,2021-06-17,23474
+Wales,2021-06-18,22611
+Wales,2021-06-19,22025
+Wales,2021-06-20,22087
+Wales,2021-06-21,20660
+Wales,2021-06-22,20156
+Wales,2021-06-23,19719
+Wales,2021-06-24,19554
+Wales,2021-06-25,19161
+Wales,2021-06-26,17930
+Wales,2021-06-27,17877
+Wales,2021-06-28,17740
+Wales,2021-06-29,17417
+Wales,2021-06-30,17109
+Wales,2021-07-01,16792
+Wales,2021-07-02,16701
+Wales,2021-07-03,16693
+Wales,2021-07-04,16450
+Wales,2021-07-05,16338
+Wales,2021-07-06,16398
+Wales,2021-07-07,16407
+Wales,2021-07-08,15986
+Wales,2021-07-09,15329
+Wales,2021-07-10,15876
+Wales,2021-07-11,15909
+Wales,2021-07-12,15659
+Wales,2021-07-13,15211
+Wales,2021-07-14,14672
+Wales,2021-07-15,14635
+Wales,2021-07-16,14853
+Wales,2021-07-17,14466
+Wales,2021-07-18,14360
+Wales,2021-07-19,13550
+Wales,2021-07-20,13119
+Wales,2021-07-21,12835
+Wales,2021-07-22,12590
+Wales,2021-07-23,12281
+Wales,2021-07-24,11721
+Wales,2021-07-25,11973
+Wales,2021-07-26,12384
+Wales,2021-07-27,12080
+Wales,2021-07-28,12069
+Wales,2021-07-29,11742
+Wales,2021-07-30,11065
+Wales,2021-07-31,10899
+Wales,2021-08-01,10236
+Wales,2021-08-02,9722
+Wales,2021-08-03,9511
+Wales,2021-08-04,8866
+Wales,2021-08-05,8317
+Wales,2021-08-06,8156
+Wales,2021-08-07,7994
+Wales,2021-08-08,8113
+Wales,2021-08-09,7554
+Wales,2021-08-10,6990
+Wales,2021-08-11,6576
+Wales,2021-08-12,6179
+Wales,2021-08-13,6070
+Wales,2021-08-14,5755
+Wales,2021-08-15,5583
+Wales,2021-08-16,5541
+Wales,2021-08-17,5663
+Wales,2021-08-18,5658
+Wales,2021-08-19,5831
+Wales,2021-08-20,5898
+Wales,2021-08-21,6052
+Wales,2021-08-22,5980
+Wales,2021-08-23,6109
+Wales,2021-08-24,6060
+Wales,2021-08-25,5937
+Wales,2021-08-26,5767
+Wales,2021-08-27,5545
+Wales,2021-08-28,4950
+Wales,2021-08-29,4605
+Wales,2021-08-30,3895
+Wales,2021-08-31,3376
+Wales,2021-09-01,3022
+Wales,2021-09-02,2948
+Wales,2021-09-03,2804
+Wales,2021-09-04,2848
+Wales,2021-09-05,2901
+Wales,2021-09-06,3119
+Wales,2021-09-07,3049
+Wales,2021-09-08,2879
+Wales,2021-09-09,2483
+Wales,2021-09-10,2346
+Wales,2021-09-11,2290
+Wales,2021-09-12,2223
+Wales,2021-09-13,2228
+Wales,2021-09-14,2208
+Wales,2021-09-15,2196
+Wales,2021-09-16,2150
+Wales,2021-09-17,2079
+Wales,2021-09-18,2066
+Wales,2021-09-19,2005
+Wales,2021-09-20,2049
+Wales,2021-09-21,1917
+Wales,2021-09-22,1869
+Wales,2021-09-23,1708
+Wales,2021-09-24,1578
+Wales,2021-09-25,1597
+Wales,2021-09-26,1846
+Wales,2021-09-27,1749
+Wales,2021-09-28,1654
+Wales,2021-09-29,1554
+Wales,2021-09-30,1575
+Wales,2021-10-01,1494
+Wales,2021-10-02,1708
+Wales,2021-10-03,2016
+Wales,2021-10-04,2024
+Wales,2021-10-05,2026
+Wales,2021-10-06,2304
+Wales,2021-10-07,2433
+Wales,2021-10-08,2484
+Wales,2021-10-09,2785
+Wales,2021-10-10,2971
+Wales,2021-10-11,3024
+Wales,2021-10-12,3241
+Wales,2021-10-13,3134
+Wales,2021-10-14,3118
+Wales,2021-10-15,3287
+Wales,2021-10-16,3263
+Wales,2021-10-17,3124
+Wales,2021-10-18,3152
+Wales,2021-10-19,3066
+Wales,2021-10-20,3087
+Wales,2021-10-21,49162
+Wales,2021-10-22,51727
+Wales,2021-10-23,53063
+Wales,2021-10-24,53730
+Wales,2021-10-25,57187
+Wales,2021-10-26,59110
+Wales,2021-10-27,61187
+Wales,2021-10-28,17268
+Wales,2021-10-29,16731
+Wales,2021-10-30,16534
+Wales,2021-10-31,16516
+Wales,2021-11-01,14967
+Wales,2021-11-02,15401
+Wales,2021-11-03,15392
+Wales,2021-11-04,15512
+Wales,2021-11-05,15721
+Wales,2021-11-06,15964
+Wales,2021-11-07,16249
+Wales,2021-11-08,16293
+Wales,2021-11-09,16157
+Wales,2021-11-10,16404
+Wales,2021-11-11,16453
+Wales,2021-11-12,16469
+Wales,2021-11-13,16501
+Wales,2021-11-14,16542
+Wales,2021-11-15,16168
+Wales,2021-11-16,16315
+Wales,2021-11-17,15954
+Wales,2021-11-18,16073
+Wales,2021-11-19,15852
+Wales,2021-11-20,15726
+Wales,2021-11-21,16071
+Wales,2021-11-22,16071
+Wales,2021-11-23,15763
+Wales,2021-11-24,15789
+Wales,2021-11-25,15417
+Wales,2021-11-26,15369
+Wales,2021-11-27,15727
+Wales,2021-11-28,16079
+Wales,2021-11-29,16649
+Wales,2021-11-30,17013
+Wales,2021-12-01,17418
+Wales,2021-12-02,17829
+Wales,2021-12-03,18009
+Wales,2021-12-04,18242
+Wales,2021-12-05,18635
+Wales,2021-12-06,18903
+Wales,2021-12-07,19175
+Wales,2021-12-08,19617
+Wales,2021-12-09,20068
+Wales,2021-12-10,20458
+Wales,2021-12-11,21063
+Wales,2021-12-12,21151
+Wales,2021-12-13,22524
+Wales,2021-12-14,24325
+Wales,2021-12-15,25925
+Wales,2021-12-16,27860
+Wales,2021-12-17,30188
+Wales,2021-12-18,32324
+Wales,2021-12-19,36281
+Wales,2021-12-20,39129
+Wales,2021-12-21,41964
+Wales,2021-12-22,44275
+Wales,2021-12-23,44960
+Wales,2021-12-24,41659
+Wales,2021-12-25,36210
+Wales,2021-12-26,31221
+Wales,2021-12-27,26140
+Wales,2021-12-28,23625
+Wales,2021-12-29,21968
+Wales,2021-12-30,20932
+Wales,2021-12-31,20867
+Wales,2022-01-01,20870
+Wales,2022-01-02,19851
+Wales,2022-01-03,19090
+Wales,2022-01-04,17245
+Wales,2022-01-05,14671
+Wales,2022-01-06,12375
+Wales,2022-01-07,13032
+Wales,2022-01-08,15412
+Wales,2022-01-09,16550
+Wales,2022-01-10,17438
+Wales,2022-01-11,15989
+Wales,2022-01-12,14774
+Wales,2022-01-13,13603
+Wales,2022-01-14,12526
+Wales,2022-01-15,11733
+Wales,2022-01-16,10967
+Wales,2022-01-17,9950
+Wales,2022-01-18,9084
+Wales,2022-01-19,8328
+Wales,2022-01-20,7992
+Wales,2022-01-21,7215
+Wales,2022-01-22,7148
+Wales,2022-01-23,7101
+Wales,2022-01-24,6802
+Wales,2022-01-25,6445
+Wales,2022-01-26,6172
+Wales,2022-01-27,5794
+Wales,2022-01-28,5944
+Wales,2022-01-29,5256
+Wales,2022-01-30,4734
+Wales,2022-01-31,4644
+Wales,2022-02-01,4663
+Wales,2022-02-02,4637
+Wales,2022-02-03,4668
+Wales,2022-02-04,4324
+Wales,2022-02-05,3956
+Wales,2022-02-06,3748
+Wales,2022-02-07,3599
+Wales,2022-02-08,3452
+Wales,2022-02-09,3377
+Wales,2022-02-10,3280
+Wales,2022-02-11,3268
+Wales,2022-02-12,3192
+Wales,2022-02-13,3125
+Wales,2022-02-14,3019
+Wales,2022-02-15,6242
+Wales,2022-02-16,6132
+Wales,2022-02-17,6013
+Wales,2022-02-18,5636
+Wales,2022-02-19,5698
+Wales,2022-02-20,5545
+Wales,2022-02-21,5660
+Wales,2022-02-22,2316
+Wales,2022-02-23,2333
+Wales,2022-02-24,2231
+Wales,2022-02-25,2526
+Wales,2022-02-26,2386
+Wales,2022-02-27,2412
+Wales,2022-02-28,2378
+Wales,2022-03-01,2487
+Wales,2022-03-02,2447
+Wales,2022-03-03,2412
+Wales,2022-03-04,2370
+Wales,2022-03-05,2404
+Wales,2022-03-06,2448
+Wales,2022-03-07,2349
+Wales,2022-03-08,2297
+Wales,2022-03-09,2334
+Wales,2022-03-10,2377
+Wales,2022-03-11,2368
+Wales,2022-03-12,2285
+Wales,2022-03-13,2287
+Wales,2022-03-14,2234
+Wales,2022-03-15,2129
+Wales,2022-03-16,2058
+Wales,2022-03-17,2029
+Wales,2022-03-18,2020
+Wales,2022-03-19,1963
+Wales,2022-03-20,1917
+Wales,2022-03-21,1902
+Wales,2022-03-22,1838
+Wales,2022-03-23,1753
+Wales,2022-03-24,1705
+Wales,2022-03-25,1667
+Wales,2022-03-26,1519
+Wales,2022-03-27,1505
+Wales,2022-03-28,1609
+Wales,2022-03-29,1593
+Wales,2022-03-30,1672
+Wales,2022-03-31,1766
+Wales,2022-04-01,1735
+Wales,2022-04-02,2035
+Wales,2022-04-03,2027
+Wales,2022-04-04,1913
+Wales,2022-04-05,1958
+Wales,2022-04-06,1844
+Wales,2022-04-07,1798
+Wales,2022-04-08,1793
+Wales,2022-04-09,1843
+Wales,2022-04-10,1926
+Wales,2022-04-11,2005
+Wales,2022-04-12,2021
+Wales,2022-04-13,2067
+Wales,2022-04-14,2126
+Wales,2022-04-15,1948
+Wales,2022-04-16,1618
+Wales,2022-04-17,1344
+Wales,2022-04-18,1070
+Wales,2022-04-19,1172
+Wales,2022-04-20,1211
+Wales,2022-04-21,18928
+Wales,2022-04-22,20372
+Wales,2022-04-23,21448
+Wales,2022-04-24,22312
+Wales,2022-04-25,23403
+Wales,2022-04-26,24310
+Wales,2022-04-27,25260
+Wales,2022-04-28,8890
+Wales,2022-04-29,8591
+Wales,2022-04-30,8310
+Wales,2022-05-01,7961
+Wales,2022-05-02,7094
+Wales,2022-05-03,6863
+Wales,2022-05-04,6716
+Wales,2022-05-05,5993
+Wales,2022-05-06,5589
+Wales,2022-05-07,5315
+Wales,2022-05-08,5274
+Wales,2022-05-09,5746
+Wales,2022-05-10,5542
+Wales,2022-05-11,5293
+Wales,2022-05-12,5097
+Wales,2022-05-13,5073
+Wales,2022-05-14,4966
+Wales,2022-05-15,4941
+Wales,2022-05-16,4695
+Wales,2022-05-17,4421
+Wales,2022-05-18,4294
+Wales,2022-05-19,4213
+Wales,2022-05-20,4135
+Wales,2022-05-21,4124
+Wales,2022-05-22,4076
+Wales,2022-05-23,4002
+Wales,2022-05-24,3949
+Wales,2022-05-25,3812
+Wales,2022-05-26,3478
+Wales,2022-05-27,3320
+Wales,2022-05-28,3212
+Wales,2022-05-29,3127
+Wales,2022-05-30,3263
+Wales,2022-05-31,3355
+Wales,2022-06-01,2830
+Wales,2022-06-02,2979
+Wales,2022-06-03,2410
+Wales,2022-06-04,2055
+Wales,2022-06-05,1802
+Wales,2022-06-06,1640
+Wales,2022-06-07,1526
+Wales,2022-06-08,1890
+Wales,2022-06-09,1774
+Wales,2022-06-10,2206
+Wales,2022-06-11,2501
+Wales,2022-06-12,2809
+Wales,2022-06-13,2711
+Wales,2022-06-14,2581
+Wales,2022-06-15,2572
+Wales,2022-06-16,2619
+Wales,2022-06-17,2596
+Wales,2022-06-18,2799
+Wales,2022-06-19,2715
+Wales,2022-06-20,2673
+Wales,2022-06-21,2726
+Wales,2022-06-22,2738
+Wales,2022-06-23,2669
+Wales,2022-06-24,2635
+Wales,2022-06-25,2592
+Wales,2022-06-26,2676
+Wales,2022-06-27,2731
+Wales,2022-06-28,2744
+Wales,2022-06-29,2670
+Wales,2022-06-30,2702
+Wales,2022-07-01,2501
+Wales,2022-07-02,2420
+Wales,2022-07-03,2259
+Wales,2022-07-04,2132
+Wales,2022-07-05,1906
+Wales,2022-07-06,1666
+Wales,2022-07-07,1444
+Wales,2022-07-08,1388
+Wales,2022-07-09,1193
+Wales,2022-07-10,1131
+Wales,2022-07-11,1084
+Wales,2022-07-12,1075
+Wales,2022-07-13,1102
+Wales,2022-07-14,1108
+Wales,2022-07-15,1091
+Wales,2022-07-16,1072
+Wales,2022-07-17,1032
+Wales,2022-07-18,1059
+Wales,2022-07-19,1022
+Wales,2022-07-20,1068
+Wales,2022-07-21,1078
+Wales,2022-07-22,1119
+Wales,2022-07-23,1123
+Wales,2022-07-24,1123
+Wales,2022-07-25,1134
+Wales,2022-07-26,1218
+Wales,2022-07-27,1188
+Wales,2022-07-28,1754
+Wales,2022-07-29,1741
+Wales,2022-07-30,1718
+Wales,2022-07-31,1711
+Wales,2022-08-01,1715
+Wales,2022-08-02,1712
+Wales,2022-08-03,1612
+Wales,2022-08-04,898
+Wales,2022-08-05,887
+Wales,2022-08-06,881
+Wales,2022-08-07,847
+Wales,2022-08-08,827
+Wales,2022-08-09,774
+Wales,2022-08-10,844
+Wales,2022-08-11,843
+Wales,2022-08-12,821
+Wales,2022-08-13,684
+Wales,2022-08-14,657
+Wales,2022-08-15,626
+Wales,2022-08-16,588
+Wales,2022-08-17,564
+Wales,2022-08-18,625
+Wales,2022-08-19,602
+Wales,2022-08-20,688
+Wales,2022-08-21,696
+Wales,2022-08-22,697
+Wales,2022-08-23,729
+Wales,2022-08-24,731
+Wales,2022-08-25,728
+Wales,2022-08-26,744
+Wales,2022-08-27,708
+Wales,2022-08-28,675
+Wales,2022-08-29,575
+Wales,2022-08-30,553
+Wales,2022-08-31,594
+Wales,2022-09-01,1538
+Wales,2022-09-02,2457
+Wales,2022-09-03,3236
+Wales,2022-09-04,3843
+Wales,2022-09-05,5224
+Wales,2022-09-06,6509
+Wales,2022-09-07,7767
+Wales,2022-09-08,8159
+Wales,2022-09-09,8447
+Wales,2022-09-10,9812
+Wales,2022-09-11,10103
+Wales,2022-09-12,9932
+Wales,2022-09-13,9870
+Wales,2022-09-14,9966
+Wales,2022-09-15,10091
+Wales,2022-09-16,10279
+Wales,2022-09-17,9823
+Wales,2022-09-18,9525
+Wales,2022-09-19,8766
+Wales,2022-09-20,9069
+Wales,2022-09-21,9369
+Wales,2022-09-22,9593
+Wales,2022-09-23,9757
+Wales,2022-09-24,10687
+Wales,2022-09-25,11221
+Wales,2022-09-26,12155
+Wales,2022-09-27,12422
+Wales,2022-09-28,12449
+Wales,2022-09-29,12989
+Wales,2022-09-30,13128
+Wales,2022-10-01,13704
+Wales,2022-10-02,13928
+Wales,2022-10-03,14187
+Wales,2022-10-04,14016
+Wales,2022-10-05,13924
+Wales,2022-10-06,13924
+Wales,2022-10-07,13981
+Wales,2022-10-08,14608
+Wales,2022-10-09,14557
+Wales,2022-10-10,14997
+Wales,2022-10-11,15587
+Wales,2022-10-12,15770
+Wales,2022-10-13,16551
+Wales,2022-10-14,16995
+Wales,2022-10-15,17098
+Wales,2022-10-16,16995
+Wales,2022-10-17,16886
+Wales,2022-10-18,16713
+Wales,2022-10-19,16732
+Wales,2022-10-20,16212
+Wales,2022-10-21,15960
+Wales,2022-10-22,14953
+Wales,2022-10-23,14834
+Wales,2022-10-24,14604
+Wales,2022-10-25,14336
+Wales,2022-10-26,14303
+Wales,2022-10-27,14345
+Wales,2022-10-28,14137
+Wales,2022-10-29,13275
+Wales,2022-10-30,13135
+Wales,2022-10-31,12853
+Wales,2022-11-01,12501
+Wales,2022-11-02,12011
+Wales,2022-11-03,11440
+Wales,2022-11-04,11115
+Wales,2022-11-05,10630
+Wales,2022-11-06,10629
+Wales,2022-11-07,10653
+Wales,2022-11-08,10682
+Wales,2022-11-09,10779
+Wales,2022-11-10,10926
+Wales,2022-11-11,11064
+Wales,2022-11-12,11308
+Wales,2022-11-13,11134
+Wales,2022-11-14,10827
+Wales,2022-11-15,10545
+Wales,2022-11-16,10206
+Wales,2022-11-17,9866
+Wales,2022-11-18,9625
+Wales,2022-11-19,9306
+Wales,2022-11-20,9283
+Wales,2022-11-21,9259
+Wales,2022-11-22,9143
+Wales,2022-11-23,9113
+Wales,2022-11-24,8921
+Wales,2022-11-25,8491
+Wales,2022-11-26,7828
+Wales,2022-11-27,7694
+Wales,2022-11-28,7582
+Wales,2022-11-29,7327
+Wales,2022-11-30,7203
+Wales,2022-12-01,6529
+Wales,2022-12-02,6340
+Wales,2022-12-03,6006
+Wales,2022-12-04,5869
+Wales,2022-12-05,5529
+Wales,2022-12-06,5403
+Wales,2022-12-07,5038
+Wales,2022-12-08,4800
+Wales,2022-12-09,4614
+Wales,2022-12-10,4503
+Wales,2022-12-11,4459
+Wales,2022-12-12,4385
+Wales,2022-12-13,4150
+Wales,2022-12-14,3945
+Wales,2022-12-15,3504
+Wales,2022-12-16,3349
+Wales,2022-12-17,3253
+Wales,2022-12-18,2998
+Wales,2022-12-19,2769
+Wales,2022-12-20,2358
+Wales,2022-12-21,2121
+Wales,2022-12-22,2060
+Wales,2022-12-23,1779
+Wales,2022-12-24,1435
+Wales,2022-12-25,1237
+Wales,2022-12-26,837
+Wales,2022-12-27,669
+Wales,2022-12-28,624
+Wales,2022-12-29,520
+Wales,2022-12-30,563
+Wales,2022-12-31,574
+Wales,2023-01-01,578
+Wales,2023-01-02,582
+Wales,2023-01-03,802
+Wales,2023-01-04,808
+Wales,2023-01-05,956
+Wales,2023-01-06,964
+Wales,2023-01-07,1075
+Wales,2023-01-08,1182
+Wales,2023-01-09,1356
+Wales,2023-01-10,1374
+Wales,2023-01-11,1375
+Wales,2023-01-12,1343
+Wales,2023-01-13,1284
+Wales,2023-01-14,1267
+Wales,2023-01-15,1218
+Wales,2023-01-16,1193
+Wales,2023-01-17,1168
+Wales,2023-01-18,1144
+Wales,2023-01-19,1083
+Wales,2023-01-20,1087
+Wales,2023-01-21,1144
+Wales,2023-01-22,1225
+Wales,2023-01-23,1201
+Wales,2023-01-24,1171
+Wales,2023-01-25,1182
+Wales,2023-01-26,1139
+Wales,2023-01-27,1103
+Wales,2023-01-28,1044
+Wales,2023-01-29,979
+Wales,2023-01-30,937
+Wales,2023-01-31,874
+Wales,2023-02-01,796
+Wales,2023-02-02,724
+Wales,2023-02-03,708
+Wales,2023-02-04,693
+Wales,2023-02-05,675
+Wales,2023-02-06,630
+Wales,2023-02-07,607
+Wales,2023-02-08,645
+Wales,2023-02-09,537
+Wales,2023-02-10,431
+Wales,2023-02-11,332
+Wales,2023-02-12,269
+Wales,2023-02-13,224
+Wales,2023-02-14,125
+Wales,2023-02-15,637
+Wales,2023-02-16,820
+Wales,2023-02-17,899
+Wales,2023-02-18,959
+Wales,2023-02-19,1004
+Wales,2023-02-20,1086
+Wales,2023-02-21,1159
+Wales,2023-02-22,613
+Wales,2023-02-23,436
+Wales,2023-02-24,435
+Wales,2023-02-25,448
+Wales,2023-02-26,453
+Wales,2023-02-27,389
+Wales,2023-02-28,364
+Wales,2023-03-01,369
+Wales,2023-03-02,456
+Wales,2023-03-03,435
+Wales,2023-03-04,395
+Wales,2023-03-05,356
+Wales,2023-03-06,391
+Wales,2023-03-07,387
+Wales,2023-03-08,323
+Wales,2023-03-09,281
+Wales,2023-03-10,278
+Wales,2023-03-11,278
+Wales,2023-03-12,281
+Wales,2023-03-13,289
+Wales,2023-03-14,283
+Wales,2023-03-15,298
+Wales,2023-03-16,297
+Wales,2023-03-17,297
+Wales,2023-03-18,290
+Wales,2023-03-19,285
+Wales,2023-03-20,263
+Wales,2023-03-21,266
+Wales,2023-03-22,266
+Wales,2023-03-23,260
+Wales,2023-03-24,259
+Wales,2023-03-25,255
+Wales,2023-03-26,253
+Wales,2023-03-27,248
+Wales,2023-03-28,230
+Wales,2023-03-29,207
