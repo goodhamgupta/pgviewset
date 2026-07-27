@@ -19,6 +19,20 @@ from examples.dbsp_tutorial.t09_incremental import (
 SOURCE_URI = "postgresql://tutorial:secret@postgres:5432/tutorial"
 
 
+def _binding_contract(bindings):
+    return tuple(
+        (
+            binding.source_name,
+            binding.connector_name,
+            binding.config.publication,
+            binding.config.normalized_source_table,
+            binding.declared_table_or_model.schema,
+            tuple(column.name for column in binding.declared_table_or_model.columns),
+        )
+        for binding in bindings
+    )
+
+
 def test_composed_pipeline_has_two_declared_sources_and_all_safe_views() -> None:
     pipeline = build_pipeline(SOURCE_URI)
     assert pipeline.name == DEFAULT_PIPELINE_NAME
@@ -59,6 +73,49 @@ def test_source_keys_preserve_identity_and_order_as_separate_constraints() -> No
     assert bindings[0].declared_table_or_model is vaccinations
     assert bindings[1].declared_table_or_model is populations
     assert "secret" not in repr(bindings)
+
+
+def test_custom_source_schema_updates_declared_tables_and_cdc_relations() -> None:
+    bindings = build_source_bindings(
+        SOURCE_URI,
+        source_schema="tutorial_run_42",
+        vaccinations_publication="tutorial_run_42_vaccinations",
+        populations_publication="tutorial_run_42_populations",
+    )
+    pipeline = build_pipeline(
+        SOURCE_URI,
+        source_schema="tutorial_run_42",
+        vaccinations_publication="tutorial_run_42_vaccinations",
+        populations_publication="tutorial_run_42_populations",
+    )
+
+    assert _binding_contract(pipeline.sources) == _binding_contract(bindings)
+    assert [binding.config.source_table for binding in bindings] == [
+        "tutorial_run_42.dbsp_tutorial_vaccinations",
+        "tutorial_run_42.dbsp_tutorial_populations",
+    ]
+    assert [binding.declared_table_or_model.schema for binding in bindings] == [
+        "tutorial_run_42",
+        "tutorial_run_42",
+    ]
+    assert bindings[0].declared_table_or_model is not vaccinations
+    assert bindings[1].declared_table_or_model is not populations
+
+
+def test_quoted_custom_source_schema_is_canonical_and_preserved() -> None:
+    bindings = build_source_bindings(
+        SOURCE_URI,
+        source_schema='"Tutorial.Run"',
+    )
+
+    assert [binding.config.source_table for binding in bindings] == [
+        '"Tutorial.Run".dbsp_tutorial_vaccinations',
+        '"Tutorial.Run".dbsp_tutorial_populations',
+    ]
+    assert [binding.declared_table_or_model.schema for binding in bindings] == [
+        "Tutorial.Run",
+        "Tutorial.Run",
+    ]
 
 
 def test_sql_encodes_range_average_and_single_expression_deterministic_topk() -> None:
