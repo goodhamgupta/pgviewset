@@ -43,6 +43,7 @@ SDIST_ROOT_FILES = frozenset(
 SDIST_SOURCE_TREES = (
     Path(".github/workflows"),
     Path("docs"),
+    Path("examples"),
     Path("python"),
     Path("scripts"),
     Path("spec"),
