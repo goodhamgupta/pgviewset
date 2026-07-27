@@ -356,6 +356,13 @@ defines the state machines, failure behavior, and safety invariants.
 All Python dependency, format, test, build, and audit commands run through
 `uv`. Container workflows use Podman.
 
+The repository also contains a
+[12-program DBSP 0.324.0 tutorial port](https://github.com/goodhamgupta/pgviewset/tree/main/examples/dbsp_tutorial).
+Tutorials 1–9 use the admitted async PostgreSQL facade. Tutorials 10–12 are
+fixed, isolated recursive programs outside controller admission. The source
+archive includes the examples and their pinned OWID fixture. The `pgviewkit`
+wheel and public Python API omit them.
+
 ```console
 uv sync --locked --all-extras --dev
 make lint
@@ -407,6 +414,7 @@ ownership release, and the permanent name tombstone.
 - [Architecture and feasibility decision](https://github.com/goodhamgupta/pgviewset/blob/main/docs/architecture.md)
 - [Literate Quint specification](https://github.com/goodhamgupta/pgviewset/blob/main/docs/pgviewkit-spec.md)
 - [Chinook dataset and differential workload](https://github.com/goodhamgupta/pgviewset/blob/main/docs/dataset.md)
+- [DBSP tutorial ports and OWID fixture](https://github.com/goodhamgupta/pgviewset/tree/main/examples/dbsp_tutorial)
 - [Test-only Feldera overlay](https://github.com/goodhamgupta/pgviewset/tree/main/tests/infra/feldera-0.324.0-cdc-classifier)
 
 PgViewKit is licensed under Apache-2.0. The derived Chinook fixture retains its
