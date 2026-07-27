@@ -1,0 +1,124 @@
+name: Publish all releases to TestPyPI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pgviewkit-testpypi-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    name: Build pgviewkit ${{ matrix.version }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 0.1.0a1
+            revision: 1f5450f4ee7bc6710fc0dcedf154c597d94ea2da
+          - version: 0.2.0a1
+            revision: 1a1bf5336a254581d258879ccaf58acbf5446a57
+          - version: 0.3.0a1
+            revision: 21b6e89b9ea0c5e6c74b688022d35513dcf25636
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked --all-extras --dev
+      - run: make release-build
+      - name: Smoke-test wheel
+        run: uv run --isolated --no-project --python 3.13 --with ./dist/pgviewkit-${{ matrix.version }}-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '${{ matrix.version }}'"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgviewkit-dist-${{ matrix.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    name: Publish complete release set
+    permissions: {}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgviewkit-dist-*
+          path: dist/
+          merge-multiple: true
+      - name: Validate complete release set and hashes
+        run: >-
+          uv run --no-project --python 3.13 python -c "import hashlib; from pathlib import Path; expected = {'pgviewkit-0.1.0a1-py3-none-any.whl': '4d903f13a7bc1b1d798cd933487f39992ae8e8a79e0a9bb038ca6b7bad43fd38', 'pgviewkit-0.1.0a1.tar.gz': 'a83c113f51c549fb521d630f559981d918a3d565dbfe436a13718ba2ae478477', 'pgviewkit-0.2.0a1-py3-none-any.whl': '7773a97fe3195f8447c4685a0d9ed2b61c96e2e43af3377fc2888482ab6b3e89', 'pgviewkit-0.2.0a1.tar.gz': 'f823f64627425198ed4f188b2b1e0eca44d77ee09fb55abbffcd310237418012', 'pgviewkit-0.3.0a1-py3-none-any.whl': '4209e5ddc1cc47bbafbf532c39a72ca73e3c38143cae5fa8cc74cc43e2a0c1d3', 'pgviewkit-0.3.0a1.tar.gz': '9ebd4336969a9ed4c6f470f20a5a5090261e1083a8086a5c84c30c84205ddf73'}; entries = list(Path('dist').iterdir()); assert all(path.is_file() and not path.is_symlink() for path in entries); actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in entries}; assert actual == expected, (actual, expected)"
+      - name: Publish all distributions to TestPyPI
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.TEST_PYPI_TOKEN }}
+        run: >-
+          uv publish
+          --publish-url https://test.pypi.org/legacy/
+          --check-url https://test.pypi.org/simple/
+          --trusted-publishing never
+          --no-attestations
+          --no-config
+          dist/pgviewkit-0.1.0a1-py3-none-any.whl
+          dist/pgviewkit-0.1.0a1.tar.gz
+          dist/pgviewkit-0.2.0a1-py3-none-any.whl
+          dist/pgviewkit-0.2.0a1.tar.gz
+          dist/pgviewkit-0.3.0a1-py3-none-any.whl
+          dist/pgviewkit-0.3.0a1.tar.gz
+
+  verify:
+    if: github.ref == 'refs/heads/main'
+    needs: publish
+    name: Verify complete TestPyPI release set
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgviewkit-dist-*
+          path: dist/
+          merge-multiple: true
+      - name: Verify TestPyPI release inventory and hashes
+        run: >-
+          uv run --no-project --python 3.13 scripts/verify_testpypi.py dist
+          --version 0.1.0a1
+          --version 0.2.0a1
+          --version 0.3.0a1
+          --attempts 24
+          --delay-seconds 5
+          --download-dir testpypi-dist
+      - name: Smoke-test downloaded TestPyPI distributions
+        run: |
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.1.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.1.0a1'"
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.1.0a1.tar.gz python -c "import pgviewkit; assert pgviewkit.__version__ == '0.1.0a1'"
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.2.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.2.0a1'"
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.2.0a1.tar.gz python -c "import pgviewkit; assert pgviewkit.__version__ == '0.2.0a1'"
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.3.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.3.0a1'"
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.3.0a1.tar.gz python -c "import pgviewkit; assert pgviewkit.__version__ == '0.3.0a1'"
