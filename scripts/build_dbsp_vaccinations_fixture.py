@@ -68,9 +68,7 @@ def _read_source(path: Path) -> list[dict[str, str]]:
     source_bytes = path.read_bytes()
     observed_hash = _sha256(source_bytes)
     if observed_hash != SOURCE_SHA256:
-        raise ValueError(
-            f"source SHA-256 mismatch: expected {SOURCE_SHA256}, got {observed_hash}"
-        )
+        raise ValueError(f"source SHA-256 mismatch: expected {SOURCE_SHA256}, got {observed_hash}")
     if not source_bytes.endswith(b"\n") or b"\r" in source_bytes:
         raise ValueError("source must use LF line endings and end with LF")
 
