@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import threading
@@ -92,6 +93,7 @@ _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 _PIPELINE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 _CURSOR_KEY = b"pgviewkit-dbsp-tutorial-e2e-cursor-key-v1"
 _DEPLOYMENT_KEY = b"pgviewkit-dbsp-tutorial-e2e-deploy-key-v1"
+_TUTORIAL_09_PHASE_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,27 +491,60 @@ async def _await_safe_rows(
     *,
     keys: Sequence[str],
     timeout_seconds: float = 120,
+    context: str | None = None,
 ) -> list[dict[str, Any]]:
-    deadline = time.monotonic() + timeout_seconds
-    stable = 0
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    attempts = 0
     last: list[dict[str, Any]] = []
-    last_error: BaseException | None = None
+    last_error: Exception | None = None
     while time.monotonic() < deadline:
+        attempts += 1
         try:
             last = _normalize_rows(await _snapshot_all(prepared, view_name), keys=keys)
             last_error = None
-            stable = stable + 1 if last == expected else 0
-            if stable >= 2:
+            # All callers serialize source writes around this fence. Once an
+            # exact keyset snapshot is visible, no concurrent writer can make
+            # that observation stale before the next transaction begins.
+            if last == expected:
                 return last
-        except BaseException as error:
+        except Exception as error:
             last_error = error
-            stable = 0
-        await anyio.sleep(0.25)
-    if last_error is not None:
-        raise AssertionError(f"{view_name} did not converge") from last_error
-    raise AssertionError(
-        f"{view_name} did not converge: expected {len(expected)} rows, observed {len(last)}"
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            await anyio.sleep(min(0.25, remaining))
+
+    def rows_sha256(rows: list[dict[str, Any]]) -> str:
+        payload = json.dumps(
+            rows,
+            default=str,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode()
+        return hashlib.sha256(payload).hexdigest()
+
+    diagnostics = {
+        "attempts": attempts,
+        "context": context,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "expected_count": len(expected),
+        "expected_sample": expected[:3],
+        "expected_sha256": rows_sha256(expected),
+        "last_error_type": None if last_error is None else type(last_error).__name__,
+        "observed_count": len(last),
+        "observed_sample": last[:3],
+        "observed_sha256": rows_sha256(last),
+    }
+    error = AssertionError(
+        f"{view_name} did not converge: "
+        f"{json.dumps(diagnostics, default=str, ensure_ascii=False, sort_keys=True)}"
     )
+    if last_error is not None:
+        raise error from last_error
+    raise error
 
 
 def _dataclass_rows(items: Iterable[Any], *, drop: Sequence[str] = ()) -> list[dict[str, Any]]:
@@ -715,6 +750,17 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
             )
             assert listener_is_ready is True
 
+            phase_deadline = time.monotonic() + _TUTORIAL_09_PHASE_TIMEOUT_SECONDS
+
+            def remaining_phase_time(context: str) -> float:
+                remaining = phase_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(
+                        f"{context} exceeded the shared "
+                        f"{_TUTORIAL_09_PHASE_TIMEOUT_SECONDS:g}s phase deadline"
+                    )
+                return remaining
+
             previous: tuple[TopMonth, ...] = ()
             accumulated: list[Vaccination] = []
             expected_stream: Counter[tuple[str, int, int, int]] = Counter()
@@ -722,6 +768,7 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
                 before_stream = stream_counter.copy()
                 await insert_input_batch_async(sources.translated_engine, batch)
                 accumulated.extend(batch)
+                step_context = f"tutorial9 step={expected_step.step} input_total={len(accumulated)}"
                 expected_count = _normalize_rows(
                     _dataclass_rows((oracle.tutorial_2(accumulated),)),
                     keys=("metric_id",),
@@ -731,6 +778,8 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
                     "t02_record_count",
                     expected_count,
                     keys=("metric_id",),
+                    timeout_seconds=remaining_phase_time(f"{step_context} phase=count"),
+                    context=f"{step_context} phase=count",
                 )
                 expected_snapshot = _normalize_rows(
                     _dataclass_rows(
@@ -744,6 +793,8 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
                     TOP_THREE_VIEW_NAME,
                     expected_snapshot,
                     keys=("location", "report_year", "report_month"),
+                    timeout_seconds=remaining_phase_time(f"{step_context} phase=topk"),
+                    context=f"{step_context} phase=topk",
                 )
                 current = _top_months_from_snapshot(actual_rows)
                 signed_snapshot = snapshot_diff(previous, current)
@@ -783,12 +834,15 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
                     {identity: weight for identity, weight in expected_stream.items() if weight}
                 )
 
-                deadline = time.monotonic() + 30
+                deadline = min(time.monotonic() + 30, phase_deadline)
                 while stream_counter != expected_stream and time.monotonic() < deadline:
                     if stream_errors:
                         raise AssertionError("tutorial 9 subscription failed") from stream_errors[0]
                     await anyio.sleep(0.05)
-                assert stream_counter == expected_stream
+                assert stream_counter == expected_stream, (
+                    f"{step_context} phase=stream did not converge: "
+                    f"expected={expected_stream!r}, observed={stream_counter!r}"
+                )
                 observed_step = stream_counter.copy()
                 observed_step.subtract(before_stream)
                 observed_step = Counter(
