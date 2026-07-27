@@ -679,6 +679,7 @@ def backend(
         feldera_url,
         timeout=300,
         connection_timeout=10,
+        compilation_timeout=1200,
         image_digest=runtime_expectation.image_digest,
         build_id=runtime_expectation.build_id,
         platform=runtime_expectation.platform,
