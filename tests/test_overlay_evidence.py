@@ -505,6 +505,12 @@ def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence()
     assert "vars.PGVIEWKIT_E2E_EXPECTED_VERSION" in workflow
     assert "docker compose" not in workflow
     assert "podman compose" in workflow
+    assert workflow.count("bash scripts/ci_podman_service.sh start") == 1
+    assert workflow.count("bash scripts/ci_podman_service.sh stop") == 1
+    assert workflow.index("bash scripts/ci_podman_service.sh start") < workflow.index(
+        "run: ./scripts/run_verified_overlay_e2e.sh"
+    )
+    assert "if: always()\n        run: bash scripts/ci_podman_service.sh stop" in workflow
     assert "evidence/verified-positive-e2e.xml" in workflow
     assert "evidence/pgviewkit-feldera-overlay.cdx.json" in workflow
     assert "evidence/pgviewkit-feldera-overlay.attestation.json" in workflow

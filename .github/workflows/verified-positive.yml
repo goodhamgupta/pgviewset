@@ -49,6 +49,9 @@ jobs:
             --tag localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1 \
             tests/infra/feldera-0.324.0-cdc-classifier
 
+      - name: Start Podman API service
+        run: bash scripts/ci_podman_service.sh start
+
       - name: Run verified positive CDC gate
         env:
           PGVIEWKIT_ENABLE_TEST_OVERLAY: "1"
@@ -74,3 +77,7 @@ jobs:
             evidence/pgviewkit-feldera-overlay.attestation.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Stop Podman API service
+        if: always()
+        run: bash scripts/ci_podman_service.sh stop
