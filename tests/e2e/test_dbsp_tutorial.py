@@ -1,0 +1,1276 @@
+"""Live DBSP tutorial conformance over PgViewKit's PostgreSQL CDC path.
+
+Tutorials 1--9 use the admitted async facade.  Tutorials 10--12 intentionally
+exercise fixed recursive SQL programs outside controller admission; every
+synchronous SDK call in those tests crosses one bounded AnyIO worker runner.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import threading
+import time
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields
+from datetime import date, datetime
+from importlib import metadata as importlib_metadata
+from typing import Any
+
+import anyio
+import pytest
+import sqlalchemy as sa
+from examples.dbsp_tutorial.constants import SOURCE_SCHEMA
+from examples.dbsp_tutorial.domain import TopMonth, Vaccination
+from examples.dbsp_tutorial.experimental import tutorial10, tutorial11, tutorial12
+from examples.dbsp_tutorial.pipeline import TUTORIAL_VIEWS
+from examples.dbsp_tutorial.source import read_fixture_async
+from examples.dbsp_tutorial.t09_incremental import (
+    TOP_THREE_VIEW_NAME,
+    insert_input_batch_async,
+    iter_input_batches,
+    reference_steps,
+    snapshot_diff,
+)
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from examples.dbsp_tutorial import (
+    build_pipeline,
+    build_source_bindings,
+    create_source_tables_async,
+    insert_population_rows_async,
+    load_fixture_async,
+    oracle,
+)
+from pgviewkit import (
+    AsyncPostgresAdvisoryLock,
+    AsyncPostgresDeploymentLedger,
+    AsyncPostgresDeploymentLedgerReader,
+    ChangeOperation,
+    DeploymentDisposition,
+    FelderaBackend,
+    NativePostgresPipeline,
+    PipelineState,
+    PostgresCDCConfig,
+    RuntimeIdentity,
+    SubscriptionBatch,
+    SubscriptionMessageKind,
+    compile_pipeline,
+    generate_postgres_setup,
+    generate_postgres_state_store_setup,
+    postgres_cdc_state_is_reset_async,
+    reset_postgres_cdc_state_async,
+    validate_logical_replication_async,
+)
+from pgviewkit._async import BoundedSyncRunner
+from pgviewkit.capabilities import NativePostgresCdcCapability
+
+POSTGRES_URL_ENV = "PGVIEWKIT_E2E_DATABASE_URL"
+FELDERA_URL_ENV = "PGVIEWKIT_E2E_FELDERA_URL"
+SOURCE_URI_ENV = "PGVIEWKIT_E2E_SOURCE_URI"
+PROFILE_ENV = "PGVIEWKIT_E2E_PROFILE"
+PIPELINE_SEED_ENV = "PGVIEWKIT_E2E_PIPELINE_NAME"
+EXPECTED_VERSION_ENV = "PGVIEWKIT_E2E_EXPECTED_VERSION"
+EXPECTED_REVISION_ENV = "PGVIEWKIT_E2E_EXPECTED_REVISION"
+EXPECTED_IMAGE_DIGEST_ENV = "PGVIEWKIT_E2E_EXPECTED_IMAGE_DIGEST"
+EXPECTED_BUILD_ID_ENV = "PGVIEWKIT_E2E_EXPECTED_BUILD_ID"
+EXPECTED_PLATFORM_ENV = "PGVIEWKIT_E2E_EXPECTED_PLATFORM"
+DESTRUCTIVE_RUNTIME_ACK_ENV = "PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_RUNTIME"
+DESTRUCTIVE_RUNTIME_ACK = "DELETE_EXPLICIT_TEST_PIPELINE_AND_STORAGE"
+DATABASE_SENTINEL_ENV = "PGVIEWKIT_E2E_DATABASE_SENTINEL"
+DESTRUCTIVE_DATABASE_ACK_ENV = "PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_DATABASE"
+DESTRUCTIVE_DATABASE_ACK = "RESET_EXPLICIT_SENTINEL_DATABASE"
+
+DATABASE_SENTINEL_NAME = "pgviewkit-verified-positive-v1"
+DATABASE_SENTINEL_RELATION = "pgviewkit_e2e_guard.database_sentinel"
+SDK_VERSION = importlib_metadata.version("feldera")
+
+_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+_PIPELINE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+_CURSOR_KEY = b"pgviewkit-dbsp-tutorial-e2e-cursor-key-v1"
+_DEPLOYMENT_KEY = b"pgviewkit-dbsp-tutorial-e2e-deploy-key-v1"
+
+
+@dataclass(frozen=True, slots=True)
+class LiveConfig:
+    postgres_url: str
+    source_uri: str
+    pipeline_seed: str
+    database_sentinel: str
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeExpectation:
+    version: str
+    revision: str
+    image_digest: str
+    build_id: str
+    platform: str
+
+    def identity(self) -> RuntimeIdentity:
+        return RuntimeIdentity(
+            version=self.version,
+            revision=self.revision,
+            image_digest=self.image_digest,
+            build_id=self.build_id,
+            platform=self.platform,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Resources:
+    scenario: str
+    schema: str
+    pipeline: str
+
+    def publication(self, source: str) -> str:
+        name = f"{self.schema}_{source}_pub"
+        if not _IDENTIFIER.fullmatch(name):
+            raise AssertionError(f"generated publication is invalid: {name!r}")
+        return name
+
+
+@dataclass(frozen=True, slots=True)
+class SafeSources:
+    metadata: sa.MetaData
+    vaccinations: sa.Table
+    populations: sa.Table
+    translated_engine: AsyncEngine
+    vaccination_cdc: PostgresCDCConfig
+    population_cdc: PostgresCDCConfig
+
+
+class TutorialE2EBackend(FelderaBackend):
+    """Expose a test-only listener-created handshake without bypassing the facade."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._subscription_events: dict[tuple[str, str], threading.Event] = {}
+        self._subscription_events_lock = threading.Lock()
+
+    def expect_subscription(self, pipeline_name: str, relation_name: str) -> threading.Event:
+        event = threading.Event()
+        with self._subscription_events_lock:
+            self._subscription_events[(pipeline_name, relation_name)] = event
+        return event
+
+    def subscribe(
+        self,
+        pipeline_name: str,
+        relation_name: str,
+        *,
+        include_snapshot: bool = False,
+        backpressure: bool = True,
+        timeout_s: float | None = None,
+        max_batches: int | None = None,
+    ) -> Iterator[SubscriptionBatch]:
+        iterator = super().subscribe(
+            pipeline_name,
+            relation_name,
+            include_snapshot=include_snapshot,
+            backpressure=backpressure,
+            timeout_s=timeout_s,
+            max_batches=max_batches,
+        )
+        with self._subscription_events_lock:
+            event = self._subscription_events.get((pipeline_name, relation_name))
+        if event is not None:
+            event.set()
+        return iterator
+
+
+def _required_environment() -> tuple[LiveConfig, RuntimeExpectation]:
+    if os.environ.get(PROFILE_ENV, "stock-negative") != "verified-positive":
+        pytest.skip("DBSP tutorial E2E requires the verified-positive overlay profile")
+
+    names = (
+        POSTGRES_URL_ENV,
+        FELDERA_URL_ENV,
+        SOURCE_URI_ENV,
+        PIPELINE_SEED_ENV,
+        EXPECTED_VERSION_ENV,
+        EXPECTED_REVISION_ENV,
+        EXPECTED_IMAGE_DIGEST_ENV,
+        EXPECTED_BUILD_ID_ENV,
+        EXPECTED_PLATFORM_ENV,
+        DESTRUCTIVE_RUNTIME_ACK_ENV,
+        DATABASE_SENTINEL_ENV,
+        DESTRUCTIVE_DATABASE_ACK_ENV,
+    )
+    missing = [name for name in names if not os.environ.get(name)]
+    if missing:
+        pytest.fail("verified-positive tutorial E2E is missing: " + ", ".join(missing))
+    if os.environ[DESTRUCTIVE_RUNTIME_ACK_ENV] != DESTRUCTIVE_RUNTIME_ACK:
+        pytest.fail(f"{DESTRUCTIVE_RUNTIME_ACK_ENV} has the wrong acknowledgement")
+    if os.environ[DESTRUCTIVE_DATABASE_ACK_ENV] != DESTRUCTIVE_DATABASE_ACK:
+        pytest.fail(f"{DESTRUCTIVE_DATABASE_ACK_ENV} has the wrong acknowledgement")
+
+    pipeline_seed = os.environ[PIPELINE_SEED_ENV]
+    if _PIPELINE_NAME.fullmatch(pipeline_seed) is None:
+        pytest.fail(f"{PIPELINE_SEED_ENV} is not a valid unique pipeline seed")
+    sentinel = os.environ[DATABASE_SENTINEL_ENV]
+    if sentinel != sentinel.strip() or not 16 <= len(sentinel) <= 256 or not sentinel.isprintable():
+        pytest.fail(f"{DATABASE_SENTINEL_ENV} is not a valid opaque sentinel")
+
+    return (
+        LiveConfig(
+            postgres_url=os.environ[POSTGRES_URL_ENV],
+            source_uri=os.environ[SOURCE_URI_ENV],
+            pipeline_seed=pipeline_seed,
+            database_sentinel=sentinel,
+        ),
+        RuntimeExpectation(
+            version=os.environ[EXPECTED_VERSION_ENV],
+            revision=os.environ[EXPECTED_REVISION_ENV],
+            image_digest=os.environ[EXPECTED_IMAGE_DIGEST_ENV],
+            build_id=os.environ[EXPECTED_BUILD_ID_ENV],
+            platform=os.environ[EXPECTED_PLATFORM_ENV],
+        ),
+    )
+
+
+@pytest.fixture(scope="module")
+def live_config() -> LiveConfig:
+    return _required_environment()[0]
+
+
+@pytest.fixture(scope="module")
+def runtime_expectation() -> RuntimeExpectation:
+    return _required_environment()[1]
+
+
+@pytest.fixture(scope="module")
+def backend(runtime_expectation: RuntimeExpectation) -> TutorialE2EBackend:
+    return TutorialE2EBackend(
+        os.environ[FELDERA_URL_ENV],
+        timeout=300,
+        connection_timeout=10,
+        compilation_timeout=900,
+        image_digest=runtime_expectation.image_digest,
+        build_id=runtime_expectation.build_id,
+        platform=runtime_expectation.platform,
+    )
+
+
+def _resources(config: LiveConfig, scenario: str) -> Resources:
+    if _IDENTIFIER.fullmatch(scenario) is None:
+        raise AssertionError(f"invalid scenario name: {scenario!r}")
+    token = hashlib.sha256(f"{config.pipeline_seed}\0{scenario}".encode()).hexdigest()[:10]
+    schema = f"pgtk_dbsp_{token}_{scenario}"
+    pipeline = f"pgviewkit_dbsp_{token}_{scenario}"
+    if _IDENTIFIER.fullmatch(schema) is None or _PIPELINE_NAME.fullmatch(pipeline) is None:
+        raise AssertionError("generated resource names are invalid")
+    return Resources(scenario=scenario, schema=schema, pipeline=pipeline)
+
+
+def _quote_identifier(identifier: str) -> str:
+    if _IDENTIFIER.fullmatch(identifier) is None:
+        raise AssertionError(f"unsafe generated PostgreSQL identifier: {identifier!r}")
+    return f'"{identifier}"'
+
+
+async def _require_database_sentinel(engine: AsyncEngine, config: LiveConfig) -> None:
+    failed = False
+    observed: object | None = None
+    try:
+        async with engine.connect() as connection:
+            observed = await connection.scalar(
+                sa.text(
+                    f"""
+                    SELECT sentinel_value
+                    FROM {DATABASE_SENTINEL_RELATION}
+                    WHERE sentinel_name = :sentinel_name
+                    """
+                ),
+                {"sentinel_name": DATABASE_SENTINEL_NAME},
+            )
+    except Exception:
+        failed = True
+    if (
+        failed
+        or not isinstance(observed, str)
+        or not hmac.compare_digest(observed, config.database_sentinel)
+    ):
+        pytest.fail("refusing tutorial E2E: disposable database sentinel did not match")
+
+
+async def _execute_setup(
+    engine: AsyncEngine,
+    configs: Sequence[PostgresCDCConfig],
+) -> None:
+    state_store = generate_postgres_state_store_setup()
+    async with engine.begin() as connection:
+        for statement in state_store.statements:
+            await connection.exec_driver_sql(statement)
+        for config in configs:
+            for statement in generate_postgres_setup(
+                config,
+                include_truncate_guard=True,
+            ).statements:
+                await connection.exec_driver_sql(statement)
+    for config in configs:
+        report = await validate_logical_replication_async(
+            engine,
+            config,
+            raise_on_error=True,
+        )
+        assert report.ok
+
+
+def _binding_contract(bindings: Sequence[Any]) -> tuple[tuple[Any, ...], ...]:
+    return tuple(
+        (
+            binding.source_name,
+            binding.connector_name,
+            binding.config.publication,
+            binding.config.normalized_source_table,
+            binding.declared_table_or_model.schema,
+            tuple(column.name for column in binding.declared_table_or_model.columns),
+        )
+        for binding in bindings
+    )
+
+
+def _safe_pipeline(
+    config: LiveConfig,
+    resources: Resources,
+) -> NativePostgresPipeline:
+    builder_options = {
+        "source_schema": resources.schema,
+        "vaccinations_publication": resources.publication("vaccinations"),
+        "populations_publication": resources.publication("populations"),
+    }
+    bindings = build_source_bindings(config.source_uri, **builder_options)
+    pipeline = build_pipeline(
+        config.source_uri,
+        name=resources.pipeline,
+        **builder_options,
+    )
+    assert _binding_contract(pipeline.sources) == _binding_contract(bindings)
+    assert tuple(binding.source_name for binding in bindings) == (
+        "vaccinations",
+        "populations",
+    )
+    assert all(
+        binding.config.normalized_source_table.startswith(f"{resources.schema}.")
+        and binding.declared_table_or_model.schema == resources.schema
+        for binding in bindings
+    )
+    return pipeline
+
+
+async def _create_safe_sources(
+    engine: AsyncEngine,
+    resources: Resources,
+    pipeline: NativePostgresPipeline,
+) -> SafeSources:
+    binding_by_name = {binding.source_name: binding for binding in pipeline.sources}
+    vaccination_binding = binding_by_name["vaccinations"]
+    population_binding = binding_by_name["populations"]
+    vaccination_table = vaccination_binding.declared_table_or_model
+    population_table = population_binding.declared_table_or_model
+    assert isinstance(vaccination_table, sa.Table)
+    assert isinstance(population_table, sa.Table)
+    assert vaccination_table.metadata is population_table.metadata
+    translated_engine = engine.execution_options(
+        schema_translate_map={SOURCE_SCHEMA: resources.schema}
+    )
+    async with engine.begin() as connection:
+        await connection.exec_driver_sql(f"CREATE SCHEMA {_quote_identifier(resources.schema)}")
+    await create_source_tables_async(translated_engine)
+
+    vaccination_cdc = vaccination_binding.config
+    population_cdc = population_binding.config
+    try:
+        await _execute_setup(engine, (vaccination_cdc, population_cdc))
+    except BaseException:
+        async with engine.begin() as connection:
+            for publication in (
+                vaccination_cdc.publication,
+                population_cdc.publication,
+            ):
+                await connection.exec_driver_sql(
+                    f"DROP PUBLICATION IF EXISTS {_quote_identifier(publication)}"
+                )
+        raise
+    return SafeSources(
+        metadata=vaccination_table.metadata,
+        vaccinations=vaccination_table,
+        populations=population_table,
+        translated_engine=translated_engine,
+        vaccination_cdc=vaccination_cdc,
+        population_cdc=population_cdc,
+    )
+
+
+async def _prepare_safe(
+    engine: AsyncEngine,
+    pipeline: NativePostgresPipeline,
+    backend: FelderaBackend,
+    expectation: RuntimeExpectation,
+):
+    ledger = AsyncPostgresDeploymentLedger(engine)
+    async with engine.begin() as connection:
+        for statement in ledger.setup_statements:
+            await connection.exec_driver_sql(statement)
+
+    async def resolve_source(_config: PostgresCDCConfig) -> AsyncEngine:
+        return engine
+
+    planned = await pipeline.plan_async(
+        backend,
+        generation=1,
+        runtime_identity=expectation.identity(),
+        sdk_version=SDK_VERSION,
+        alpha_accepted=True,
+        postgres_connection_resolver=resolve_source,
+    )
+    assert planned.report.ready
+    assert len(planned.report.sources) == 2
+    assert all(item.ok for item in planned.report.preflight)
+
+    prepared = await pipeline.prepare_async(
+        backend,
+        AsyncPostgresAdvisoryLock(engine),
+        ledger,
+        generation=1,
+        runtime_identity=expectation.identity(),
+        sdk_version=SDK_VERSION,
+        alpha_accepted=True,
+        postgres_connection_resolver=resolve_source,
+        readable_ledger=AsyncPostgresDeploymentLedgerReader(engine),
+        cursor_signing_key=_CURSOR_KEY,
+        deployment_identity_key=_DEPLOYMENT_KEY,
+        max_backend_concurrency=2,
+    )
+    inspected = await prepared.inspect()
+    assert inspected.disposition is DeploymentDisposition.APPLY
+    assert inspected.backend is not None
+    assert inspected.backend.exists is False
+    return prepared
+
+
+def _normalize_value(value: Any) -> Any:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return value
+
+
+def _normalize_rows(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    keys: Sequence[str],
+) -> list[dict[str, Any]]:
+    normalized = [
+        {str(column).lower(): _normalize_value(value) for column, value in row.items()}
+        for row in rows
+    ]
+    return sorted(normalized, key=lambda row: tuple(row[key] for key in keys))
+
+
+async def _snapshot_all(prepared: Any, view_name: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        page = await prepared.service.snapshot(view_name, limit=1_000, cursor=cursor)
+        rows.extend(dict(row) for row in page.rows)
+        cursor = page.next_cursor
+        if cursor is None:
+            return rows
+
+
+async def _await_safe_rows(
+    prepared: Any,
+    view_name: str,
+    expected: list[dict[str, Any]],
+    *,
+    keys: Sequence[str],
+    timeout_seconds: float = 120,
+) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + timeout_seconds
+    stable = 0
+    last: list[dict[str, Any]] = []
+    last_error: BaseException | None = None
+    while time.monotonic() < deadline:
+        try:
+            last = _normalize_rows(await _snapshot_all(prepared, view_name), keys=keys)
+            last_error = None
+            stable = stable + 1 if last == expected else 0
+            if stable >= 2:
+                return last
+        except BaseException as error:
+            last_error = error
+            stable = 0
+        await anyio.sleep(0.25)
+    if last_error is not None:
+        raise AssertionError(f"{view_name} did not converge") from last_error
+    raise AssertionError(
+        f"{view_name} did not converge: expected {len(expected)} rows, observed {len(last)}"
+    )
+
+
+def _dataclass_rows(items: Iterable[Any], *, drop: Sequence[str] = ()) -> list[dict[str, Any]]:
+    return [
+        {key: _normalize_value(value) for key, value in asdict(item).items() if key not in drop}
+        for item in items
+    ]
+
+
+def _safe_oracles(rows: Sequence[Vaccination]) -> dict[str, list[dict[str, Any]]]:
+    return {
+        "t01_input_records": _dataclass_rows(oracle.tutorial_1(rows)),
+        "t02_record_count": _dataclass_rows((oracle.tutorial_2(rows),)),
+        "t03_uk_vaccinations": _dataclass_rows(oracle.tutorial_3(rows)),
+        "t04_monthly_totals": _dataclass_rows(oracle.tutorial_4(rows)),
+        "t05_rolling_averages": _dataclass_rows(oracle.tutorial_5(rows)),
+        "t06_monthly_with_averages": _dataclass_rows(oracle.tutorial_6(rows)),
+        "t07_top_three_months": _dataclass_rows(
+            oracle.tutorial_7(rows),
+            drop=("top_rank",),
+        ),
+        "t08_vaccination_rates": _dataclass_rows(oracle.tutorial_8(rows)),
+    }
+
+
+async def _cleanup_safe(
+    prepared: Any | None,
+    engine: AsyncEngine,
+    resources: Resources,
+    sources: SafeSources | None,
+) -> None:
+    with anyio.CancelScope(shield=True):
+        configs: tuple[PostgresCDCConfig, ...] = ()
+        if sources is not None:
+            configs = (sources.vaccination_cdc, sources.population_cdc)
+        if prepared is not None:
+            status = await prepared.status()
+            if status.state not in {PipelineState.STOPPED, PipelineState.NOT_FOUND}:
+                await prepared.shutdown(force=True, wait=True, timeout_s=180)
+            if (await prepared.status()).state is not PipelineState.NOT_FOUND:
+                await prepared.decommission(destructive_acknowledged=True)
+                assert await postgres_cdc_state_is_reset_async(engine, configs)
+        async with engine.begin() as connection:
+            for config in configs:
+                await connection.exec_driver_sql(
+                    f"DROP PUBLICATION IF EXISTS {_quote_identifier(config.publication)}"
+                )
+            await connection.exec_driver_sql(
+                f"DROP SCHEMA IF EXISTS {_quote_identifier(resources.schema)} CASCADE"
+            )
+
+
+@pytest.mark.e2e
+async def test_dbsp_tutorials_01_through_08_match_independent_oracles(
+    live_config: LiveConfig,
+    backend: FelderaBackend,
+    runtime_expectation: RuntimeExpectation,
+) -> None:
+    resources = _resources(live_config, "safe18")
+    engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    prepared = None
+    sources = None
+    try:
+        await _require_database_sentinel(engine, live_config)
+        pipeline = _safe_pipeline(live_config, resources)
+        sources = await _create_safe_sources(engine, resources, pipeline)
+        rows = await load_fixture_async(sources.translated_engine)
+        prepared = await _prepare_safe(
+            engine,
+            pipeline,
+            backend,
+            runtime_expectation,
+        )
+        assert (await prepared.apply()).applied
+        assert (
+            await prepared.start(
+                resnapshot_acknowledged=True,
+                wait=True,
+                timeout_s=180,
+            )
+        ).state is PipelineState.RUNNING
+
+        expected_by_view = _safe_oracles(rows)
+        key_by_view = {view.name: view.primary_key for view in TUTORIAL_VIEWS}
+        for view_name, expected_rows in expected_by_view.items():
+            expected = _normalize_rows(expected_rows, keys=key_by_view[view_name])
+            assert (
+                await _await_safe_rows(
+                    prepared,
+                    view_name,
+                    expected,
+                    keys=key_by_view[view_name],
+                )
+                == expected
+            )
+    finally:
+        await _cleanup_safe(prepared, engine, resources, sources)
+        await engine.dispose()
+
+
+def _top_months_from_snapshot(rows: Sequence[Mapping[str, Any]]) -> tuple[TopMonth, ...]:
+    return tuple(
+        TopMonth(
+            location=str(row["location"]),
+            report_year=int(row["report_year"]),
+            report_month=int(row["report_month"]),
+            monthly_total=int(row["monthly_total"]),
+            top_rank=0,
+        )
+        for row in rows
+    )
+
+
+@pytest.mark.e2e
+async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
+    live_config: LiveConfig,
+    backend: TutorialE2EBackend,
+    runtime_expectation: RuntimeExpectation,
+) -> None:
+    resources = _resources(live_config, "safe09")
+    engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    prepared = None
+    sources = None
+    try:
+        await _require_database_sentinel(engine, live_config)
+        pipeline = _safe_pipeline(live_config, resources)
+        sources = await _create_safe_sources(engine, resources, pipeline)
+        rows = await read_fixture_async()
+        steps = reference_steps(rows)
+        batches = tuple(iter_input_batches(rows))
+        assert [len(batch) for batch in batches] == [500] * 7 + [461]
+        assert len(steps) == len(batches)
+        await insert_population_rows_async(
+            sources.translated_engine,
+            oracle.default_populations(),
+        )
+
+        prepared = await _prepare_safe(
+            engine,
+            pipeline,
+            backend,
+            runtime_expectation,
+        )
+        await prepared.apply()
+        await prepared.start(
+            resnapshot_acknowledged=True,
+            wait=True,
+            timeout_s=180,
+        )
+
+        stream_counter: Counter[tuple[str, int, int, int]] = Counter()
+        stream_errors: list[BaseException] = []
+        listener_created = backend.expect_subscription(
+            resources.pipeline,
+            TOP_THREE_VIEW_NAME,
+        )
+
+        async def consume_changes() -> None:
+            subscription = prepared.service.subscribe(
+                TOP_THREE_VIEW_NAME,
+                include_snapshot=False,
+                reliable=True,
+                timeout_s=900,
+            )
+            try:
+                async for message in subscription:
+                    if message.kind is SubscriptionMessageKind.RESYNC_REQUIRED:
+                        raise AssertionError("lossless tutorial 9 subscription required resync")
+                    if message.kind is not SubscriptionMessageKind.DATA:
+                        continue
+                    assert message.lossless is True
+                    assert message.snapshot is False
+                    for event in message.events:
+                        row = {str(key).lower(): value for key, value in event.row.items()}
+                        identity = (
+                            str(row["location"]),
+                            int(row["report_year"]),
+                            int(row["report_month"]),
+                            int(row["monthly_total"]),
+                        )
+                        if event.operation is ChangeOperation.INSERT:
+                            stream_counter[identity] += 1
+                        elif event.operation is ChangeOperation.DELETE:
+                            stream_counter[identity] -= 1
+                        else:
+                            raise AssertionError(
+                                "tutorial 9 Top-K stream emitted an unpairable update"
+                            )
+                        if stream_counter[identity] == 0:
+                            del stream_counter[identity]
+            except BaseException as error:
+                stream_errors.append(error)
+                raise
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await subscription.aclose()
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(consume_changes)
+            listener_is_ready = await anyio.to_thread.run_sync(
+                listener_created.wait,
+                30,
+            )
+            assert listener_is_ready is True
+
+            previous: tuple[TopMonth, ...] = ()
+            accumulated: list[Vaccination] = []
+            expected_stream: Counter[tuple[str, int, int, int]] = Counter()
+            for expected_step, batch in zip(steps, batches, strict=True):
+                before_stream = stream_counter.copy()
+                await insert_input_batch_async(sources.translated_engine, batch)
+                accumulated.extend(batch)
+                expected_count = _normalize_rows(
+                    _dataclass_rows((oracle.tutorial_2(accumulated),)),
+                    keys=("metric_id",),
+                )
+                await _await_safe_rows(
+                    prepared,
+                    "t02_record_count",
+                    expected_count,
+                    keys=("metric_id",),
+                )
+                expected_snapshot = _normalize_rows(
+                    _dataclass_rows(
+                        oracle.tutorial_7(accumulated),
+                        drop=("top_rank",),
+                    ),
+                    keys=("location", "report_year", "report_month"),
+                )
+                actual_rows = await _await_safe_rows(
+                    prepared,
+                    TOP_THREE_VIEW_NAME,
+                    expected_snapshot,
+                    keys=("location", "report_year", "report_month"),
+                )
+                current = _top_months_from_snapshot(actual_rows)
+                signed_snapshot = snapshot_diff(previous, current)
+                assert Counter(
+                    {
+                        (
+                            item.location,
+                            item.report_year,
+                            item.report_month,
+                            item.monthly_total,
+                        ): item.weight
+                        for item in signed_snapshot
+                    }
+                ) == Counter(
+                    {
+                        (
+                            item.location,
+                            item.report_year,
+                            item.report_month,
+                            item.monthly_total,
+                        ): item.weight
+                        for item in expected_step.changes
+                    }
+                )
+                expected_stream.update(
+                    {
+                        (
+                            item.location,
+                            item.report_year,
+                            item.report_month,
+                            item.monthly_total,
+                        ): item.weight
+                        for item in signed_snapshot
+                    }
+                )
+                expected_stream = Counter(
+                    {identity: weight for identity, weight in expected_stream.items() if weight}
+                )
+
+                deadline = time.monotonic() + 30
+                while stream_counter != expected_stream and time.monotonic() < deadline:
+                    if stream_errors:
+                        raise AssertionError("tutorial 9 subscription failed") from stream_errors[0]
+                    await anyio.sleep(0.05)
+                assert stream_counter == expected_stream
+                observed_step = stream_counter.copy()
+                observed_step.subtract(before_stream)
+                observed_step = Counter(
+                    {identity: weight for identity, weight in observed_step.items() if weight}
+                )
+                assert observed_step == Counter(
+                    {
+                        (
+                            item.location,
+                            item.report_year,
+                            item.report_month,
+                            item.monthly_total,
+                        ): item.weight
+                        for item in signed_snapshot
+                    }
+                )
+                previous = current
+            task_group.cancel_scope.cancel()
+    finally:
+        await _cleanup_safe(prepared, engine, resources, sources)
+        await engine.dispose()
+
+
+async def _create_experimental_tables(
+    engine: AsyncEngine,
+    resources: Resources,
+    definitions: Mapping[str, Sequence[tuple[str, sa.types.TypeEngine[Any]]]],
+) -> dict[str, sa.Table]:
+    metadata = sa.MetaData()
+    tables: dict[str, sa.Table] = {}
+    for name, columns in definitions.items():
+        tables[name] = sa.Table(
+            name,
+            metadata,
+            *(
+                sa.Column(column, sql_type, primary_key=True, nullable=False)
+                for column, sql_type in columns
+            ),
+            schema=resources.schema,
+        )
+    async with engine.begin() as connection:
+        await connection.exec_driver_sql(f"CREATE SCHEMA {_quote_identifier(resources.schema)}")
+        await connection.run_sync(metadata.create_all)
+    return tables
+
+
+async def _experimental_configs(
+    engine: AsyncEngine,
+    config: LiveConfig,
+    resources: Resources,
+    tables: Mapping[str, sa.Table],
+) -> dict[str, PostgresCDCConfig]:
+    configs = {
+        name: PostgresCDCConfig(
+            uri=config.source_uri,
+            publication=resources.publication(name),
+            source_table=f"{resources.schema}.{table.name}",
+        )
+        for name, table in tables.items()
+    }
+    try:
+        await _execute_setup(engine, tuple(configs.values()))
+    except BaseException:
+        async with engine.begin() as connection:
+            for config_item in configs.values():
+                await connection.exec_driver_sql(
+                    f"DROP PUBLICATION IF EXISTS {_quote_identifier(config_item.publication)}"
+                )
+        raise
+    return configs
+
+
+async def _apply_relation_step(
+    engine: AsyncEngine,
+    table: sa.Table,
+    columns: Sequence[str],
+    deltas: Iterable[Sequence[Any]],
+) -> None:
+    async with engine.begin() as connection:
+        for delta in deltas:
+            values = dict(zip(columns, delta[:-1], strict=True))
+            weight = delta[-1]
+            if weight == 1:
+                await connection.execute(sa.insert(table).values(**values))
+            elif weight == -1:
+                predicate = sa.and_(*(table.c[name] == value for name, value in values.items()))
+                result = await connection.execute(sa.delete(table).where(predicate))
+                assert result.rowcount == 1
+            else:
+                raise AssertionError("experimental deltas must have weight +1 or -1")
+
+
+def _apply_expected_delta(
+    state: set[tuple[Any, ...]],
+    delta: Iterable[Sequence[Any]],
+) -> None:
+    for weighted in delta:
+        row = tuple(weighted[:-1])
+        weight = weighted[-1]
+        if weight == 1:
+            assert row not in state
+            state.add(row)
+        elif weight == -1:
+            assert row in state
+            state.remove(row)
+        else:
+            raise AssertionError("oracle deltas must have weight +1 or -1")
+
+
+async def _experimental_snapshot(
+    runner: BoundedSyncRunner,
+    backend: FelderaBackend,
+    program: Any,
+    deployment_identity: str,
+    view_name: str,
+    keys: Sequence[str],
+) -> list[dict[str, Any]]:
+    before = await runner.run(
+        backend.deployed_program_observation,
+        program.name,
+        program,
+        deployment_identity=deployment_identity,
+    )
+    assert before is not None
+    ordering = ", ".join(f'"{key}"' for key in keys)
+    result = await runner.run(
+        backend.query,
+        program.name,
+        f'SELECT * FROM "{view_name}" ORDER BY {ordering} LIMIT 10001',
+    )
+    after = await runner.run(
+        backend.deployed_program_observation,
+        program.name,
+        program,
+        deployment_identity=deployment_identity,
+    )
+    assert after == before
+    return _normalize_rows(result.rows, keys=keys)
+
+
+async def _await_experimental_rows(
+    runner: BoundedSyncRunner,
+    backend: FelderaBackend,
+    program: Any,
+    deployment_identity: str,
+    view_name: str,
+    keys: Sequence[str],
+    expected: set[tuple[Any, ...]],
+) -> None:
+    expected_rows = _normalize_rows(
+        (dict(zip(keys, row, strict=True)) for row in expected),
+        keys=keys,
+    )
+    deadline = time.monotonic() + 120
+    stable = 0
+    last_error: BaseException | None = None
+    while time.monotonic() < deadline:
+        try:
+            actual = await _experimental_snapshot(
+                runner,
+                backend,
+                program,
+                deployment_identity,
+                view_name,
+                keys,
+            )
+            stable = stable + 1 if actual == expected_rows else 0
+            last_error = None
+            if stable >= 2:
+                return
+        except BaseException as error:
+            last_error = error
+            stable = 0
+        await anyio.sleep(0.25)
+    if last_error is not None:
+        raise AssertionError(f"{view_name} did not converge") from last_error
+    raise AssertionError(f"{view_name} did not converge to {len(expected_rows)} rows")
+
+
+async def _deploy_experimental(
+    runner: BoundedSyncRunner,
+    backend: FelderaBackend,
+    expectation: RuntimeExpectation,
+    spec: Any,
+    pipeline_name: str,
+) -> tuple[Any, str]:
+    capability = await runner.run(backend.capabilities)
+    assert capability.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED
+    assert capability.identity == expectation.identity()
+
+    renamed = spec.model_copy(update={"name": pipeline_name})
+    assert renamed.description.startswith(tutorial10.CONTROLLER_ADMISSION_WARNING)
+    program = compile_pipeline(renamed)
+    status = await runner.run(backend.status, program.name)
+    assert status.state is PipelineState.NOT_FOUND
+    deployment_identity = hashlib.sha256(
+        f"experimental\0{program.name}\0{program.program_hash}".encode()
+    ).hexdigest()
+    try:
+        await runner.run(
+            backend.deploy,
+            program,
+            deployment_identity=deployment_identity,
+            replace=False,
+            wait=True,
+        )
+        started = await runner.run(
+            backend.start,
+            program.name,
+            wait=True,
+            timeout_s=180,
+        )
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            status = await runner.run(backend.status, program.name)
+            if status.state not in {PipelineState.STOPPED, PipelineState.NOT_FOUND}:
+                await runner.run(
+                    backend.shutdown,
+                    program.name,
+                    force=True,
+                    wait=True,
+                    timeout_s=180,
+                )
+            if (
+                await runner.run(backend.status, program.name)
+            ).state is not PipelineState.NOT_FOUND:
+                await runner.run(
+                    backend.delete,
+                    program.name,
+                    clear_storage=True,
+                    missing_ok=False,
+                )
+        raise
+    assert started.state is PipelineState.RUNNING
+    return program, deployment_identity
+
+
+async def _cleanup_experimental(
+    runner: BoundedSyncRunner,
+    backend: FelderaBackend,
+    program: Any | None,
+    engine: AsyncEngine,
+    resources: Resources,
+    publications: Iterable[str],
+    configs: Sequence[PostgresCDCConfig],
+) -> None:
+    with anyio.CancelScope(shield=True):
+        if program is not None:
+            status = await runner.run(backend.status, program.name)
+            if status.state not in {PipelineState.STOPPED, PipelineState.NOT_FOUND}:
+                await runner.run(
+                    backend.shutdown,
+                    program.name,
+                    force=True,
+                    wait=True,
+                    timeout_s=180,
+                )
+            terminal_status = await runner.run(backend.status, program.name)
+            if terminal_status.state is not PipelineState.NOT_FOUND:
+                await runner.run(
+                    backend.delete,
+                    program.name,
+                    clear_storage=True,
+                    missing_ok=False,
+                )
+        if configs:
+            await reset_postgres_cdc_state_async(
+                engine,
+                configs,
+                destructive_acknowledged=True,
+            )
+            assert await postgres_cdc_state_is_reset_async(engine, configs)
+        async with engine.begin() as connection:
+            for publication in publications:
+                await connection.exec_driver_sql(
+                    f"DROP PUBLICATION IF EXISTS {_quote_identifier(publication)}"
+                )
+            await connection.exec_driver_sql(
+                f"DROP SCHEMA IF EXISTS {_quote_identifier(resources.schema)} CASCADE"
+            )
+
+
+_EDGE_COLUMNS = (
+    ("from_node", sa.BigInteger()),
+    ("to_node", sa.BigInteger()),
+    ("edge_weight", sa.BigInteger()),
+)
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(
+    ("scenario", "module", "view_name"),
+    (
+        ("t10", tutorial10, "tutorial10_paths"),
+        ("t11", tutorial11, "tutorial11_shortest_paths"),
+    ),
+)
+async def test_dbsp_tutorials_10_and_11_recursive_path_deltas(
+    scenario: str,
+    module: Any,
+    view_name: str,
+    live_config: LiveConfig,
+    backend: FelderaBackend,
+    runtime_expectation: RuntimeExpectation,
+) -> None:
+    resources = _resources(live_config, scenario)
+    engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    runner = BoundedSyncRunner(1)
+    program = None
+    publications: tuple[str, ...] = ()
+    cleanup_configs: tuple[PostgresCDCConfig, ...] = ()
+    try:
+        await _require_database_sentinel(engine, live_config)
+        print(tutorial10.CONTROLLER_ADMISSION_WARNING)
+        source_name = f"tutorial{scenario[1:]}_edges"
+        tables = await _create_experimental_tables(
+            engine,
+            resources,
+            {source_name: _EDGE_COLUMNS},
+        )
+        configs = await _experimental_configs(engine, live_config, resources, tables)
+        cleanup_configs = tuple(configs.values())
+        publications = tuple(item.publication for item in configs.values())
+        # The fixed input excludes tutorial 10's deliberately non-terminating
+        # cycle. This outer deadline also bounds compilation and all fixed
+        # point steps; each backend operation has a shorter deadline of its own.
+        with anyio.fail_after(1_200):
+            program, deployment_identity = await _deploy_experimental(
+                runner,
+                backend,
+                runtime_expectation,
+                module.build_pipeline_spec(configs[source_name]),
+                resources.pipeline,
+            )
+
+            expected: set[tuple[Any, ...]] = set()
+            keys = ("start_node", "end_node", "cumulative_weight", "hop_count")
+            for step, delta in zip(
+                module.EDGE_STEPS,
+                module.EXPECTED_PATH_DELTAS,
+                strict=True,
+            ):
+                await _apply_relation_step(
+                    engine,
+                    tables[source_name],
+                    ("from_node", "to_node", "edge_weight"),
+                    step,
+                )
+                _apply_expected_delta(expected, delta)
+                await _await_experimental_rows(
+                    runner,
+                    backend,
+                    program,
+                    deployment_identity,
+                    view_name,
+                    keys,
+                    expected,
+                )
+    finally:
+        await _cleanup_experimental(
+            runner,
+            backend,
+            program,
+            engine,
+            resources,
+            publications,
+            cleanup_configs,
+        )
+        await engine.dispose()
+
+
+_T12_COLUMNS: dict[str, tuple[tuple[str, sa.types.TypeEngine[Any]], ...]] = {
+    "alloc": (("var", sa.Text()), ("obj", sa.Text())),
+    "assign": (("dst", sa.Text()), ("src", sa.Text())),
+    "virtual_call": (
+        ("site", sa.Text()),
+        ("recv", sa.Text()),
+        ("sig", sa.Text()),
+    ),
+    "heap_type": (("obj", sa.Text()), ("ty", sa.Text())),
+    "dispatch": (
+        ("ty", sa.Text()),
+        ("sig", sa.Text()),
+        ("meth", sa.Text()),
+    ),
+    "actual_arg": (("site", sa.Text()), ("arg", sa.Text())),
+    "formal_param": (
+        ("meth", sa.Text()),
+        ("param", sa.Text()),
+    ),
+}
+
+
+@pytest.mark.e2e
+async def test_dbsp_tutorial_12_mutually_recursive_output_deltas(
+    live_config: LiveConfig,
+    backend: FelderaBackend,
+    runtime_expectation: RuntimeExpectation,
+) -> None:
+    resources = _resources(live_config, "t12")
+    engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    runner = BoundedSyncRunner(1)
+    program = None
+    publications: tuple[str, ...] = ()
+    cleanup_configs: tuple[PostgresCDCConfig, ...] = ()
+    try:
+        await _require_database_sentinel(engine, live_config)
+        print(tutorial12.CONTROLLER_ADMISSION_WARNING)
+        definitions = {f"tutorial12_{name}": columns for name, columns in _T12_COLUMNS.items()}
+        tables = await _create_experimental_tables(engine, resources, definitions)
+        physical_configs = await _experimental_configs(
+            engine,
+            live_config,
+            resources,
+            tables,
+        )
+        configs = {name: physical_configs[f"tutorial12_{name}"] for name in tutorial12.SOURCE_NAMES}
+        cleanup_configs = tuple(configs.values())
+        publications = tuple(item.publication for item in configs.values())
+        with anyio.fail_after(1_200):
+            program, deployment_identity = await _deploy_experimental(
+                runner,
+                backend,
+                runtime_expectation,
+                tutorial12.build_pipeline_spec(configs),
+                resources.pipeline,
+            )
+            assert tutorial12.OFFICIAL_REDUNDANT_ACTUAL_ARG_DELTA == ("s2", "ac", 1)
+
+            expected_var: set[tuple[Any, ...]] = set()
+            expected_calls: set[tuple[Any, ...]] = set()
+            for source_step, output_delta in zip(
+                tutorial12.SOURCE_STEPS,
+                tutorial12.EXPECTED_OUTPUT_DELTAS,
+                strict=True,
+            ):
+                async with engine.begin() as connection:
+                    for field in fields(source_step):
+                        relation = field.name
+                        table = tables[f"tutorial12_{relation}"]
+                        columns = tuple(column for column, _type in _T12_COLUMNS[relation])
+                        for delta in getattr(source_step, relation):
+                            values = dict(zip(columns, delta[:-1], strict=True))
+                            if delta[-1] == 1:
+                                await connection.execute(sa.insert(table).values(**values))
+                            elif delta[-1] == -1:
+                                predicate = sa.and_(
+                                    *(table.c[name] == value for name, value in values.items())
+                                )
+                                result = await connection.execute(sa.delete(table).where(predicate))
+                                assert result.rowcount == 1
+                            else:
+                                raise AssertionError("tutorial 12 weights must be +1 or -1")
+
+                _apply_expected_delta(expected_var, output_delta.var_points_to)
+                _apply_expected_delta(expected_calls, output_delta.call_graph)
+                await _await_experimental_rows(
+                    runner,
+                    backend,
+                    program,
+                    deployment_identity,
+                    "tutorial12_var_points_to",
+                    ("var", "obj"),
+                    expected_var,
+                )
+                await _await_experimental_rows(
+                    runner,
+                    backend,
+                    program,
+                    deployment_identity,
+                    "tutorial12_call_graph",
+                    ("site", "meth"),
+                    expected_calls,
+                )
+    finally:
+        await _cleanup_experimental(
+            runner,
+            backend,
+            program,
+            engine,
+            resources,
+            publications,
+            cleanup_configs,
+        )
+        await engine.dispose()
