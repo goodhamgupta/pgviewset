@@ -44,7 +44,9 @@ def test_pinned_fixture_and_basic_tutorial_outputs(
     assert verification.uk_row_count == 3_083
     assert verification.monthly_group_count == 105
 
-    assert tutorial_1(rows) == (
+    records = tutorial_1(rows)
+    assert len(records) == 3_961
+    assert records[:5] == (
         InputRecord(1, "England", date(2021, 1, 10), 18_637, None),
         InputRecord(2, "England", date(2021, 1, 11), 18_638, 140_441),
         InputRecord(3, "England", date(2021, 1, 12), 18_639, 164_043),
@@ -126,7 +128,8 @@ def test_top_three_is_complete_and_deterministic(
 
 
 def test_cumulative_population_join(rows: tuple[Vaccination, ...]) -> None:
-    assert tutorial_8(rows)[:6] == (
+    rates = tutorial_8(rows)
+    assert rates[:6] == (
         VaccinationRate("England", 2021, 1, 5_600_174, 56_286_961),
         VaccinationRate("England", 2021, 2, 14_977_592, 56_286_961),
         VaccinationRate("England", 2021, 3, 26_838_767, 56_286_961),
@@ -134,6 +137,7 @@ def test_cumulative_population_join(rows: tuple[Vaccination, ...]) -> None:
         VaccinationRate("England", 2021, 5, 51_900_658, 56_286_961),
         VaccinationRate("England", 2021, 6, 62_845_573, 56_286_961),
     )
+    assert format(rates[0].percent, ".2f") == "9.95"
 
 
 def test_incremental_batches_and_first_three_signed_deltas(

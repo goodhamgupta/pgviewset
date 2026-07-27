@@ -17,14 +17,13 @@ SELECT
     ) AS "epoch_day",
     "daily_vaccinations"
 FROM "vaccinations"
-WHERE "source_ordinal" <= 5
 """.strip()
 
 VIEW = MaterializedView(
     name=VIEW_NAME,
     query=SQL,
     primary_key=("location", "report_date"),
-    description="First five source-ordered vaccination rows with DBSP epoch-day values.",
+    description="All source-ordered vaccination rows with DBSP epoch-day values.",
 )
 
 __all__ = ["SQL", "VIEW", "VIEW_NAME"]

@@ -101,7 +101,7 @@ def default_populations() -> tuple[Population, ...]:
 
 
 def tutorial_1(rows: Sequence[Vaccination]) -> tuple[InputRecord, ...]:
-    """Return the first five CSV-ordered records with DBSP epoch days."""
+    """Return every CSV-ordered record with DBSP epoch days."""
 
     return tuple(
         InputRecord(
@@ -111,7 +111,7 @@ def tutorial_1(rows: Sequence[Vaccination]) -> tuple[InputRecord, ...]:
             epoch_day=(row.report_date - _EPOCH).days,
             daily_vaccinations=row.daily_vaccinations,
         )
-        for row in sorted(rows, key=lambda item: item.source_ordinal)[:5]
+        for row in sorted(rows, key=lambda item: item.source_ordinal)
     )
 
 
