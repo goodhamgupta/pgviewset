@@ -76,6 +76,8 @@ _NATIVE_CDC_PROBE_SCOPE = "feldera_validate_program_postgres_cdc_endpoint_genera
 _DEFAULT_HTTP_READ_TIMEOUT_S = 30.0
 _DEFAULT_HTTP_CONNECTION_TIMEOUT_S = 10.0
 _DEFAULT_COMPILATION_TIMEOUT_S = 600.0
+_SUBSCRIPTION_FRAME_KEYS = frozenset({"sequence_number", "snapshot", "json_data"})
+_MAX_U64 = (1 << 64) - 1
 _FELDERA_0_324_RUNTIME_DEFAULTS: dict[str, Any] = {
     "checkpoint_during_suspend": True,
     "clock_resolution_usecs": 1_000_000,
@@ -120,6 +122,15 @@ _FELDERA_0_324_RUNTIME_DEFAULTS: dict[str, Any] = {
     "tracing_endpoint_jaeger": "127.0.0.1:6831",
     "workers": 8,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedSubscriptionChunk:
+    events: tuple[ChangeEvent, ...]
+    upstream_sequence: int | None = None
+    snapshot: bool | None = None
+
+
 _FELDERA_0_324_RESOURCE_KEYS = frozenset(_FELDERA_0_324_RUNTIME_DEFAULTS["resources"])
 _FELDERA_0_324_STORAGE_KEYS = frozenset(_FELDERA_0_324_RUNTIME_DEFAULTS["storage"])
 _FELDERA_0_324_STORAGE_BACKEND_KEYS = frozenset({"name", "config"})
@@ -2079,8 +2090,73 @@ class FelderaBackend(Backend):
         chunk: Any,
         *,
         pipeline_name: str,
-    ) -> tuple[ChangeEvent, ...]:
-        items = chunk if isinstance(chunk, list) else [chunk]
+    ) -> _ParsedSubscriptionChunk:
+        upstream_sequence: int | None = None
+        snapshot: bool | None = None
+        items: Any = chunk
+        if isinstance(chunk, Mapping) and any(key in chunk for key in _SUBSCRIPTION_FRAME_KEYS):
+            unexpected_key_count = sum(key not in _SUBSCRIPTION_FRAME_KEYS for key in chunk)
+            if unexpected_key_count:
+                raise SubscriptionError(
+                    "Feldera subscription frame contains unexpected fields",
+                    operation="subscribe",
+                    pipeline_name=pipeline_name,
+                    details={
+                        "value_type": type(chunk).__name__,
+                        "key_count": len(chunk),
+                        "unexpected_key_count": unexpected_key_count,
+                    },
+                )
+            raw_sequence = chunk.get("sequence_number")
+            if (
+                not isinstance(raw_sequence, int)
+                or isinstance(raw_sequence, bool)
+                or not 0 <= raw_sequence <= _MAX_U64
+            ):
+                raise SubscriptionError(
+                    "Feldera subscription frame has an invalid sequence number",
+                    operation="subscribe",
+                    pipeline_name=pipeline_name,
+                    details={
+                        "key_count": len(chunk),
+                        "sequence_number_present": "sequence_number" in chunk,
+                        "sequence_number_type": type(raw_sequence).__name__,
+                    },
+                )
+            upstream_sequence = raw_sequence
+            if "snapshot" in chunk:
+                raw_snapshot = chunk["snapshot"]
+                if not isinstance(raw_snapshot, bool):
+                    raise SubscriptionError(
+                        "Feldera subscription frame has an invalid snapshot flag",
+                        operation="subscribe",
+                        pipeline_name=pipeline_name,
+                        details={
+                            "key_count": len(chunk),
+                            "snapshot_type": type(raw_snapshot).__name__,
+                        },
+                    )
+                snapshot = raw_snapshot
+            if "json_data" not in chunk:
+                return _ParsedSubscriptionChunk(
+                    events=(),
+                    upstream_sequence=upstream_sequence,
+                    snapshot=snapshot,
+                )
+            items = chunk["json_data"]
+            if not isinstance(items, list):
+                raise SubscriptionError(
+                    "Feldera subscription frame JSON payload is not an array",
+                    operation="subscribe",
+                    pipeline_name=pipeline_name,
+                    details={
+                        "key_count": len(chunk),
+                        "json_data_type": type(items).__name__,
+                    },
+                )
+        elif not isinstance(items, list):
+            items = [items]
+
         events: list[ChangeEvent] = []
         for item in items:
             if not isinstance(item, Mapping):
@@ -2118,7 +2194,11 @@ class FelderaBackend(Backend):
                     },
                 )
             events.append(ChangeEvent(operation=operation, row=dict(row)))
-        return tuple(events)
+        return _ParsedSubscriptionChunk(
+            events=tuple(events),
+            upstream_sequence=upstream_sequence,
+            snapshot=snapshot,
+        )
 
     def subscribe(
         self,
@@ -2222,6 +2302,7 @@ class FelderaBackend(Backend):
         def iterator() -> Iterator[SubscriptionBatch]:
             sequence = 0
             data_batches = 0
+            last_upstream_sequence: int | None = None
             limit_reached = False
             body_failed = False
             try:
@@ -2240,18 +2321,59 @@ class FelderaBackend(Backend):
                     )
                     sequence += 1
                 for chunk in stream:
-                    events = self._parse_subscription_chunk(
+                    parsed = self._parse_subscription_chunk(
                         chunk,
                         pipeline_name=pipeline_name,
                     )
-                    if not events:
+                    if parsed.upstream_sequence is not None:
+                        if (
+                            last_upstream_sequence is not None
+                            and parsed.upstream_sequence != last_upstream_sequence + 1
+                        ):
+                            if backpressure:
+                                yield SubscriptionBatch(
+                                    pipeline_name=pipeline_name,
+                                    relation_name=relation_name,
+                                    sequence=sequence,
+                                    kind=SubscriptionMessageKind.RESYNC_REQUIRED,
+                                    snapshot=False,
+                                    lossless=False,
+                                )
+                                return
+                            if parsed.upstream_sequence <= last_upstream_sequence:
+                                raise SubscriptionError(
+                                    "Feldera subscription sequence did not advance",
+                                    operation="subscribe",
+                                    pipeline_name=pipeline_name,
+                                    details={
+                                        "previous_sequence": last_upstream_sequence,
+                                        "observed_sequence": parsed.upstream_sequence,
+                                    },
+                                )
+                        last_upstream_sequence = parsed.upstream_sequence
+                    batch_snapshot = (
+                        parsed.snapshot
+                        if parsed.snapshot is not None
+                        else (None if include_snapshot else False)
+                    )
+                    if not parsed.events:
+                        if parsed.upstream_sequence is not None:
+                            yield SubscriptionBatch(
+                                pipeline_name=pipeline_name,
+                                relation_name=relation_name,
+                                sequence=sequence,
+                                kind=SubscriptionMessageKind.HEARTBEAT,
+                                snapshot=batch_snapshot,
+                                lossless=backpressure,
+                            )
+                            sequence += 1
                         continue
                     yield SubscriptionBatch(
                         pipeline_name=pipeline_name,
                         relation_name=relation_name,
                         sequence=sequence,
-                        events=events,
-                        snapshot=None if include_snapshot else False,
+                        events=parsed.events,
+                        snapshot=batch_snapshot,
                         lossless=backpressure,
                     )
                     sequence += 1

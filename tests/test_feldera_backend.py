@@ -1212,6 +1212,168 @@ def test_subscription_consumes_the_pinned_sdk_generator_factory_contract() -> No
     ]
 
 
+def test_subscription_parses_feldera_chunk_frames_and_propagates_snapshot() -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[
+            {
+                "sequence_number": 0,
+                "snapshot": True,
+                "json_data": [
+                    {"insert": {"id": 1}},
+                    {"delete": {"id": 2}},
+                ],
+            }
+        ],
+    )
+
+    batches = list(
+        _backend(client=client).subscribe(
+            "orders",
+            "totals",
+            include_snapshot=True,
+            max_batches=1,
+        )
+    )
+
+    assert len(batches) == 1
+    assert batches[0].kind is SubscriptionMessageKind.DATA
+    assert batches[0].snapshot is True
+    assert [event.operation for event in batches[0].events] == [
+        ChangeOperation.INSERT,
+        ChangeOperation.DELETE,
+    ]
+    assert [event.row for event in batches[0].events] == [{"id": 1}, {"id": 2}]
+
+
+def test_subscription_emits_framed_heartbeats_without_counting_them_as_data() -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[
+            {"sequence_number": 10},
+            {
+                "sequence_number": 11,
+                "snapshot": False,
+                "json_data": [{"insert": {"id": 1}}],
+            },
+        ],
+    )
+
+    batches = list(
+        _backend(client=client).subscribe(
+            "orders",
+            "totals",
+            max_batches=1,
+        )
+    )
+
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.HEARTBEAT,
+        SubscriptionMessageKind.DATA,
+    ]
+    assert [batch.sequence for batch in batches] == [0, 1]
+    assert batches[0].events == ()
+    assert batches[0].snapshot is False
+    assert batches[1].events[0].row == {"id": 1}
+
+
+def test_subscription_accepts_maximum_u64_upstream_sequence() -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[{"sequence_number": (1 << 64) - 1}],
+    )
+
+    batches = list(_backend(client=client).subscribe("orders", "totals"))
+
+    assert batches[0].kind is SubscriptionMessageKind.HEARTBEAT
+    assert batches[1].kind is SubscriptionMessageKind.RESYNC_REQUIRED
+
+
+def test_subscription_sequence_gap_with_backpressure_requires_resynchronization() -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[
+            {
+                "sequence_number": 3,
+                "json_data": [{"insert": {"id": 1}}],
+            },
+            {
+                "sequence_number": 5,
+                "json_data": [{"insert": {"id": 2}}],
+            },
+        ],
+    )
+
+    batches = list(_backend(client=client).subscribe("orders", "totals"))
+
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.DATA,
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+    ]
+    assert batches[0].events[0].row == {"id": 1}
+    assert batches[1].lossless is False
+
+
+def test_best_effort_subscription_accepts_forward_sequence_gaps() -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[
+            {
+                "sequence_number": 0,
+                "json_data": [{"insert": {"id": 1}}],
+            },
+            {
+                "sequence_number": 2,
+                "json_data": [{"insert": {"id": 2}}],
+            },
+        ],
+    )
+
+    batches = list(
+        _backend(client=client).subscribe(
+            "orders",
+            "totals",
+            backpressure=False,
+            max_batches=2,
+        )
+    )
+
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+        SubscriptionMessageKind.DATA,
+        SubscriptionMessageKind.DATA,
+    ]
+    assert [batch.lossless for batch in batches] == [False, False, False]
+    assert [batch.events[0].row for batch in batches[1:]] == [{"id": 1}, {"id": 2}]
+
+
+def test_best_effort_subscription_rejects_replayed_upstream_sequence() -> None:
+    client = _Client(
+        pipelines={"orders": _Pipeline(state="RUNNING")},
+        chunks=[
+            {"sequence_number": 5},
+            {
+                "sequence_number": 5,
+                "json_data": [{"insert": {"id": 1}}],
+            },
+        ],
+    )
+
+    with pytest.raises(SubscriptionError) as raised:
+        list(
+            _backend(client=client).subscribe(
+                "orders",
+                "totals",
+                backpressure=False,
+            )
+        )
+
+    assert raised.value.details == {
+        "previous_sequence": 5,
+        "observed_sequence": 5,
+    }
+
+
 def test_subscription_deliberately_accepts_a_direct_iterator() -> None:
     class _DirectIteratorClient(_Client):
         def listen_to_pipeline(self, *args: Any, **kwargs: Any) -> Iterator[Any]:
@@ -1425,6 +1587,92 @@ def test_malformed_subscription_errors_only_contain_structural_summaries() -> No
     first_chunk = malformed_chunks[0][0]
     assert isinstance(first_chunk["insert"], dict)
     assert first_chunk["insert"]["id"] == 1
+
+
+@pytest.mark.parametrize(
+    ("chunk", "expected_details"),
+    [
+        (
+            {"json_data": []},
+            {
+                "key_count": 1,
+                "sequence_number_present": False,
+                "sequence_number_type": "NoneType",
+            },
+        ),
+        (
+            {"sequence_number": True},
+            {
+                "key_count": 1,
+                "sequence_number_present": True,
+                "sequence_number_type": "bool",
+            },
+        ),
+        (
+            {"sequence_number": -1},
+            {
+                "key_count": 1,
+                "sequence_number_present": True,
+                "sequence_number_type": "int",
+            },
+        ),
+        (
+            {"sequence_number": 1 << 64},
+            {
+                "key_count": 1,
+                "sequence_number_present": True,
+                "sequence_number_type": "int",
+            },
+        ),
+        (
+            {"sequence_number": 0, "snapshot": "top-secret"},
+            {
+                "key_count": 2,
+                "snapshot_type": "str",
+            },
+        ),
+        (
+            {
+                "sequence_number": 0,
+                "json_data": {"password": "top-secret"},
+            },
+            {
+                "key_count": 2,
+                "json_data_type": "dict",
+            },
+        ),
+        (
+            {
+                "sequence_number": 0,
+                "json_data": [],
+                "top-secret-field": "top-secret",
+            },
+            {
+                "value_type": "dict",
+                "key_count": 3,
+                "unexpected_key_count": 1,
+            },
+        ),
+    ],
+)
+def test_subscription_rejects_malformed_frames_with_structural_details(
+    chunk: Any,
+    expected_details: dict[str, Any],
+) -> None:
+    backend = _backend(
+        client=_Client(
+            pipelines={"orders": _Pipeline(state="RUNNING")},
+            chunks=[chunk],
+        )
+    )
+
+    with pytest.raises(SubscriptionError) as raised:
+        list(backend.subscribe("orders", "totals"))
+
+    assert raised.value.details == expected_details
+    rendered = repr(raised.value.details)
+    assert "top-secret" not in rendered
+    assert "password" not in rendered
 
 
 def test_subscription_close_failure_never_masks_an_earlier_stream_error() -> None:
