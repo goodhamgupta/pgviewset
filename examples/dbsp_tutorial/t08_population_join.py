@@ -1,0 +1,43 @@
+"""Tutorial 8: cumulative vaccination totals joined to population."""
+
+from __future__ import annotations
+
+from pgviewkit import MaterializedView
+
+VIEW_NAME = "t08_vaccination_rates"
+
+SQL = """
+WITH "running" AS (
+    SELECT
+        "location",
+        "report_year",
+        "report_month",
+        CAST(
+            SUM("monthly_total") OVER (
+                PARTITION BY "location"
+                ORDER BY ("report_year" * 12 + ("report_month" - 1))
+                RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            )
+            AS BIGINT
+        ) AS "cumulative_vaccinations"
+    FROM "t04_monthly_totals"
+)
+SELECT
+    "running"."location",
+    "running"."report_year",
+    "running"."report_month",
+    "running"."cumulative_vaccinations",
+    "populations"."population"
+FROM "running"
+JOIN "populations"
+    ON "populations"."location" = "running"."location"
+""".strip()
+
+VIEW = MaterializedView(
+    name=VIEW_NAME,
+    query=SQL,
+    primary_key=("location", "report_year", "report_month"),
+    description="Cumulative monthly vaccinations joined to fixed population inputs.",
+)
+
+__all__ = ["SQL", "VIEW", "VIEW_NAME"]
