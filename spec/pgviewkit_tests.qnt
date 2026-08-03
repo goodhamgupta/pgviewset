@@ -92,35 +92,35 @@ module PgViewKitTests {
       .then(startControlBackend)
       .then(releaseExclusiveMutationLease)
 
-  action deployDurableV2GenerationOne =
-    acquireExactDurableV2SourceLocks
-      .then(beginDurableV2Operation(DurableApply, 1))
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(recordDurableV2BackendVerified)
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(finalizeDurableV2ServingRevision)
+  action deployDurableV3GenerationOne =
+    acquireExactDurableV3SourceLocks
+      .then(beginDurableV3Operation(DurableApply, 1))
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordDurableV3BackendVerified)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(finalizeDurableV3ServingRevision)
 
-  action resnapshotDurableV2GenerationTwo =
-    configureDurableV2Target(2, 2, Set(1))
-      .then(acquireExactDurableV2SourceLocks)
-      .then(beginDurableV2Operation(
+  action resnapshotDurableV3GenerationTwo =
+    configureDurableV3Target(2, 2, Set(1))
+      .then(acquireExactDurableV3SourceLocks)
+      .then(beginDurableV3Operation(
         DurableResnapshot,
         2
       ))
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(recordDurableV2ResetVerified)
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(resumeDurableV2ResnapshotApply)
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(recordDurableV2BackendVerified)
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(finalizeDurableV2ServingRevision)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordDurableV3ResetVerified)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(resumeDurableV3ResnapshotApply)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordDurableV3BackendVerified)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(finalizeDurableV3ServingRevision)
 
   run asyncFacadeRequiresApplicationOwnedExecutionPoolTest =
     init
@@ -174,25 +174,25 @@ module PgViewKitTests {
         safety,
       }))
 
-  run durableV2ApplyAppendsRevisionAndServesWithoutOperationTest =
+  run durableV3ApplyAppendsRevisionAndServesWithoutOperationTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(attemptDurableV2PreparedRead)
+      .then(deployDurableV3GenerationOne)
+      .then(attemptDurableV3PreparedRead)
       .then(check(and {
-        state.durableV2.revisionGenerations == List(1),
-        state.durableV2.revisionManifestIdentities
+        state.durableV3.revisionGenerations == List(1),
+        state.durableV3.revisionManifestIdentities
           == List(1),
-        state.durableV2.headState == HeadServing,
-        not(state.durableV2.operationPresent),
-        state.durableV2.readAdmitted,
-        durableControlV2Invariant,
+        state.durableV3.headState == HeadServing,
+        not(state.durableV3.operationPresent),
+        state.durableV3.readAdmitted,
+        durableControlV3Invariant,
         safety,
       }))
 
-  run durableV2CompletionReceiptMakesRetryIdempotentAndRejectsReuseTest =
+  run durableV3CompletionReceiptMakesRetryIdempotentAndRejectsReuseTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(retryExactDurableV2Completion(
+      .then(deployDurableV3GenerationOne)
+      .then(retryExactDurableV3Completion(
         1,
         DurableApply,
         0,
@@ -204,14 +204,14 @@ module PgViewKitTests {
         DurableServingCompletion
       ))
       .then(check(and {
-        state.durableV2.completionRetryMatched,
-        not(state.durableV2.completionConflictRejected),
-        state.durableV2.completionPresent.get(1),
-        not(state.durableV2.operationPresent),
-        state.durableV2.revisionGenerations == List(1),
+        state.durableV3.completionRetryMatched,
+        not(state.durableV3.completionConflictRejected),
+        state.durableV3.completionPresent.get(1),
+        not(state.durableV3.operationPresent),
+        state.durableV3.revisionGenerations == List(1),
         safety,
       }))
-      .then(rejectConflictingDurableV2CompletionReuse(
+      .then(rejectConflictingDurableV3CompletionReuse(
         1,
         DurableApply,
         0,
@@ -223,171 +223,171 @@ module PgViewKitTests {
         DurableServingCompletion
       ))
       .then(check(and {
-        state.durableV2.completionConflictRejected,
-        not(state.durableV2.completionRetryMatched),
-        state.durableV2.revisionGenerations == List(1),
-        state.durableV2.headGeneration == 1,
+        state.durableV3.completionConflictRejected,
+        not(state.durableV3.completionRetryMatched),
+        state.durableV3.revisionGenerations == List(1),
+        state.durableV3.headGeneration == 1,
         safety,
       }))
 
-  run durableV2ResetPoisonsAndExcludesReadsUntilExactResumeTest =
+  run durableV3ResetPoisonsAndExcludesReadsUntilExactResumeTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(configureDurableV2Target(2, 2, Set(1)))
-      .then(acquireExactDurableV2SourceLocks)
-      .then(beginDurableV2Operation(
+      .then(deployDurableV3GenerationOne)
+      .then(configureDurableV3Target(2, 2, Set(1)))
+      .then(acquireExactDurableV3SourceLocks)
+      .then(beginDurableV3Operation(
         DurableResnapshot,
         2
       ))
-      .then(attemptDurableV2PreparedRead)
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(recordDurableV2ResetVerified)
+      .then(attemptDurableV3PreparedRead)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordDurableV3ResetVerified)
       .then(check(and {
-        state.durableV2.headState == HeadPoisoned,
-        state.durableV2.operationPresent,
-        state.durableV2.operationCheckpoint
+        state.durableV3.headState == HeadPoisoned,
+        state.durableV3.operationPresent,
+        state.durableV3.operationCheckpoint
           == DurableResetVerified,
-        not(state.durableV2.readAdmitted),
-        durableControlV2Invariant,
+        not(state.durableV3.readAdmitted),
+        durableControlV3Invariant,
         safety,
       }))
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(resumeDurableV2ResnapshotApply)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(resumeDurableV3ResnapshotApply)
       .then(check(and {
-        state.durableV2.operationId == 2,
-        state.durableV2.ownerEpoch == 2,
-        state.durableV2.stateEpoch == 3,
-        state.durableV2.operationPhase == DurableApplying,
-        durableControlV2Invariant,
-        safety,
-      }))
-
-  run durableV2TakeoverFencesStaleRecoveryAuthorityTest =
-    init
-      .then(acquireExactDurableV2SourceLocks)
-      .then(beginDurableV2Operation(DurableApply, 1))
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(explicitlyTakeOverDurableV2Operation)
-      .then(rejectStaleDurableV2RecoveryAuthority)
-      .then(check(and {
-        state.durableV2.ownerEpoch == 2,
-        state.durableV2.stateEpoch == 2,
-        state.durableV2.staleRecoveryAuthorityRejected,
-        not(v2RecoveryAuthorityCurrent(state)),
-        durableControlV2Invariant,
+        state.durableV3.operationId == 2,
+        state.durableV3.ownerEpoch == 2,
+        state.durableV3.stateEpoch == 3,
+        state.durableV3.operationPhase == DurableApplying,
+        durableControlV3Invariant,
         safety,
       }))
 
-  run durableV2SourceLocksUseExactGlobalOrderAcrossSwapTest =
+  run durableV3TakeoverFencesStaleRecoveryAuthorityTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(configureDurableV2Target(2, 2, Set(1)))
-      .then(acquireExactDurableV2SourceLocks)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(beginDurableV3Operation(DurableApply, 1))
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(explicitlyTakeOverDurableV3Operation)
+      .then(rejectStaleDurableV3RecoveryAuthority)
       .then(check(and {
-        state.durableV2.currentSourceIds == Set(0),
-        state.durableV2.targetSourceIds == Set(1),
-        state.durableV2.sourceLockOrder == List(0, 1),
-        v2SourceLockOrderExact(state),
-        v2SourceLocksStrictlyIncrease(state),
-        durableControlV2Invariant,
+        state.durableV3.ownerEpoch == 2,
+        state.durableV3.stateEpoch == 2,
+        state.durableV3.staleRecoveryAuthorityRejected,
+        not(v3RecoveryAuthorityCurrent(state)),
+        durableControlV3Invariant,
         safety,
       }))
 
-  run durableV2RevisionsRemainAppendOnlyAcrossResnapshotTest =
+  run durableV3SourceLocksUseExactGlobalOrderAcrossSwapTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(resnapshotDurableV2GenerationTwo)
+      .then(deployDurableV3GenerationOne)
+      .then(configureDurableV3Target(2, 2, Set(1)))
+      .then(acquireExactDurableV3SourceLocks)
       .then(check(and {
-        state.durableV2.revisionGenerations
+        state.durableV3.currentSourceIds == Set(0),
+        state.durableV3.targetSourceIds == Set(1),
+        state.durableV3.sourceLockOrder == List(0, 1),
+        v3SourceLockOrderExact(state),
+        v3SourceLocksStrictlyIncrease(state),
+        durableControlV3Invariant,
+        safety,
+      }))
+
+  run durableV3RevisionsRemainAppendOnlyAcrossResnapshotTest =
+    init
+      .then(deployDurableV3GenerationOne)
+      .then(resnapshotDurableV3GenerationTwo)
+      .then(check(and {
+        state.durableV3.revisionGenerations
           == List(1, 2),
-        state.durableV2.revisionManifestIdentities
+        state.durableV3.revisionManifestIdentities
           == List(1, 2),
-        state.durableV2.headGeneration == 2,
-        state.durableV2.headManifestIdentity == 2,
-        state.durableV2.headState == HeadServing,
-        not(state.durableV2.operationPresent),
-        durableControlV2Invariant,
+        state.durableV3.headGeneration == 2,
+        state.durableV3.headManifestIdentity == 2,
+        state.durableV3.headState == HeadServing,
+        not(state.durableV3.operationPresent),
+        durableControlV3Invariant,
         safety,
       }))
 
-  run durableV2DecommissionFinalizesPermanentTombstoneTest =
+  run durableV3DecommissionFinalizesPermanentTombstoneTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(beginDurableV2Operation(
+      .then(deployDurableV3GenerationOne)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(beginDurableV3Operation(
         DurableDecommission,
         2
       ))
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(recordDurableV2ResetVerified)
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(recordDurableV2BackendVerified)
-      .then(inspectDurableV2RecoveryAuthority)
-      .then(acquireExactDurableV2SourceLocks)
-      .then(finalizeDurableV2Tombstone)
-      .then(attemptDurableV2PreparedRead)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordDurableV3ResetVerified)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordDurableV3BackendVerified)
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(finalizeDurableV3Tombstone)
+      .then(attemptDurableV3PreparedRead)
       .then(check(and {
-        state.durableV2.headState == HeadTombstoned,
-        not(state.durableV2.operationPresent),
-        state.durableV2.currentSourceIds.size() == 0,
-        state.durableV2.revisionGenerations == List(1),
-        not(state.durableV2.readAdmitted),
-        durableControlV2Invariant,
+        state.durableV3.headState == HeadTombstoned,
+        not(state.durableV3.operationPresent),
+        state.durableV3.currentSourceIds.size() == 0,
+        state.durableV3.revisionGenerations == List(1),
+        not(state.durableV3.readAdmitted),
+        durableControlV3Invariant,
         safety,
       }))
 
   run structuralReadyNeverInventsEndToEndFreshnessTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(recordDurableV2StructuralEvidence(true))
+      .then(deployDurableV3GenerationOne)
+      .then(recordDurableV3StructuralEvidence(true))
       .then(observeFreshnessWithoutAuthenticatedFrontier)
       .then(check(and {
-        state.durableV2.structuralReadiness
+        state.durableV3.structuralReadiness
           == StructuralReady,
-        not(state.durableV2.authenticatedSourceFrontier),
-        state.durableV2.freshnessReadiness
+        not(state.durableV3.authenticatedSourceFrontier),
+        state.durableV3.freshnessReadiness
           == FreshnessUnknown,
-        durableControlV2Invariant,
+        durableControlV3Invariant,
         safety,
       }))
-      .then(expireDurableV2StructuralEvidence)
+      .then(expireDurableV3StructuralEvidence)
       .then(check(and {
-        state.durableV2.structuralReadiness
+        state.durableV3.structuralReadiness
           == StructuralUnknown,
-        state.durableV2.freshnessReadiness
+        state.durableV3.freshnessReadiness
           == FreshnessUnknown,
         safety,
       }))
 
   run continuityLossIsStickyUntilCompletedResnapshotTest =
     init
-      .then(deployDurableV2GenerationOne)
-      .then(detectDurableV2ContinuityLoss)
-      .then(recordDurableV2StructuralEvidence(true))
-      .then(attemptDurableV2PreparedRead)
+      .then(deployDurableV3GenerationOne)
+      .then(detectDurableV3ContinuityLoss)
+      .then(recordDurableV3StructuralEvidence(true))
+      .then(attemptDurableV3PreparedRead)
       .then(check(and {
-        state.durableV2.sourceContinuity
+        state.durableV3.sourceContinuity
           == ResnapshotRequired,
-        state.durableV2.structuralReadiness
+        state.durableV3.structuralReadiness
           == StructuralUnknown,
-        not(state.durableV2.readAdmitted),
-        state.durableV2.freshnessReadiness
+        not(state.durableV3.readAdmitted),
+        state.durableV3.freshnessReadiness
           == FreshnessUnknown,
         safety,
       }))
-      .then(resnapshotDurableV2GenerationTwo)
+      .then(resnapshotDurableV3GenerationTwo)
       .then(check(and {
-        state.durableV2.sourceContinuity
+        state.durableV3.sourceContinuity
           == NoLossDetected,
-        state.durableV2.headState == HeadServing,
-        state.durableV2.revisionGenerations
+        state.durableV3.headState == HeadServing,
+        state.durableV3.revisionGenerations
           == List(1, 2),
-        state.durableV2.freshnessReadiness
+        state.durableV3.freshnessReadiness
           == FreshnessUnknown,
         safety,
       }))
@@ -3170,8 +3170,10 @@ module PgViewKitTests {
         state.queryOK.get(1),
         state.queryAfterKey.get(0) == -1,
         state.queryKeys.get(0) == List(0),
+        state.queryLookaheadKeys.get(0) == List(1),
         state.queryAfterKey.get(1) == 0,
         state.queryKeys.get(1) == List(1),
+        state.queryLookaheadKeys.get(1) == List(),
         state.queryCustomerCursor.get(1) == 1,
         state.queryOrderCursor.get(1) == 1,
         state.queryTotals.get(1).get(0) == 20,
@@ -3181,9 +3183,10 @@ module PgViewKitTests {
       .then(check(and {
         state.queryAfterKey.get(0) == 1,
         state.queryKeys.get(0) == List(),
-        keysetPageOK(
+        keysetPageAndLookaheadOK(
           state.queryAfterKey.get(0),
-          state.queryKeys.get(0)
+          state.queryKeys.get(0),
+          state.queryLookaheadKeys.get(0)
         ),
         safety,
       }))
@@ -3198,6 +3201,26 @@ module PgViewKitTests {
       .then(check(and {
         state.status == Running,
         caughtUp,
+        safety,
+      }))
+
+  run duplicateViewKeySplitAcrossPageLookaheadFailsClosedTest =
+    init
+      .then(bootstrapBothTables)
+      .then(rejectDuplicateViewKeyAcrossBoundary(0))
+      .then(check(and {
+        not(state.queryOK.get(0)),
+        state.queryAfterKey.get(0) == -1,
+        state.queryKeys.get(0) == List(0),
+        state.queryLookaheadKeys.get(0) == List(0),
+        state.queryDuplicateViewKeyObserved.get(0),
+        state.queryDuplicateViewKeyRejected.get(0),
+        not(viewKeysUnique(
+          state.queryKeys.get(0).concat(
+            state.queryLookaheadKeys.get(0)
+          )
+        )),
+        state.lastError == DuplicateViewKey,
         safety,
       }))
 
