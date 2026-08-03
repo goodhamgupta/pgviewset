@@ -169,6 +169,7 @@ def test_production_release_uses_trusted_publishing_and_exact_artifacts() -> Non
     assert 'git verify-tag "${GITHUB_REF_NAME}"' in workflow
     assert "uses: ./.github/workflows/production-runtime.yml" in workflow
     assert "needs: build" in workflow
+    assert "actions: read" in workflow
     assert "distribution-artifact: pgviewkit-production-dist" in workflow
     assert "distribution-wheel: ${{ needs.build.outputs.wheel }}" in workflow
     assert "package-version: ${{ needs.build.outputs.version }}" in workflow

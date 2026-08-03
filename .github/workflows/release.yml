@@ -72,6 +72,9 @@ jobs:
   runtime:
     name: Qualify official runtime
     needs: build
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/production-runtime.yml
     with:
       image: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_IMAGE }}
