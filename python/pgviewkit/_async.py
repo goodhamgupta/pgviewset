@@ -290,6 +290,17 @@ async def run_async_call_with_deadline(
     return cast(T, result)
 
 
+def _dispose_awaitable(value: Any) -> None:
+    """Dispose an accidental awaitable on its owning event-loop thread."""
+
+    close = getattr(value, "close", None)
+    cancel = getattr(value, "cancel", None)
+    if callable(close):
+        close()
+    elif callable(cancel):
+        cancel()
+
+
 class BoundedSyncRunner:
     """Run synchronous calls without abandoning live worker threads.
 
@@ -397,12 +408,10 @@ class BoundedSyncRunner:
         try:
             result = function(*args, **kwargs)
             if inspect.isawaitable(result):
-                close = getattr(result, "close", None)
-                cancel = getattr(result, "cancel", None)
-                if callable(close):
-                    close()
-                elif callable(cancel):
-                    cancel()
+                # Futures, tasks, and custom awaitables may be bound to the
+                # caller's event loop. Dispose them there rather than invoking
+                # close()/cancel() from this AnyIO worker thread.
+                anyio.from_thread.run_sync(_dispose_awaitable, result)
                 raise TypeError("a bounded synchronous call returned an awaitable")
             return result
         finally:
