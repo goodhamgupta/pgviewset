@@ -95,6 +95,16 @@ def test_release_build_invokes_reproducibility_check_as_module() -> None:
     assert "python scripts/repro_build.py" not in makefile
 
 
+def test_ci_runs_every_supported_python_after_a_sibling_failure() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    python_job = workflow.split("\n  python:\n", maxsplit=1)[1].split("\n  package:\n", maxsplit=1)[
+        0
+    ]
+
+    assert "fail-fast: false" in python_job
+    assert 'python-version: ["3.11", "3.12", "3.13"]' in python_job
+
+
 def test_testpypi_publish_workflow_is_pinned_and_secret_isolated() -> None:
     workflow = (ROOT / ".github" / "workflows" / "publish-testpypi.yml").read_text(encoding="utf-8")
     publish_job = workflow.split("\n  publish:\n", maxsplit=1)[1].split(
