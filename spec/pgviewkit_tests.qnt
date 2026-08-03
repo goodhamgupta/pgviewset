@@ -25,7 +25,8 @@ module PgViewKitTests {
       .then(installTruncateGuard(ORDERS))
 
   action admitVerifiedNativeCdc =
-    bindRuntimeIdentity(CDC_RUNTIME)
+    selectFutureQualifiedRuntimeFixture
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -1468,7 +1469,8 @@ module PgViewKitTests {
 
   run validationIsNonMutatingAndIdentityBoundTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -1480,16 +1482,18 @@ module PgViewKitTests {
       .then(validateProgram)
       .then(check(and {
         state.programValidation == ValidationPassed,
-        state.validatedRuntimeIdentity == CDC_RUNTIME,
+        state.validatedRuntimeIdentity == QUALIFIED_RUNTIME,
+        state.runtimeQualificationReason
+          == QualificationQualified,
         state.validatedRuntimeIdentity
           == state.runtimeIdentity,
         state.validatedSchemaVersion
           == state.sourceSchemaVersion,
         state.validatedGeneration == 1,
         state.validatedManifestIdentity == 1,
-        state.runtimeIdentity.version == 324,
-        state.runtimeIdentity.revision == 79,
-        state.runtimeIdentity.buildId == 665201,
+        state.runtimeIdentity.version == 325,
+        state.runtimeIdentity.revision == 80,
+        state.runtimeIdentity.buildId == 325001,
         state.runtimeIdentity.platform == 64,
         state.runtimeIdentity.imageDigestPresent,
         state.status == NotFound,
@@ -2060,6 +2064,14 @@ module PgViewKitTests {
         STOCK_RUNTIME != CDC_RUNTIME,
         runtimeIdentityOK(STOCK_RUNTIME),
         runtimeIdentityOK(CDC_RUNTIME),
+        runtimeIdentityOK(QUALIFIED_RUNTIME),
+        runtimeIdentityOK(UNATTESTED_RUNTIME),
+        ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
+        STOCK_RUNTIME_WITH_OBSERVED_DIGEST
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        CDC_RUNTIME.in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        not(QUALIFIED_RUNTIME
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES)),
         not(pinnedCapabilityObservationOK(
           STOCK_RUNTIME,
           CdcVerified
@@ -2068,6 +2080,111 @@ module PgViewKitTests {
           CDC_RUNTIME,
           CdcVerified
         ),
+        pinnedCapabilityObservationOK(
+          QUALIFIED_RUNTIME,
+          CdcVerified
+        ),
+        pinnedCapabilityObservationOK(
+          UNATTESTED_RUNTIME,
+          CdcVerified
+        ),
+        safety,
+      }))
+
+  run verifiedProbeCannotBypassEmptyAlphaQualificationRegistryTest =
+    init
+      .then(check(and {
+        expectedRuntimeQualification(state)
+          == QualificationUnknownRuntime,
+        state.runtimeQualificationRegistry
+          == AlphaEmptyQualificationRegistry,
+        ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
+        safety,
+      }))
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        state.runtimeQualificationReason
+          == QualificationUnqualifiedRuntime,
+        expectedRuntimeQualification(state)
+          == QualificationUnqualifiedRuntime,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
+        safety,
+      }))
+
+  run knownBrokenRuntimeCannotBeQualifiedByVerifiedProbeTest =
+    init
+      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        state.observedRuntimeIdentity
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        state.runtimeQualificationReason
+          == QualificationKnownBroken,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
+        safety,
+      }))
+
+  run unattestedRuntimeIdentityFailsAsUnknownTest =
+    init
+      .then(bindRuntimeIdentity(UNATTESTED_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        not(state.observedRuntimeIdentity.imageDigestPresent),
+        state.runtimeQualificationReason
+          == QualificationUnknownRuntime,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
         safety,
       }))
 
@@ -2116,6 +2233,8 @@ module PgViewKitTests {
         )),
         state.programValidation
           == ValidationBlockedRuntimeIdentity,
+        state.runtimeQualificationReason
+          == QualificationIdentityMismatch,
         state.lastError == RuntimeIdentityMismatch,
         not(state.deploymentEnabled),
         safety,
@@ -2124,7 +2243,8 @@ module PgViewKitTests {
   run structuredExactSourceConnectorContractIsMandatoryTest =
     init
       .then(recordCompiledDeploymentContract(false, true))
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -2162,7 +2282,7 @@ module PgViewKitTests {
 
   run unknownNativeCdcCapabilityFailsClosedTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcUnknown))
       .then(recordConnectorStateStore(
         StoreReady,
@@ -2173,6 +2293,8 @@ module PgViewKitTests {
       .then(check(and {
         state.programValidation
           == ValidationBlockedCdcUnknown,
+        state.runtimeQualificationReason
+          == QualificationProbeFailed,
         state.lastError == NativeCdcUnknown,
         not(deploymentAdmitted(state)),
         not(connectorsCaughtUp),
@@ -2184,7 +2306,7 @@ module PgViewKitTests {
 
   run authenticatedCapabilityProbeFailureIsDistinctTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcAuthFailed))
       .then(recordConnectorStateStore(
         StoreReady,
@@ -2197,6 +2319,8 @@ module PgViewKitTests {
           == ValidationBlockedCdcAuthFailed,
         state.lastError == NativeCdcAuthFailed,
         state.nativeCdcCapability == CdcAuthFailed,
+        state.runtimeQualificationReason
+          == QualificationProbeFailed,
         not(deploymentAdmitted(state)),
         not(state.deployed),
         not(state.deploymentEnabled),
@@ -2222,6 +2346,8 @@ module PgViewKitTests {
         state.runtimeIdentity.imageDigest == 0,
         state.programValidation
           == ValidationBlockedCdcUnsupported,
+        state.runtimeQualificationReason
+          == QualificationProbeFailed,
         state.lastError == NativeCdcUnsupported,
         not(deploymentAdmitted(state)),
         not(state.deployed),
@@ -2232,7 +2358,8 @@ module PgViewKitTests {
 
   run strictPostgresPreflightFactsAreMandatoryTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordConnectorStateStore(
         StoreReady,
@@ -2324,7 +2451,8 @@ module PgViewKitTests {
 
   run preparedSchemaDoesNotBypassUnconditionalDdlTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordConnectorStateStore(
         StoreMissing,
@@ -2371,7 +2499,8 @@ module PgViewKitTests {
 
   run reviewedSetupAllowsConnectorOwnedProvisioningTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordConnectorStateStore(
         StoreMissing,
@@ -2411,8 +2540,8 @@ module PgViewKitTests {
         state.connectorStateStore == StoreSchemaPrepared,
         state.ledgerGeneration == 1,
         state.ledgerManifestIdentity == 1,
-        state.ledgerRuntimeIdentity == CDC_RUNTIME,
-        state.deployedRuntimeIdentity == CDC_RUNTIME,
+        state.ledgerRuntimeIdentity == QUALIFIED_RUNTIME,
+        state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
         admittedDeployment(state),
         safety,
       }))
@@ -2433,7 +2562,8 @@ module PgViewKitTests {
 
   run alphaGateRequiresExplicitAcceptanceTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -2468,7 +2598,7 @@ module PgViewKitTests {
         state.deployed,
         state.deploymentEnabled,
         admittedDeployment(state),
-        state.runtimeIdentity == CDC_RUNTIME,
+        state.runtimeIdentity == QUALIFIED_RUNTIME,
         state.programValidation == ValidationPassed,
         not(state.initialized),
       }))
@@ -2557,7 +2687,7 @@ module PgViewKitTests {
       .then(check(and {
         state.ledgerGeneration == 1,
         state.ledgerManifestIdentity == 1,
-        state.ledgerRuntimeIdentity == CDC_RUNTIME,
+        state.ledgerRuntimeIdentity == QUALIFIED_RUNTIME,
         not(state.deployed),
         state.status == NotFound,
         safety,
@@ -2619,7 +2749,7 @@ module PgViewKitTests {
         state.ledgerManifestIdentity == 2,
         state.deployedGeneration == 2,
         state.deployedManifestIdentity == 2,
-        state.deployedRuntimeIdentity == CDC_RUNTIME,
+        state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
         safety,
       }))
       .then(markFailed)
@@ -3115,10 +3245,33 @@ module PgViewKitTests {
         safety,
       }))
 
+  run disconnectingUpstreamOwnerCancelsSenderTest =
+    init
+      .then(bootstrapBothTables)
+      .then(subscribe(0, Lossy, HttpSse))
+      .then(openUpstreamSender(0, 0))
+      .then(check(and {
+        state.upstreamSenderActive,
+        state.upstreamSenderOwner == 0,
+        state.subscriberActive.get(0),
+        safety,
+      }))
+      .then(disconnectSubscriber(0))
+      .then(check(and {
+        not(state.upstreamSenderActive),
+        state.upstreamSenderOwner == -1,
+        not(state.upstreamTerminalEmitted),
+        not(state.upstreamCompletedByLimit),
+        not(state.subscriberActive.get(0)),
+        state.subscriberQueues.get(0).length() == 0,
+        safety,
+      }))
+
   run oneGlobalUpstreamSenderRejectsCompetitorAndEofRequiresResyncTest =
     init
       .then(bootstrapBothTables)
       .then(subscribe(0, Lossy, HttpSse))
+      .then(subscribe(1, Reliable, InternalService))
       .then(openUpstreamSender(0, 0))
       .then(rejectConcurrentUpstreamSender)
       .then(check(and {
@@ -3137,8 +3290,12 @@ module PgViewKitTests {
         not(state.upstreamTerminalLossless),
         not(state.upstreamCompletedByLimit),
         state.subscriberNeedsResync.get(0),
+        state.subscriberNeedsResync.get(1),
         state.subscriberEnding.get(0),
+        state.subscriberEnding.get(1),
         state.subscriberQueues.get(0).head().kind
+          == ResyncRequired,
+        state.subscriberQueues.get(1).head().kind
           == ResyncRequired,
         safety,
       }))
@@ -3456,4 +3613,165 @@ module PgViewKitTests {
         state.connectorCursor.get(ORDERS) == -1,
         safety,
       }))
+}
+
+// This module is a formal-test harness, not a production admission path. Its
+// initializer explicitly selects the hypothetical future qualification
+// registry, admits that exact fixture, deploys it, snapshots both connectors,
+// and commits one cross-table PostgreSQL transaction. Randomized steps then
+// explore lifecycle, independent connector delivery, query, and subscription
+// behavior from a genuinely deployed state. PgViewKit.step does not import or
+// invoke this initializer or step, so the alpha model remains fail closed.
+module PgViewKitQualifiedSimulation {
+  import PgViewKit.* from "pgviewkit"
+
+  action recordQualifiedSimulationPreflight =
+    recordSessionIdentity(FactVerified)
+      .then(recordPostgresObservedIdentity(
+        CUSTOMERS,
+        POSTGRES_IDENTITY_A
+      ))
+      .then(recordPostgresObservedIdentity(
+        ORDERS,
+        POSTGRES_IDENTITY_A
+      ))
+      .then(recordTableReplicationPreflight(
+        CUSTOMERS,
+        FactVerified,
+        FactVerified
+      ))
+      .then(recordTableReplicationPreflight(
+        ORDERS,
+        FactVerified,
+        FactVerified
+      ))
+      .then(installTruncateGuard(CUSTOMERS))
+      .then(installTruncateGuard(ORDERS))
+
+  action qualifiedSimulationInit = init
+    .then(selectFutureQualifiedRuntimeFixture)
+    .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
+    .then(recordNativeCdcCapability(CdcVerified))
+    .then(recordQualifiedSimulationPreflight)
+    .then(recordConnectorStateStore(
+      StoreReady,
+      DdlGranted
+    ))
+    .then(bindPostgresPreflightEvidence)
+    .then(acceptAlphaRelease)
+    .then(validateProgram)
+    .then(compileDeploy)
+    .then(finishProvisioning)
+    .then(finishInitialization)
+    .then(beginTableSnapshot(CUSTOMERS))
+    .then(finishTableSnapshot(CUSTOMERS))
+    .then(beginTableSnapshot(ORDERS))
+    .then(finishTableSnapshot(ORDERS))
+    .then(beginTransaction(0))
+    .then(stageChange(
+      0,
+      PutCustomer({ id: 0, country: 0 })
+    ))
+    .then(stageChange(
+      0,
+      PutOrder({
+        id: 0,
+        customerId: 0,
+        amount: 10,
+      })
+    ))
+    .then(commitTransaction(0))
+
+  // These invariants make the second randomized lane non-vacuous: every
+  // sampled state is downstream of exact qualification and deployment, and
+  // starts with a real committed transaction awaiting two independent CDC
+  // deliveries. The randomized transitions never delete that source data or
+  // expose the fixture registry to the production step relation.
+  val qualifiedFixtureAdmissionInvariant = and {
+    state.runtimeQualificationRegistry
+      == FutureQualifiedFixtureRegistry,
+    state.runtimeIdentity == QUALIFIED_RUNTIME,
+    state.observedRuntimeIdentity == QUALIFIED_RUNTIME,
+    state.validatedRuntimeIdentity == QUALIFIED_RUNTIME,
+    state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
+    state.runtimeQualificationReason
+      == QualificationQualified,
+    expectedRuntimeQualification(state)
+      == QualificationQualified,
+    runtimeQualificationAdmits(state),
+    state.programValidation == ValidationPassed,
+    admittedDeployment(state),
+  }
+
+  val qualifiedDataPlaneSeedInvariant = and {
+    state.initialized,
+    state.committedTxid == 1,
+    state.pg.customerPresent.get(0),
+    state.pg.orderPresent.get(0),
+    state.sourcePosition.get(CUSTOMERS) == 1,
+    state.sourcePosition.get(ORDERS) == 1,
+  }
+
+  val qualifiedConnectorAdvanced =
+    TABLES.exists(table =>
+      state.connectorCursor.get(table) == 1
+    )
+
+  val qualifiedDataPlaneConverged = and {
+    caughtUp,
+    state.committedTxid == 1,
+  }
+
+  val qualifiedLifecycleMoved =
+    state.status != Running
+
+  val qualifiedQueryServed =
+    CLIENTS.exists(client => state.queryOK.get(client))
+
+  val qualifiedSubscriptionOpened =
+    SUBSCRIBERS.exists(subscriber =>
+      state.subscriberActive.get(subscriber)
+        or state.subscriberCursor.get(subscriber) >= 0
+    )
+
+  action qualifiedSimulationStep = any {
+    applySomeTableBatch,
+    redeliverSomeTableBatch,
+    discardSomeReplay,
+    reportBackpressure,
+    pauseRuntime,
+    resumeRuntime,
+    rejectCommunityGracefulStop,
+    stopRuntime,
+    finishStopping,
+    acknowledgeStartResnapshot,
+    startRuntime,
+    startPaused,
+    markUnavailable,
+    markFailed,
+    recoverRuntime,
+    loseStatus,
+    resolveUnknown,
+    subscribeSomeClient,
+    openUpstreamSender(0, 0),
+    openUpstreamSender(0, 1),
+    openUpstreamSender(1, 0),
+    openUpstreamSender(1, 1),
+    rejectConcurrentUpstreamSender,
+    receiveUpstreamDataBatch,
+    completeUpstreamAtExplicitBatchLimit,
+    terminateUpstreamUnexpectedly(CleanEof),
+    terminateUpstreamUnexpectedly(RequestsTimeout),
+    terminateUpstreamUnexpectedly(TruncatedChunk),
+    terminateUpstreamUnexpectedly(SenderEviction),
+    acknowledgeSomeSubscriber,
+    signalSomeResync,
+    completeSomeResync,
+    heartbeatSomeSubscriber,
+    endSomeSubscription,
+    disconnectSomeSubscriber,
+    querySomeClient,
+    rejectSomeQuery,
+    rejectSomeDuplicateViewKeyAcrossBoundary,
+  }
 }

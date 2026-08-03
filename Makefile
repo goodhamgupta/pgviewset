@@ -1,6 +1,6 @@
 RELEASE_SOURCE_DATE_EPOCH := 1784937600
 
-.PHONY: format lint typecheck audit test test-anyio test-integration test-e2e test-e2e-stock test-e2e-verified test-e2e-overlay-build test-e2e-overlay spec spec-simulate spec-check release-build check
+.PHONY: format lint typecheck audit test test-anyio test-integration test-e2e test-e2e-stock test-e2e-verified test-e2e-overlay-build test-e2e-overlay spec spec-simulate spec-simulate-alpha spec-simulate-qualified spec-check release-build check
 
 format:
 	uv run ruff format .
@@ -70,12 +70,15 @@ spec-check: spec
 	quint test --verbosity=1 --main PgViewKitTests spec/generated/pgviewkit_tests.qnt
 	$(MAKE) spec-simulate
 
-spec-simulate:
+spec-simulate: spec-simulate-alpha spec-simulate-qualified
+
+spec-simulate-alpha: spec
 	quint run spec/generated/pgviewkit.qnt \
 		--main PgViewKit \
 		--verbosity=1 \
 		--invariants TypeOK transactionInvariant connectorInvariant viewInvariant \
-		runtimeAdmissionInvariant generationLedgerInvariant \
+		runtimeAdmissionInvariant alphaFailClosedQualificationInvariant \
+		generationLedgerInvariant \
 		planningInspectionInvariant sourceContractInvariant \
 		observerSafetyInvariant e2eDatabaseSafetyInvariant \
 		lifecycleInvariant controllerLifecycleInvariant \
@@ -87,6 +90,31 @@ spec-simulate:
 		--max-steps=20 \
 		--max-samples=10000 \
 		--seed=0x5eed
+
+spec-simulate-qualified: spec
+	quint run spec/generated/pgviewkit_tests.qnt \
+		--main PgViewKitQualifiedSimulation \
+		--init qualifiedSimulationInit \
+		--step qualifiedSimulationStep \
+		--verbosity=1 \
+		--invariants TypeOK transactionInvariant connectorInvariant viewInvariant \
+		runtimeAdmissionInvariant generationLedgerInvariant \
+		planningInspectionInvariant sourceContractInvariant \
+		observerSafetyInvariant e2eDatabaseSafetyInvariant \
+		lifecycleInvariant controllerLifecycleInvariant \
+		asyncArchitectureInvariant asyncServiceLifecycleInvariant \
+		fastApiAsyncInvariant \
+		vNextControlInvariant backendExecutableInvariant \
+		subscriptionReadInvariant subscriberInvariant \
+		upstreamSenderInvariant queryInvariant quiescentEquivalence \
+		qualifiedFixtureAdmissionInvariant \
+		qualifiedDataPlaneSeedInvariant \
+		--witnesses qualifiedConnectorAdvanced qualifiedDataPlaneConverged \
+		qualifiedLifecycleMoved qualifiedQueryServed \
+		qualifiedSubscriptionOpened \
+		--max-steps=20 \
+		--max-samples=10000 \
+		--seed=0xc0ffee
 
 release-build:
 	SOURCE_DATE_EPOCH=$(RELEASE_SOURCE_DATE_EPOCH) uv run --locked python -m scripts.repro_build

@@ -4,7 +4,7 @@ Status: executable design specification<br>
 Current release target: `0.4.0a1`<br>
 Async support status: implemented and validated for alpha conformance; this
 does not claim production readiness<br>
-Release maturity: alpha; paired test-conformance gate, production gate closed<br>
+Release maturity: alpha; no qualified native PostgreSQL CDC runtime; production gate closed<br>
 Normative package target: Python 3.11–3.13, SQLAlchemy 2.x, PostgreSQL, FastAPI, and a Feldera runtime backed by DBSP<br>
 Executable model target: Quint 0.32.0<br>
 Dataset fixture: Chinook 1.4.5
@@ -24,35 +24,44 @@ PgViewKit is a Python control and integration layer around a DBSP-backed
 runtime, not a reimplementation of DBSP in Python and not an unrestricted
 SQLAlchemy-to-Rust compiler.
 
-The first release is explicitly **alpha**. It is useful only when deployment is
-gated on observed runtime facts rather than package-name or version guesses.
-Native PostgreSQL CDC capability MUST be `VERIFIED`; `UNKNOWN`,
-`AUTH_FAILED`, and `UNSUPPORTED` fail closed. `AUTH_FAILED` is distinct from
-`UNKNOWN`: bad or insufficient backend credentials are conclusive
-authentication evidence and MUST NOT be reported as an inconclusive capability
-probe. A stock runtime whose pipeline-manager classifier cannot generate a
-native PostgreSQL-CDC input endpoint is a clean validation failure, not a
-degraded polling implementation.
+The first release is explicitly **alpha**. It is a useful contract, control,
+validation, and conformance package even though managed native PostgreSQL CDC
+is unavailable. Deployment is gated on observed runtime facts rather than
+package-name or version guesses. A native-CDC probe MUST be `VERIFIED`, the
+exact runtime identity MUST be present in the source-controlled qualification
+registry, and the digest MUST NOT be registered as known broken. `UNKNOWN`,
+`AUTH_FAILED`, `UNSUPPORTED`, `KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`,
+`UNKNOWN_RUNTIME`, `PROBE_FAILED`, and `IDENTITY_MISMATCH` all fail closed.
+`AUTH_FAILED` is distinct from `UNKNOWN`: bad or insufficient backend
+credentials are conclusive authentication evidence and MUST NOT be reported as
+an inconclusive capability probe. A stock runtime whose pipeline-manager
+classifier cannot generate a native PostgreSQL-CDC input endpoint is a clean
+validation failure, not a degraded polling implementation.
 
-`VERIFIED` has one narrow meaning: Feldera's non-mutating
+Probe-level `VERIFIED` has one narrow meaning: Feldera's non-mutating
 `validate_program` endpoint generated the `postgres_cdc_input` endpoint for the
 probe SQL. It does not prove full Rust compilation, pipeline creation/start,
-PostgreSQL connectivity, snapshot completion, or recovery.
+PostgreSQL connectivity, snapshot completion, recovery, or deployment
+qualification. The `0.4.0a1` qualification registry is empty.
 
-The alpha conformance architecture has two mandatory lanes. The exact official
-Feldera `0.324.0` runtime MUST fail the native-CDC probe cleanly without
-mutation. A distinctly identified, fully attested, test-only `linux/arm64`
-overlay MAY apply exactly one semantic Feldera source patch: the one-line
+The diagnostic conformance architecture has two complementary non-release
+lanes. A passing stock-negative diagnostic requires the exact official Feldera
+`0.324.0` runtime to fail the native-CDC probe cleanly without mutation. A
+distinctly identified, fully attested, test-only `linux/arm64` overlay MAY
+apply exactly one semantic Feldera source patch: the one-line
 missing-`PostgresCdcInput` classifier hunk extracted from unmerged upstream
 [PR #6652](https://github.com/feldera/feldera/pull/6652), commit
 [`19b8d33d8b9fc15049a4b78405e2877dc06cd235`](https://github.com/feldera/feldera/commit/19b8d33d8b9fc15049a4b78405e2877dc06cd235)—and
-MUST pass the complete 11-table, 198-row positive micro-Chinook differential
+is expected to exercise the complete 11-table, 198-row micro-Chinook differential
 suite and all 12 DBSP tutorial programs as six isolated evidence shards. Recursive
 tutorial programs remain isolated compiler/runtime conformance and do not enter
 managed-controller support. This diagnostic
-overlay is not an upstream release or a production runtime. The PR-head commit
+overlay is not an upstream release or a production runtime, and its immutable
+digest is registered as known broken after the tutorial 09 progress stall. The PR-head commit
 changes eight files; every other hunk, including its durability and shutdown
-changes, MUST be excluded. Passing both lanes does not open the production gate.
+changes, MUST be excluded. Neither diagnostic lane gates publication of the
+fail-closed alpha package, and passing both lanes does not open the production
+gate.
 
 The package earns its keep by making five difficult boundaries coherent:
 
@@ -91,6 +100,7 @@ flowchart LR
     Plan --> Report["secret-free preparation report<br/>contracts + safe fingerprints + setup SQL"]
     Identity["runtime identity<br/>version + revision + build ID + platform<br/>optional image digest"] --> Validate
     Capability["validate_program endpoint-generation probe<br/>VERIFIED / AUTH_FAILED / UNSUPPORTED / UNKNOWN"] --> Validate
+    Qualification["exact runtime qualification<br/>qualified / known broken / unqualified / unknown"] --> Validate
     Preflight["strict PostgreSQL preflight<br/>session / replica / publication / DDL"] --> Validate
     StoreSetup["reviewed one-time state-store schema setup<br/>exact connector login"] --> PG
     StoreSetup --> Preflight
@@ -127,8 +137,9 @@ The authoritative control and data path is:
    deploying, locking, starting, writing PostgreSQL, or executing DDL; setup
    plans are output-only until an operator separately approves and executes
    them;
-5. only an alpha-accepted, `VERIFIED` validation with keyed-identity-bound preflight
-   evidence, matching session
+5. only an alpha-accepted, probe-level `VERIFIED` validation whose exact runtime
+   identity is separately qualified and not known broken, with keyed-identity-bound
+   preflight evidence and matching session
    identity, `REPLICA IDENTITY FULL`, dedicated publications, and unconditional
    connector state-store DDL authority can enable deployment;
 6. `DeploymentInspector` MAY produce point-in-time `APPLY`, `NOOP`, `BLOCKED`,
@@ -373,7 +384,7 @@ Preparation reports use only these stable blocker codes:
 | `SOURCE_CONTRACT_FAILED` | A structured secret-free source contract could not be compiled. |
 | `PREFLIGHT_FAILED` | At least one strict PostgreSQL preflight failed or could not be queried. |
 | `RUNTIME_AUTH_FAILED` | Runtime capability observation could not authenticate. |
-| `RUNTIME_CAPABILITY_UNVERIFIED` | Native PostgreSQL CDC is not exactly `VERIFIED`. |
+| `RUNTIME_CAPABILITY_UNVERIFIED` | Native PostgreSQL CDC probe, exact-runtime qualification, or known-broken check rejects admission. |
 | `RUNTIME_IDENTITY_MISMATCH` | A required observed field differs, or a supplied expected digest does not exactly match the observed digest. |
 | `SDK_VERSION_MISMATCH` | The backend's installed SDK identity differs from the requested identity. |
 
@@ -397,6 +408,7 @@ An inspection disposition has this normative meaning:
 Stable inspection reasons are `APPLY_ABSENT`, `EXACT_DEPLOYMENT`,
 `LEDGER_UNAVAILABLE`, `RUNTIME_AUTH_FAILED`,
 `RUNTIME_CAPABILITY_UNKNOWN`, `RUNTIME_CAPABILITY_UNSUPPORTED`,
+`RUNTIME_KNOWN_BROKEN`, `RUNTIME_UNQUALIFIED`,
 `RUNTIME_IDENTITY_MISMATCH`, `SCHEMA_INSPECTION_FAILED`, `SCHEMA_DRIFT`,
 `PREFLIGHT_FAILED`, `PREFLIGHT_DRIFT`, `BACKEND_UNAVAILABLE`,
 `BACKEND_UNTRACKED`, `BACKEND_MISSING`, `BACKEND_PROGRAM_DRIFT`,
@@ -559,7 +571,8 @@ uses these independent values:
 
 | Field | Values | Rule |
 | --- | --- | --- |
-| Native CDC `validate_program` endpoint-generation capability | `VERIFIED`, `AUTH_FAILED`, `UNSUPPORTED`, `UNKNOWN` | Only `VERIFIED` is admissible. It proves only endpoint generation for the probe, never full compile/start/connectivity. Authentication failure is conclusive and distinct from inconclusive `UNKNOWN`. |
+| Native CDC `validate_program` endpoint-generation capability | `VERIFIED`, `AUTH_FAILED`, `UNSUPPORTED`, `UNKNOWN` | `VERIFIED` is necessary but not sufficient. It proves only endpoint generation for the probe, never full compile/start/connectivity or runtime qualification. Authentication failure is conclusive and distinct from inconclusive `UNKNOWN`. |
+| Exact runtime qualification | qualified or `KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, `IDENTITY_MISMATCH` | Managed deployment requires a qualified exact identity, a successful live probe, and no known-broken registration. Every named rejection fails before mutation. The alpha qualified set is empty and has no public force override. |
 | Runtime identity | required `version`, `revision`, `build_id`, and `platform`; optional expected `image_digest` | All required fields must be non-empty and match the deployment manifest. Compare a digest only when the manifest supplies an expected digest; then it MUST exactly equal the observed digest. An omitted expectation accepts an otherwise-matching observation whether or not that observation contains a digest. Stock and patched executables MUST have different build IDs even when their upstream version/revision/platform match. |
 | Validation session identity | `VERIFIED`, `FAILED`, `UNKNOWN` | The actual PostgreSQL role and database must exactly match the connector URI. |
 | Observed PostgreSQL identity | positive `system_identifier`, `timeline_id`, database OID, source-table OID, and publication OID | All five are mandatory, bound into preflight/manifest fingerprints, and re-observed under every exclusive control/destructive fence. The connector role must be permitted to execute both control identity functions. |
@@ -596,11 +609,11 @@ that classifier hunk; every durability, shutdown, and other hunk is excluded.
 At provenance-lock time the PR is open, unmerged, and has red CI; it is hunk
 provenance, not upstream approval.
 
-The mandatory stock-negative lane resolves image-index digest
+The stock-negative diagnostic lane resolves image-index digest
 `sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48`
 to `linux/arm64` manifest
 `sha256:6832945b559795936d3051dd610618f2d0b716117ad3bb95cecf2028479e7ae5`.
-Its build ID is `feldera-official-0.324.0-arm64`. The mandatory positive lane
+Its build ID is `feldera-official-0.324.0-arm64`. The diagnostic overlay lane
 uses the same exact upstream version, revision, base manifest, source, and
 toolchain, applies only the one-line classifier hunk from PR #6652, and uses build ID
 `pgviewkit-test-postgres-cdc-classifier-v1`. Its final image digest MUST be
@@ -614,7 +627,7 @@ the disposable stack is
 Hosted construction is a separate main-only native-ARM64 workflow. It verifies
 the local image before authenticating, publishes only
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and emits the immutable manifest
-reference. The positive gate MUST accept only
+reference. The diagnostic workflow MUST accept only
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test@sha256:<64 lowercase hex>`, resolve
 it once, pull it with Podman, and supply that exact reference to six parallel
 shards: `chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and
@@ -626,7 +639,7 @@ parameter cases; and tutorial 12. No positive shard may rebuild the overlay,
 select a mutable tag, add a testcase, or omit one of those exact cases.
 
 Each shard MUST produce exactly three files named
-`verified-positive-<shard>.xml`,
+`verified-positive-<shard>.xml` (a legacy internal filename),
 `pgviewkit-feldera-overlay-<shard>.cdx.json`, and
 `pgviewkit-feldera-overlay-<shard>.attestation.json`. Aggregation MUST require
 the exact 18 non-empty regular files with no symlinks or additional entries.
@@ -636,7 +649,20 @@ command names that shard, the JUnit and SBOM hashes match, and the attestation
 subject and manifest/platform/label/config/runtime-binary/image observations
 are identical across all six shards. Any missing, unexpected, duplicate,
 failed, errored, skipped, malformed, or identity-mismatched evidence, or any
-non-successful matrix job, MUST fail the complete gate closed.
+non-successful matrix job, MUST fail the complete diagnostic set closed.
+
+The qualification registry shipped in source and in the wheel remains empty.
+For the exact provenance-checked overlay only, the E2E harness MAY use a
+module-scoped, pytest-private policy fixture that temporarily adds the complete
+runtime identity to the in-process private qualification set and removes only
+that identity's already-registered digest from the in-process private
+known-broken set. The fixture MUST first prove that the selected profile is the
+explicit diagnostic overlay and that its digest is registered as known broken;
+it MUST restore both original sets at module teardown. The real
+`FelderaBackend` MUST then execute and classify the live probe—no subclass or
+synthetic report may forge `VERIFIED` or deployment eligibility. This fixture
+is test code excluded from the wheel and cannot alter source-controlled release
+admission. Evidence produced through it is diagnostic only.
 
 Parallel fresh-stack sharding is only a performance and diagnostic change. It
 MUST NOT waive tutorial 09 or tutorial 11 after a failed combined run. In that
@@ -646,7 +672,22 @@ observed run, tutorial 09 committed a fifth 500-row batch, but
 Tutorial 11 also failed to converge. The observation establishes a liveness
 failure, but not whether its root cause is the connector, runtime scheduling,
 or state retained from a preceding workload. Only a passed isolated shard with
-the exact evidence above can satisfy either obligation.
+the exact evidence above can satisfy its diagnostic obligation; neither shard
+can qualify managed deployment or gate an alpha package that has no qualified
+runtime.
+
+The first six-shard run at commit `84127d0` passed every exact case and the
+18-file assembly in 17 minutes 12 seconds. Tutorials 09 and 11 both converged in
+their fresh stacks. This establishes that neither failure is deterministic in
+isolation; it does not identify the prior combined-workload root cause or make
+the overlay deployment-eligible.
+
+The maintained stock-profile case
+`tests/e2e/test_dbsp_tutorial.py::test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows`
+feeds tutorial 11 directly into stock Feldera and requires the exact oracle—10
+rows after four edges and 25 after the fifth—with no row/value diff. This
+validates that recursive fixture independently of CDC. It does not satisfy the
+general managed-recursion requirements in section 5.1.
 
 The overlay build/run MUST emit and retain provenance containing the upstream
 version/revision, base index and resolved platform-manifest digests, broad
@@ -694,9 +735,10 @@ An official, supported release containing the classifier fix retires the
 overlay and MUST be tested as a new, unmodified runtime identity. It must also
 pass the same transaction-fenced liveness, recursion, recovery, and differential
 gates; the current tutorial 09 symptom is not explained away by classifier
-admission. Until those mandatory isolated shards pass, publication of the next
-package artifact set remains blocked. Production native CDC remains separately
-blocked until an official unmodified runtime satisfies the complete gate.
+admission. The isolated shards are diagnostic, not an alpha-package gate.
+Production native CDC remains blocked until an official unmodified runtime
+satisfies the complete qualification gate. Requiring that candidate to pass the
+case does not assert which subsystem caused the current failure.
 Failure of the one-patch experiment does not authorize a growing private fork;
 another ingestion path is a new architecture decision.
 
@@ -758,6 +800,8 @@ and validated_generation == configured_generation
 and validated_manifest_identity == configured_manifest_identity
 and deployment_identities_authenticated
 and native_cdc_capability == VERIFIED
+and exact_runtime_qualification == QUALIFIED
+and runtime_digest not in known_broken_runtime_digests
 and session_identity == VERIFIED
 and every_source_replica_identity == FULL
 and every_source_publication == DEDICATED_INSERT_UPDATE_DELETE
@@ -1158,8 +1202,9 @@ underlying open-source runtime contract does not provide.
 ### 4.8 Implemented async architecture for `0.4.0a1`
 
 This alpha release adds a mode-pure async control plane. The implementation is
-validated by the unit, real-PostgreSQL, FastAPI, cancellation, Quint, and
-Podman E2E gates described below. This is alpha conformance evidence, not a
+validated by the unit, real-PostgreSQL, FastAPI, cancellation, Quint, package,
+and fail-closed admission gates described below. The Podman overlay E2E is a
+separate non-release diagnostic. This is alpha conformance evidence, not a
 claim of production readiness. This design does not add Kafka, Debezium,
 polling, or any other CDC path. Native PostgreSQL logical replication through
 Feldera `postgres_cdc_input` and DBSP remains the only data plane.
@@ -1205,12 +1250,13 @@ synchronous island. Each bounded runner has finite capacity, retains its token
 until the dispatched call actually returns, and rejects awaitable results. The
 service owns a unary runner independently from controller execution.
 
-The high-level SQLAlchemy orchestration surface is asyncio-only because its
-`AsyncEngine`/driver bridge is asyncio-bound; it does not claim public Trio
-support. The service's AnyIO-native lifecycle and worker primitives are tested
-under asyncio and Trio where they do not cross into SQLAlchemy orchestration.
-This portability of the service layer MUST NOT be advertised as end-to-end
-Trio compatibility.
+The high-level async SQLAlchemy orchestration surface is asyncio-only because
+its `AsyncEngine`/driver bridge is asyncio-bound. The separate synchronous
+facade remains supported and does not require an `AsyncExecutionPool`. PgViewKit
+does not claim public Trio support for the async surface. The service's
+AnyIO-native lifecycle and worker primitives are tested under asyncio and Trio
+where they do not cross into SQLAlchemy orchestration. This portability of the
+service layer MUST NOT be advertised as end-to-end Trio compatibility.
 Subscription construction, blocking `next()`, and iterator close all use the
 service's separately bounded resource-owning subscription runner, so a silent
 constructor or listener cannot consume unary or controller-mutation capacity.
@@ -1474,9 +1520,11 @@ admission, but their planning-time values remain covered by the complete
 manifest/report hash.
 
 A package version or SDK method existing is not evidence that the runtime build
-has the required connector feature. Inconclusive evidence is `UNKNOWN`, never
-optimistically `VERIFIED`; an authentication rejection is `AUTH_FAILED`, never
-collapsed into `UNKNOWN`.
+has the required connector feature. Inconclusive probe evidence is `UNKNOWN`,
+never optimistically `VERIFIED`; an authentication rejection is `AUTH_FAILED`,
+never collapsed into `UNKNOWN`. Even a verified probe is rejected unless the
+exact identity is source-control qualified and absent from the known-broken
+registry.
 
 ### 6.1 Canonical URI and pinned physical state identity
 
@@ -2310,9 +2358,9 @@ The executable model checks these named invariants:
    version/revision/build-ID/platform are bound before validation; completed
    validation matches runtime/schema/generation and manifest; every native
    connector has successful evidence bound into that manifest and was
-   revalidated before ledger admission; enabled deployment implies CDC
-   `VERIFIED` for the distinctly identified overlay rather than the official
-   stock build, exact session identity, matching positive
+   revalidated before ledger admission; enabled deployment implies probe-level
+   CDC `VERIFIED`, exact-runtime `QUALIFIED`, no known-broken registration,
+   exact session identity, and matching positive
    system/timeline/database/table/publication identity for every source, every
    table's replica/explicit-publication contract (including zero schema
    publication memberships), unconditional
@@ -2376,9 +2424,10 @@ The executable model checks these named invariants:
    are always lossy while reliable mode remains available internally. It also
    preserves the one-active-upstream-sender and terminal-resynchronization
    refinement checked independently below.
-16. `upstreamSenderInvariant`: one global sender has one owner; unexpected
-   clean EOF, requests timeout, truncated chunk, or sender eviction is terminal
-   `ResyncRequired` and non-lossless, while normal
+16. `upstreamSenderInvariant`: one global sender has one owner; owner
+   disconnect or runtime stop cancels it, while unexpected clean EOF, requests
+   timeout, truncated chunk, or sender eviction fans terminal non-lossless
+   `ResyncRequired` to every active subscriber. Normal
    completion requires the explicit one-batch model limit and emits no terminal
    resynchronization.
 17. `queryInvariant`: a successful query bound to the current cursor vector
@@ -2517,8 +2566,8 @@ Generation two is a real program change and adds:
 | --- | --- | --- |
 | `album_track_summary` | `Album`, `Track` | one left-joined row per album with `album_id`, `album_title`, `track_count`, and `total_milliseconds`, retaining zero-track albums |
 
-The positive live Feldera E2E conformance test is restricted to the exact,
-attested one-patch overlay. The retained passing run checks:
+The positive live Feldera E2E diagnostic is restricted to the exact, attested
+one-patch overlay. The retained passing run checks:
 
 1. all eleven secret-free source contracts and all 198 baseline rows;
 2. initial convergence of all ten materialized views;
@@ -2623,7 +2672,7 @@ The database reset safety contract is normative:
 
 The verified Compose database provisions its local sentinel during first
 initialization; external targets require independent provisioning. The
-protected gate uses six self-contained `ubuntu-24.04-arm` Podman shards in a
+protected diagnostic workflow uses six self-contained `ubuntu-24.04-arm` Podman shards in a
 non-cancelling matrix with parallelism capped at six; it does not consume remote
 connection, sentinel, or acknowledgement secrets. Every shard starts a fresh
 Compose stack and volumes, then generates and immediately verifies complete
@@ -2659,18 +2708,19 @@ the auxiliary config digest is
 and the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
 `verify --require-passed` succeeded and the predicate explicitly records
-`production_eligible=false`. This historical one-shard result does not qualify
-the 0.4 six-shard, 18-file GHCR gate.
+`production_eligible=false`. This historical one-shard result does not satisfy
+the 0.4 six-shard, 18-file GHCR diagnostic evidence set.
 
-Alpha conformance requires the official negative and overlay positive lanes
-together. Passing them proves that PgViewKit rejects the exact unmodified image
-without mutation and that the exact diagnostic build can compile, deploy,
-snapshot, process the declared mutations, preserve state across
+The paired official-negative and overlay-positive diagnostics are optional
+runtime-investigation evidence, not alpha package conformance or publication
+gates. When both pass, they show that PgViewKit rejects the exact unmodified
+image without mutation and that the exact diagnostic build can compile,
+deploy, snapshot, process the declared mutations, preserve state across
 pause/write/resume, converge to the ten generation-one PostgreSQL oracles,
 reject boolean-only restart, perform the full token-bound transition, converge
 to all eleven generation-two oracles, fence the old read surface, and
-decommission with released physical ownership plus a permanent tombstone. It
-does not prove checkpointed
+decommission with released physical ownership plus a permanent tombstone. They
+do not prove checkpointed
 stop/restart, upstream support, production security or operations, another
 platform, arbitrary SQL/datasets, a true connector-cursor quiescence barrier,
 cross-table atomic visibility, exactly-once recovery, long-running reliability,
@@ -2712,7 +2762,8 @@ The package test pyramid is:
 - plan/inspection/validation side-effect tests proving PostgreSQL, engine,
   connector queues, lifecycle state, ledger, backend, and privileges are
   unchanged, plus a stale-inspection race proving apply revalidates under lock;
-- the mandatory attested-overlay live PostgreSQL/Feldera E2E described above:
+- the diagnostic attested-overlay live PostgreSQL/Feldera E2E described above,
+  which is neither necessary nor sufficient for alpha package publication:
   all eleven sources, ten generation-one and eleven generation-two views over
   198 baseline rows, dimension/fact/playlist insert, group-moving update,
   deterministic 32 KiB unchanged-TOAST preservation under
@@ -2839,9 +2890,10 @@ retaining the hard behaviors:
   rejection of a duplicate `ViewKey` split across the page boundary;
 - internal reliable backpressure, explicit lossy overflow, and invariantly
   best-effort HTTP SSE/WebSocket surfaces;
-- one global upstream sender, competing-sender rejection, normal explicit-limit
-  completion, and terminal non-lossless resynchronization after clean unexpected
-  EOF, requests timeout, truncated chunk, or eviction;
+- one global upstream sender, owner-disconnect/runtime-stop cleanup,
+  competing-sender rejection, normal explicit-limit completion, and terminal
+  non-lossless resynchronization to every active subscriber after clean
+  unexpected EOF, requests timeout, truncated chunk, or eviction;
 - all data/overflow/resync/heartbeat/end stream kinds;
 - explicit rejection of a v1 PostgreSQL output sink.
 - mode-pure synchronous/async API admission; native awaited PostgreSQL work
@@ -3189,6 +3241,7 @@ module PgViewKit {
     | NativeCdcUnknown
     | NativeCdcAuthFailed
     | NativeCdcUnsupported
+    | RuntimeCapabilityMissing
     | RuntimeIdentityMismatch
     | PostgresPhysicalIdentityMismatch
     | SessionIdentityMismatch
@@ -3223,6 +3276,25 @@ module PgViewKit {
     | CdcAuthFailed
     | CdcUnsupported
     | CdcUnknown
+
+  // Endpoint-generation is only a probe. Deployment admission additionally
+  // requires an exact runtime identity in the active qualification registry.
+  // These variants mirror the stable structured reason codes exposed by the
+  // concrete package; QualificationQualified is the sole admitting result.
+  type RuntimeQualificationReason =
+    | QualificationQualified
+    | QualificationKnownBroken
+    | QualificationUnqualifiedRuntime
+    | QualificationUnknownRuntime
+    | QualificationProbeFailed
+    | QualificationIdentityMismatch
+
+  // The alpha registry is deliberately empty. The second variant exists only
+  // so the finite model can continue checking post-qualification lifecycle
+  // behavior against one hypothetical future official runtime.
+  type RuntimeQualificationRegistry =
+    | AlphaEmptyQualificationRegistry
+    | FutureQualifiedFixtureRegistry
 
   type PreflightFact =
     | FactVerified
@@ -3306,6 +3378,7 @@ module PgViewKit {
     | ValidationBlockedCdcUnknown
     | ValidationBlockedCdcAuthFailed
     | ValidationBlockedCdcUnsupported
+    | ValidationBlockedRuntimeQualification
     | ValidationBlockedRuntimeIdentity
     | ValidationBlockedPostgresPhysicalIdentity
     | ValidationBlockedDeploymentContract
@@ -3375,9 +3448,11 @@ module PgViewKit {
 
   // 79 interns the shared 79b56b76... upstream revision; 64 interns
   // linux/arm64. Build IDs 324000 and 665201 distinguish the official stock
-  // executable from the PR-6652 test overlay. The extra stock observation
-  // models a control plane that reports a digest when the manifest did not
-  // require one.
+  // executable from the PR-6652 diagnostic overlay. The future identity is a
+  // formal fixture only: it lets the model check lifecycle behavior after an
+  // official runtime eventually qualifies without claiming that one exists
+  // in the alpha registry. The extra stock observation models a control plane
+  // that reports a digest when the manifest did not require one.
   pure val STOCK_RUNTIME: RuntimeIdentity = {
     version: 324,
     revision: 79,
@@ -3394,6 +3469,24 @@ module PgViewKit {
     platform: 64,
     imageDigestPresent: true,
     imageDigest: 324001,
+  }
+
+  pure val QUALIFIED_RUNTIME: RuntimeIdentity = {
+    version: 325,
+    revision: 80,
+    buildId: 325001,
+    platform: 64,
+    imageDigestPresent: true,
+    imageDigest: 325001,
+  }
+
+  pure val UNATTESTED_RUNTIME: RuntimeIdentity = {
+    version: 326,
+    revision: 81,
+    buildId: 326001,
+    platform: 64,
+    imageDigestPresent: false,
+    imageDigest: 0,
   }
 
   pure val CDC_RUNTIME_WRONG_DIGEST_EXPECTATION: RuntimeIdentity = {
@@ -3419,8 +3512,23 @@ module PgViewKit {
       STOCK_RUNTIME,
       STOCK_RUNTIME_WITH_OBSERVED_DIGEST,
       CDC_RUNTIME,
-      CDC_RUNTIME_WRONG_DIGEST_EXPECTATION
+      CDC_RUNTIME_WRONG_DIGEST_EXPECTATION,
+      QUALIFIED_RUNTIME,
+      UNATTESTED_RUNTIME
     )
+
+  // No runtime identity is qualified for native CDC in 0.4.0a1. Stock 0.324.0
+  // and the classifier-only PR-6652 overlay are explicitly known broken. The
+  // non-empty fixture registry is unreachable until a test-only policy action
+  // selects it; production alpha has no corresponding transition.
+  pure val ALPHA_QUALIFIED_RUNTIME_IDENTITIES:
+    Set[RuntimeIdentity] = Set()
+
+  pure val FUTURE_QUALIFIED_RUNTIME_IDENTITIES =
+    Set(QUALIFIED_RUNTIME)
+
+  pure val KNOWN_BROKEN_RUNTIME_IDENTITIES =
+    Set(STOCK_RUNTIME_WITH_OBSERVED_DIGEST, CDC_RUNTIME)
 
   pure val POSTGRES_IDENTITY_A: PostgresObservedIdentity = {
     systemIdentifier: 1,
@@ -3851,6 +3959,8 @@ module PgViewKit {
     runtimeIdentity: RuntimeIdentity,
     observedRuntimeIdentity: RuntimeIdentity,
     nativeCdcCapability: NativeCdcCapability,
+    runtimeQualificationRegistry: RuntimeQualificationRegistry,
+    runtimeQualificationReason: RuntimeQualificationReason,
     connectorStateStore: ConnectorStateStore,
     connectorDdlPrivilege: DdlPrivilege,
     preflightEvidenceBound: bool,
@@ -4108,6 +4218,9 @@ module PgViewKit {
     runtimeIdentity: STOCK_RUNTIME,
     observedRuntimeIdentity: STOCK_RUNTIME,
     nativeCdcCapability: CdcUnknown,
+    runtimeQualificationRegistry:
+      AlphaEmptyQualificationRegistry,
+    runtimeQualificationReason: QualificationUnknownRuntime,
     connectorStateStore: StoreUnknown,
     connectorDdlPrivilege: DdlUnknown,
     preflightEvidenceBound: false,
@@ -4362,12 +4475,75 @@ module PgViewKit {
       },
   }
 
-  // The pinned official executable is the mandatory negative target. Only the
-  // distinctly identified one-patch overlay may produce a verified positive
-  // observation in this finite alpha-conformance model.
+  // Probe consistency is intentionally weaker than deployment qualification.
+  // The diagnostic overlay and the hypothetical future runtime may both
+  // compile the endpoint-generation probe; only the latter can appear in a
+  // non-empty future qualification fixture.
   pure def pinnedCapabilityObservationOK(identity, capability) =
     (capability == CdcVerified)
-      .implies(identity == CDC_RUNTIME)
+      .implies(identity.in(Set(
+        CDC_RUNTIME,
+        QUALIFIED_RUNTIME,
+        UNATTESTED_RUNTIME
+      )))
+
+  pure def runtimeInActiveQualificationRegistry(s, identity) =
+    match s.runtimeQualificationRegistry {
+      | AlphaEmptyQualificationRegistry =>
+          identity.in(ALPHA_QUALIFIED_RUNTIME_IDENTITIES)
+      | FutureQualifiedFixtureRegistry =>
+          identity.in(FUTURE_QUALIFIED_RUNTIME_IDENTITIES)
+    }
+
+  // Qualification is computed independently from probe compilation. The
+  // expected manifest may omit its digest, but qualification still looks up
+  // the complete observed identity (including its digest) in the exact
+  // registry. Known-broken identity always wins over registry membership, so
+  // a bad digest can never be accidentally admitted by adding it to a
+  // registry.
+  pure def expectedRuntimeQualification(s) =
+    if (not(s.runtimeIdentityBound))
+      QualificationUnknownRuntime
+    else if (not(runtimeIdentityMatchesExpected(
+      s.runtimeIdentity,
+      s.observedRuntimeIdentity
+    )))
+      QualificationIdentityMismatch
+    else if (
+      s.observedRuntimeIdentity
+        .in(KNOWN_BROKEN_RUNTIME_IDENTITIES)
+    )
+      QualificationKnownBroken
+    else if (s.nativeCdcCapability != CdcVerified)
+      QualificationProbeFailed
+    else if (not(s.observedRuntimeIdentity.imageDigestPresent))
+      QualificationUnknownRuntime
+    else if (
+      runtimeInActiveQualificationRegistry(
+        s,
+        s.observedRuntimeIdentity
+      )
+    )
+      QualificationQualified
+    else
+      QualificationUnqualifiedRuntime
+
+  pure def runtimeQualificationAdmits(s) = and {
+    expectedRuntimeQualification(s)
+      == QualificationQualified,
+    runtimeInActiveQualificationRegistry(
+      s,
+      s.observedRuntimeIdentity
+    ),
+    not(
+      s.observedRuntimeIdentity
+        .in(KNOWN_BROKEN_RUNTIME_IDENTITIES)
+    ),
+    runtimeIdentityMatchesExpected(
+      s.runtimeIdentity,
+      s.observedRuntimeIdentity
+    ),
+  }
 
   pure def deploymentEnvironmentOverridesAbsent(s) = and {
     not(s.runtimeVersionOverridePresent),
@@ -4831,6 +5007,7 @@ module PgViewKit {
       s.nativeCdcCapability
     ),
     s.nativeCdcCapability == CdcVerified,
+    runtimeQualificationAdmits(s),
     strictPostgresPreflightAdmissible(s),
     stateStoreAdmissible(s),
   }
@@ -4861,10 +5038,8 @@ module PgViewKit {
     else if (not(s.runtimeIdentityBound))
       ValidationBlockedCdcUnknown
     else if (
-      not(runtimeIdentityMatchesExpected(
-        s.runtimeIdentity,
-        s.observedRuntimeIdentity
-      ))
+      expectedRuntimeQualification(s)
+        == QualificationIdentityMismatch
     )
       ValidationBlockedRuntimeIdentity
     else if (s.nativeCdcCapability == CdcUnknown)
@@ -4873,6 +5048,11 @@ module PgViewKit {
       ValidationBlockedCdcAuthFailed
     else if (s.nativeCdcCapability == CdcUnsupported)
       ValidationBlockedCdcUnsupported
+    else if (
+      expectedRuntimeQualification(s)
+        != QualificationQualified
+    )
+      ValidationBlockedRuntimeQualification
     else if (s.sessionIdentity != FactVerified)
       ValidationBlockedSessionIdentity
     else if (not(postgresObservedIdentityMatchesManifest(s)))
@@ -4923,10 +5103,8 @@ module PgViewKit {
     else if (not(s.runtimeIdentityBound))
       NativeCdcUnknown
     else if (
-      not(runtimeIdentityMatchesExpected(
-        s.runtimeIdentity,
-        s.observedRuntimeIdentity
-      ))
+      expectedRuntimeQualification(s)
+        == QualificationIdentityMismatch
     )
       RuntimeIdentityMismatch
     else if (s.nativeCdcCapability == CdcUnknown)
@@ -4935,6 +5113,11 @@ module PgViewKit {
       NativeCdcAuthFailed
     else if (s.nativeCdcCapability == CdcUnsupported)
       NativeCdcUnsupported
+    else if (
+      expectedRuntimeQualification(s)
+        != QualificationQualified
+    )
+      RuntimeCapabilityMissing
     else if (s.sessionIdentity != FactVerified)
       SessionIdentityMismatch
     else if (not(postgresObservedIdentityMatchesManifest(s)))
@@ -4972,6 +5155,7 @@ module PgViewKit {
 
   pure def deploymentAdmitted(s) = and {
     s.programValidation == ValidationPassed,
+    s.runtimeQualificationReason == QualificationQualified,
     validationCanPass(s),
     s.validatedRuntimeIdentity == s.runtimeIdentity,
     s.validatedSchemaVersion == s.sourceSchemaVersion,
@@ -5092,6 +5276,7 @@ module PgViewKit {
             s.observedRuntimeIdentity
           ))
           or s.nativeCdcCapability != CdcVerified
+          or not(runtimeQualificationAdmits(s))
       )
         InspectionRuntimeBlocked
       else if (
@@ -5950,6 +6135,8 @@ module PgViewKit {
       .implies(and {
         state.runtimeIdentityBound,
         state.programValidation == expectedValidation(state),
+        state.runtimeQualificationReason
+          == expectedRuntimeQualification(state),
         state.validatedRuntimeIdentity == state.runtimeIdentity,
         state.validatedSchemaVersion == state.sourceSchemaVersion,
         state.validatedGeneration == state.desiredGeneration,
@@ -5966,6 +6153,8 @@ module PgViewKit {
         or state.generationResnapshotAcknowledged,
       compiledDeploymentContractAdmissible(state),
       nativeCdcPrerequisites(state),
+      state.runtimeQualificationReason
+        == QualificationQualified,
       state.preflightEvidenceBound,
       state.preflightRevalidated,
     }),
@@ -5975,6 +6164,18 @@ module PgViewKit {
       .implies(not(state.deploymentEnabled)),
     (state.nativeCdcCapability == CdcUnsupported)
       .implies(not(state.deploymentEnabled)),
+    state.runtimeQualificationReason.in(Set(
+      QualificationKnownBroken,
+      QualificationUnqualifiedRuntime,
+      QualificationUnknownRuntime,
+      QualificationProbeFailed,
+      QualificationIdentityMismatch
+    )).implies(not(state.deploymentEnabled)),
+    state.deploymentEnabled.implies(and {
+      state.runtimeQualificationReason
+        == QualificationQualified,
+      runtimeQualificationAdmits(state),
+    }),
     pinnedCapabilityObservationOK(
       state.observedRuntimeIdentity,
       state.nativeCdcCapability
@@ -5989,6 +6190,20 @@ module PgViewKit {
       .implies(not(state.deploymentEnabled)),
     not(deploymentEnvironmentOverridesAbsent(state))
       .implies(not(state.deploymentEnabled)),
+  }
+
+  // This invariant is intentionally specific to the production PgViewKit
+  // init/step relation. No production transition can replace the empty alpha
+  // registry with the formal future fixture, so probe success alone can never
+  // produce validation or deployment admission.
+  val alphaFailClosedQualificationInvariant = and {
+    ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
+    state.runtimeQualificationRegistry
+      == AlphaEmptyQualificationRegistry,
+    not(runtimeQualificationAdmits(state)),
+    not(deploymentAdmitted(state)),
+    not(admittedDeployment(state)),
+    not(state.deploymentEnabled),
   }
 
   val generationLedgerInvariant = and {
@@ -9589,6 +9804,24 @@ module PgViewKit {
     },
   }
 
+  // Formal-test-only transition for exercising the post-alpha lifecycle. The
+  // concrete 0.4.0a1 package has no public bypass that can populate its empty
+  // qualification registry.
+  action selectFutureQualifiedRuntimeFixture = all {
+    state.status == NotFound,
+    not(state.deployed),
+    not(state.runtimeIdentityBound),
+    state.runtimeQualificationRegistry
+      == AlphaEmptyQualificationRegistry,
+    state' = {
+      runtimeQualificationRegistry:
+        FutureQualifiedFixtureRegistry,
+      runtimeQualificationReason: QualificationUnknownRuntime,
+      lastError: NoError,
+      ...state
+    },
+  }
+
   // Runtime expectation is selected once for this manager/catalog entry.
   // Binding initializes the observation to the same tuple; the observation
   // action below models a control plane reporting an additional digest.
@@ -9602,6 +9835,7 @@ module PgViewKit {
       runtimeIdentity: identity,
       observedRuntimeIdentity: identity,
       nativeCdcCapability: CdcUnknown,
+      runtimeQualificationReason: QualificationUnknownRuntime,
       sessionIdentity: FactUnknown,
       postgresIdentityObservable:
         TABLES.mapBy(_ => false),
@@ -9635,6 +9869,7 @@ module PgViewKit {
     state' = {
       observedRuntimeIdentity: identity,
       nativeCdcCapability: CdcUnknown,
+      runtimeQualificationReason: QualificationUnknownRuntime,
       preflightRevalidated: false,
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
@@ -9736,6 +9971,7 @@ module PgViewKit {
     ),
     state' = {
       nativeCdcCapability: capability,
+      runtimeQualificationReason: QualificationUnknownRuntime,
       preflightRevalidated: false,
       programValidation: ValidationNotRun,
       validatedSchemaVersion: -1,
@@ -10050,6 +10286,8 @@ module PgViewKit {
     state.status.in(Set(NotFound, Failed)),
     state' = {
       programValidation: expectedValidation(state),
+      runtimeQualificationReason:
+        expectedRuntimeQualification(state),
       validatedRuntimeIdentity: state.runtimeIdentity,
       validatedSchemaVersion: state.sourceSchemaVersion,
       validatedGeneration: state.desiredGeneration,
@@ -10540,7 +10778,7 @@ module PgViewKit {
   // capability rejection and MUST NOT be retried with force.
   action rejectCommunityGracefulStop = all {
     state.deployed,
-    state.deployedRuntimeIdentity == CDC_RUNTIME,
+    state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
     state.status.in(Set(Running, Paused)),
     state' = {
       lastError: UnsupportedFeature,
@@ -10554,7 +10792,7 @@ module PgViewKit {
   // rebuild must establish new snapshot/WAL boundaries.
   action forceStopCommunity = all {
     state.deployed,
-    state.deployedRuntimeIdentity == CDC_RUNTIME,
+    state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
     state.status.in(Set(Running, Paused)),
     state' = {
       status: Stopped,
@@ -10572,6 +10810,16 @@ module PgViewKit {
       subscriberEnding: SUBSCRIBERS.mapBy(_ => false),
       subscriberNeedsResync: SUBSCRIBERS.mapBy(_ => true),
       subscriberQueues: EMPTY_SUBSCRIBER_QUEUES,
+      upstreamSenderActive: false,
+      upstreamSenderOwner: -1,
+      upstreamSenderMaxBatches: 0,
+      upstreamSenderBatches: 0,
+      upstreamTerminalEmitted: false,
+      upstreamTerminalKind: End,
+      upstreamTerminalLossless: false,
+      upstreamTerminationCause: CleanEof,
+      upstreamCompletedByLimit: false,
+      upstreamConcurrentSenderRejected: false,
       queryOK: CLIENTS.mapBy(_ => false),
       queryCustomerCursor: CLIENTS.mapBy(_ => -1),
       queryOrderCursor: CLIENTS.mapBy(_ => -1),
@@ -10623,6 +10871,16 @@ module PgViewKit {
       subscriberActive: NO_ACTIVE_SUBSCRIBERS,
       subscriberEnding: SUBSCRIBERS.mapBy(_ => false),
       subscriberQueues: EMPTY_SUBSCRIBER_QUEUES,
+      upstreamSenderActive: false,
+      upstreamSenderOwner: -1,
+      upstreamSenderMaxBatches: 0,
+      upstreamSenderBatches: 0,
+      upstreamTerminalEmitted: false,
+      upstreamTerminalKind: End,
+      upstreamTerminalLossless: false,
+      upstreamTerminationCause: CleanEof,
+      upstreamCompletedByLimit: false,
+      upstreamConcurrentSenderRejected: false,
       lastError: NoError,
       ...state
     },
@@ -11275,7 +11533,9 @@ module PgViewKit {
 
   // EOF, timeout, transport closure, and sender eviction are indistinguishable
   // continuity failures in the pinned SDK. An unbounded end is terminal,
-  // explicitly non-lossless, and forces the owning consumer to resnapshot.
+  // explicitly non-lossless, and forces every active fan-out consumer to
+  // resnapshot. The sender owner identifies the single upstream resource; it
+  // is not the only downstream subscriber affected by its failure.
   action terminateUpstreamUnexpectedly(cause) = all {
     cause.in(Set(
       CleanEof,
@@ -11297,22 +11557,15 @@ module PgViewKit {
       upstreamTerminationCause: cause,
       upstreamCompletedByLimit: false,
       outputSequence: state.outputSequence + 1,
-      subscriberEnding: state.subscriberEnding.set(
-        state.upstreamSenderOwner,
-        true
-      ),
-      subscriberNeedsResync:
-        state.subscriberNeedsResync.set(
-          state.upstreamSenderOwner,
-          true
+      subscriberEnding:
+        SUBSCRIBERS.mapBy(subscriber =>
+          state.subscriberActive.get(subscriber)
         ),
-      subscriberQueues: state.subscriberQueues.set(
-        state.upstreamSenderOwner,
-        List(controlEnvelope(
-          state.outputSequence + 1,
-          ResyncRequired,
-          state.viewTotals
-        ))
+      subscriberNeedsResync: activeResyncFlags(state),
+      subscriberQueues: activeControlQueues(
+        state,
+        state.outputSequence + 1,
+        ResyncRequired
       ),
       lastError: CursorUncertain,
       ...state
@@ -11467,6 +11720,49 @@ module PgViewKit {
         ),
       subscriberQueues:
         state.subscriberQueues.set(subscriber, List()),
+      // Consumer cancellation also cancels that consumer's global upstream
+      // sender. Leaving it active would let a later transport failure enqueue
+      // a terminal envelope for an already inactive subscriber.
+      upstreamSenderActive:
+        if (state.upstreamSenderOwner == subscriber)
+          false
+        else
+          state.upstreamSenderActive,
+      upstreamSenderOwner:
+        if (state.upstreamSenderOwner == subscriber)
+          -1
+        else
+          state.upstreamSenderOwner,
+      upstreamSenderMaxBatches:
+        if (state.upstreamSenderOwner == subscriber)
+          0
+        else
+          state.upstreamSenderMaxBatches,
+      upstreamSenderBatches:
+        if (state.upstreamSenderOwner == subscriber)
+          0
+        else
+          state.upstreamSenderBatches,
+      upstreamTerminalEmitted:
+        if (state.upstreamSenderOwner == subscriber)
+          false
+        else
+          state.upstreamTerminalEmitted,
+      upstreamTerminalKind:
+        if (state.upstreamSenderOwner == subscriber)
+          End
+        else
+          state.upstreamTerminalKind,
+      upstreamTerminalLossless:
+        if (state.upstreamSenderOwner == subscriber)
+          false
+        else
+          state.upstreamTerminalLossless,
+      upstreamCompletedByLimit:
+        if (state.upstreamSenderOwner == subscriber)
+          false
+        else
+          state.upstreamCompletedByLimit,
       lastError: NoError,
       ...state
     },
@@ -11890,11 +12186,15 @@ module PgViewKit {
     observeKnownControllerLockContention,
     bindRuntimeIdentity(STOCK_RUNTIME),
     bindRuntimeIdentity(CDC_RUNTIME),
+    bindRuntimeIdentity(QUALIFIED_RUNTIME),
+    bindRuntimeIdentity(UNATTESTED_RUNTIME),
     observeRuntimeIdentity(STOCK_RUNTIME),
     observeRuntimeIdentity(
       STOCK_RUNTIME_WITH_OBSERVED_DIGEST
     ),
     observeRuntimeIdentity(CDC_RUNTIME),
+    observeRuntimeIdentity(QUALIFIED_RUNTIME),
+    observeRuntimeIdentity(UNATTESTED_RUNTIME),
     configureDeploymentGeneration(1, 1),
     configureDeploymentGeneration(2, 2),
     configureDeploymentGeneration(3, 3),
@@ -12079,7 +12379,8 @@ module PgViewKitTests {
       .then(installTruncateGuard(ORDERS))
 
   action admitVerifiedNativeCdc =
-    bindRuntimeIdentity(CDC_RUNTIME)
+    selectFutureQualifiedRuntimeFixture
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -13522,7 +13823,8 @@ module PgViewKitTests {
 
   run validationIsNonMutatingAndIdentityBoundTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -13534,16 +13836,18 @@ module PgViewKitTests {
       .then(validateProgram)
       .then(check(and {
         state.programValidation == ValidationPassed,
-        state.validatedRuntimeIdentity == CDC_RUNTIME,
+        state.validatedRuntimeIdentity == QUALIFIED_RUNTIME,
+        state.runtimeQualificationReason
+          == QualificationQualified,
         state.validatedRuntimeIdentity
           == state.runtimeIdentity,
         state.validatedSchemaVersion
           == state.sourceSchemaVersion,
         state.validatedGeneration == 1,
         state.validatedManifestIdentity == 1,
-        state.runtimeIdentity.version == 324,
-        state.runtimeIdentity.revision == 79,
-        state.runtimeIdentity.buildId == 665201,
+        state.runtimeIdentity.version == 325,
+        state.runtimeIdentity.revision == 80,
+        state.runtimeIdentity.buildId == 325001,
         state.runtimeIdentity.platform == 64,
         state.runtimeIdentity.imageDigestPresent,
         state.status == NotFound,
@@ -14114,6 +14418,14 @@ module PgViewKitTests {
         STOCK_RUNTIME != CDC_RUNTIME,
         runtimeIdentityOK(STOCK_RUNTIME),
         runtimeIdentityOK(CDC_RUNTIME),
+        runtimeIdentityOK(QUALIFIED_RUNTIME),
+        runtimeIdentityOK(UNATTESTED_RUNTIME),
+        ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
+        STOCK_RUNTIME_WITH_OBSERVED_DIGEST
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        CDC_RUNTIME.in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        not(QUALIFIED_RUNTIME
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES)),
         not(pinnedCapabilityObservationOK(
           STOCK_RUNTIME,
           CdcVerified
@@ -14122,6 +14434,111 @@ module PgViewKitTests {
           CDC_RUNTIME,
           CdcVerified
         ),
+        pinnedCapabilityObservationOK(
+          QUALIFIED_RUNTIME,
+          CdcVerified
+        ),
+        pinnedCapabilityObservationOK(
+          UNATTESTED_RUNTIME,
+          CdcVerified
+        ),
+        safety,
+      }))
+
+  run verifiedProbeCannotBypassEmptyAlphaQualificationRegistryTest =
+    init
+      .then(check(and {
+        expectedRuntimeQualification(state)
+          == QualificationUnknownRuntime,
+        state.runtimeQualificationRegistry
+          == AlphaEmptyQualificationRegistry,
+        ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
+        safety,
+      }))
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        state.runtimeQualificationReason
+          == QualificationUnqualifiedRuntime,
+        expectedRuntimeQualification(state)
+          == QualificationUnqualifiedRuntime,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
+        safety,
+      }))
+
+  run knownBrokenRuntimeCannotBeQualifiedByVerifiedProbeTest =
+    init
+      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        state.observedRuntimeIdentity
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        state.runtimeQualificationReason
+          == QualificationKnownBroken,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
+        safety,
+      }))
+
+  run unattestedRuntimeIdentityFailsAsUnknownTest =
+    init
+      .then(bindRuntimeIdentity(UNATTESTED_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        not(state.observedRuntimeIdentity.imageDigestPresent),
+        state.runtimeQualificationReason
+          == QualificationUnknownRuntime,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
         safety,
       }))
 
@@ -14170,6 +14587,8 @@ module PgViewKitTests {
         )),
         state.programValidation
           == ValidationBlockedRuntimeIdentity,
+        state.runtimeQualificationReason
+          == QualificationIdentityMismatch,
         state.lastError == RuntimeIdentityMismatch,
         not(state.deploymentEnabled),
         safety,
@@ -14178,7 +14597,8 @@ module PgViewKitTests {
   run structuredExactSourceConnectorContractIsMandatoryTest =
     init
       .then(recordCompiledDeploymentContract(false, true))
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -14216,7 +14636,7 @@ module PgViewKitTests {
 
   run unknownNativeCdcCapabilityFailsClosedTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcUnknown))
       .then(recordConnectorStateStore(
         StoreReady,
@@ -14227,6 +14647,8 @@ module PgViewKitTests {
       .then(check(and {
         state.programValidation
           == ValidationBlockedCdcUnknown,
+        state.runtimeQualificationReason
+          == QualificationProbeFailed,
         state.lastError == NativeCdcUnknown,
         not(deploymentAdmitted(state)),
         not(connectorsCaughtUp),
@@ -14238,7 +14660,7 @@ module PgViewKitTests {
 
   run authenticatedCapabilityProbeFailureIsDistinctTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcAuthFailed))
       .then(recordConnectorStateStore(
         StoreReady,
@@ -14251,6 +14673,8 @@ module PgViewKitTests {
           == ValidationBlockedCdcAuthFailed,
         state.lastError == NativeCdcAuthFailed,
         state.nativeCdcCapability == CdcAuthFailed,
+        state.runtimeQualificationReason
+          == QualificationProbeFailed,
         not(deploymentAdmitted(state)),
         not(state.deployed),
         not(state.deploymentEnabled),
@@ -14276,6 +14700,8 @@ module PgViewKitTests {
         state.runtimeIdentity.imageDigest == 0,
         state.programValidation
           == ValidationBlockedCdcUnsupported,
+        state.runtimeQualificationReason
+          == QualificationProbeFailed,
         state.lastError == NativeCdcUnsupported,
         not(deploymentAdmitted(state)),
         not(state.deployed),
@@ -14286,7 +14712,8 @@ module PgViewKitTests {
 
   run strictPostgresPreflightFactsAreMandatoryTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordConnectorStateStore(
         StoreReady,
@@ -14378,7 +14805,8 @@ module PgViewKitTests {
 
   run preparedSchemaDoesNotBypassUnconditionalDdlTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordConnectorStateStore(
         StoreMissing,
@@ -14425,7 +14853,8 @@ module PgViewKitTests {
 
   run reviewedSetupAllowsConnectorOwnedProvisioningTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordConnectorStateStore(
         StoreMissing,
@@ -14465,8 +14894,8 @@ module PgViewKitTests {
         state.connectorStateStore == StoreSchemaPrepared,
         state.ledgerGeneration == 1,
         state.ledgerManifestIdentity == 1,
-        state.ledgerRuntimeIdentity == CDC_RUNTIME,
-        state.deployedRuntimeIdentity == CDC_RUNTIME,
+        state.ledgerRuntimeIdentity == QUALIFIED_RUNTIME,
+        state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
         admittedDeployment(state),
         safety,
       }))
@@ -14487,7 +14916,8 @@ module PgViewKitTests {
 
   run alphaGateRequiresExplicitAcceptanceTest =
     init
-      .then(bindRuntimeIdentity(CDC_RUNTIME))
+      .then(selectFutureQualifiedRuntimeFixture)
+      .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
       .then(recordNativeCdcCapability(CdcVerified))
       .then(recordVerifiedPostgresPreflight)
       .then(recordConnectorStateStore(
@@ -14522,7 +14952,7 @@ module PgViewKitTests {
         state.deployed,
         state.deploymentEnabled,
         admittedDeployment(state),
-        state.runtimeIdentity == CDC_RUNTIME,
+        state.runtimeIdentity == QUALIFIED_RUNTIME,
         state.programValidation == ValidationPassed,
         not(state.initialized),
       }))
@@ -14611,7 +15041,7 @@ module PgViewKitTests {
       .then(check(and {
         state.ledgerGeneration == 1,
         state.ledgerManifestIdentity == 1,
-        state.ledgerRuntimeIdentity == CDC_RUNTIME,
+        state.ledgerRuntimeIdentity == QUALIFIED_RUNTIME,
         not(state.deployed),
         state.status == NotFound,
         safety,
@@ -14673,7 +15103,7 @@ module PgViewKitTests {
         state.ledgerManifestIdentity == 2,
         state.deployedGeneration == 2,
         state.deployedManifestIdentity == 2,
-        state.deployedRuntimeIdentity == CDC_RUNTIME,
+        state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
         safety,
       }))
       .then(markFailed)
@@ -15169,10 +15599,33 @@ module PgViewKitTests {
         safety,
       }))
 
+  run disconnectingUpstreamOwnerCancelsSenderTest =
+    init
+      .then(bootstrapBothTables)
+      .then(subscribe(0, Lossy, HttpSse))
+      .then(openUpstreamSender(0, 0))
+      .then(check(and {
+        state.upstreamSenderActive,
+        state.upstreamSenderOwner == 0,
+        state.subscriberActive.get(0),
+        safety,
+      }))
+      .then(disconnectSubscriber(0))
+      .then(check(and {
+        not(state.upstreamSenderActive),
+        state.upstreamSenderOwner == -1,
+        not(state.upstreamTerminalEmitted),
+        not(state.upstreamCompletedByLimit),
+        not(state.subscriberActive.get(0)),
+        state.subscriberQueues.get(0).length() == 0,
+        safety,
+      }))
+
   run oneGlobalUpstreamSenderRejectsCompetitorAndEofRequiresResyncTest =
     init
       .then(bootstrapBothTables)
       .then(subscribe(0, Lossy, HttpSse))
+      .then(subscribe(1, Reliable, InternalService))
       .then(openUpstreamSender(0, 0))
       .then(rejectConcurrentUpstreamSender)
       .then(check(and {
@@ -15191,8 +15644,12 @@ module PgViewKitTests {
         not(state.upstreamTerminalLossless),
         not(state.upstreamCompletedByLimit),
         state.subscriberNeedsResync.get(0),
+        state.subscriberNeedsResync.get(1),
         state.subscriberEnding.get(0),
+        state.subscriberEnding.get(1),
         state.subscriberQueues.get(0).head().kind
+          == ResyncRequired,
+        state.subscriberQueues.get(1).head().kind
           == ResyncRequired,
         safety,
       }))
@@ -15511,6 +15968,167 @@ module PgViewKitTests {
         safety,
       }))
 }
+
+// This module is a formal-test harness, not a production admission path. Its
+// initializer explicitly selects the hypothetical future qualification
+// registry, admits that exact fixture, deploys it, snapshots both connectors,
+// and commits one cross-table PostgreSQL transaction. Randomized steps then
+// explore lifecycle, independent connector delivery, query, and subscription
+// behavior from a genuinely deployed state. PgViewKit.step does not import or
+// invoke this initializer or step, so the alpha model remains fail closed.
+module PgViewKitQualifiedSimulation {
+  import PgViewKit.* from "pgviewkit"
+
+  action recordQualifiedSimulationPreflight =
+    recordSessionIdentity(FactVerified)
+      .then(recordPostgresObservedIdentity(
+        CUSTOMERS,
+        POSTGRES_IDENTITY_A
+      ))
+      .then(recordPostgresObservedIdentity(
+        ORDERS,
+        POSTGRES_IDENTITY_A
+      ))
+      .then(recordTableReplicationPreflight(
+        CUSTOMERS,
+        FactVerified,
+        FactVerified
+      ))
+      .then(recordTableReplicationPreflight(
+        ORDERS,
+        FactVerified,
+        FactVerified
+      ))
+      .then(installTruncateGuard(CUSTOMERS))
+      .then(installTruncateGuard(ORDERS))
+
+  action qualifiedSimulationInit = init
+    .then(selectFutureQualifiedRuntimeFixture)
+    .then(bindRuntimeIdentity(QUALIFIED_RUNTIME))
+    .then(recordNativeCdcCapability(CdcVerified))
+    .then(recordQualifiedSimulationPreflight)
+    .then(recordConnectorStateStore(
+      StoreReady,
+      DdlGranted
+    ))
+    .then(bindPostgresPreflightEvidence)
+    .then(acceptAlphaRelease)
+    .then(validateProgram)
+    .then(compileDeploy)
+    .then(finishProvisioning)
+    .then(finishInitialization)
+    .then(beginTableSnapshot(CUSTOMERS))
+    .then(finishTableSnapshot(CUSTOMERS))
+    .then(beginTableSnapshot(ORDERS))
+    .then(finishTableSnapshot(ORDERS))
+    .then(beginTransaction(0))
+    .then(stageChange(
+      0,
+      PutCustomer({ id: 0, country: 0 })
+    ))
+    .then(stageChange(
+      0,
+      PutOrder({
+        id: 0,
+        customerId: 0,
+        amount: 10,
+      })
+    ))
+    .then(commitTransaction(0))
+
+  // These invariants make the second randomized lane non-vacuous: every
+  // sampled state is downstream of exact qualification and deployment, and
+  // starts with a real committed transaction awaiting two independent CDC
+  // deliveries. The randomized transitions never delete that source data or
+  // expose the fixture registry to the production step relation.
+  val qualifiedFixtureAdmissionInvariant = and {
+    state.runtimeQualificationRegistry
+      == FutureQualifiedFixtureRegistry,
+    state.runtimeIdentity == QUALIFIED_RUNTIME,
+    state.observedRuntimeIdentity == QUALIFIED_RUNTIME,
+    state.validatedRuntimeIdentity == QUALIFIED_RUNTIME,
+    state.deployedRuntimeIdentity == QUALIFIED_RUNTIME,
+    state.runtimeQualificationReason
+      == QualificationQualified,
+    expectedRuntimeQualification(state)
+      == QualificationQualified,
+    runtimeQualificationAdmits(state),
+    state.programValidation == ValidationPassed,
+    admittedDeployment(state),
+  }
+
+  val qualifiedDataPlaneSeedInvariant = and {
+    state.initialized,
+    state.committedTxid == 1,
+    state.pg.customerPresent.get(0),
+    state.pg.orderPresent.get(0),
+    state.sourcePosition.get(CUSTOMERS) == 1,
+    state.sourcePosition.get(ORDERS) == 1,
+  }
+
+  val qualifiedConnectorAdvanced =
+    TABLES.exists(table =>
+      state.connectorCursor.get(table) == 1
+    )
+
+  val qualifiedDataPlaneConverged = and {
+    caughtUp,
+    state.committedTxid == 1,
+  }
+
+  val qualifiedLifecycleMoved =
+    state.status != Running
+
+  val qualifiedQueryServed =
+    CLIENTS.exists(client => state.queryOK.get(client))
+
+  val qualifiedSubscriptionOpened =
+    SUBSCRIBERS.exists(subscriber =>
+      state.subscriberActive.get(subscriber)
+        or state.subscriberCursor.get(subscriber) >= 0
+    )
+
+  action qualifiedSimulationStep = any {
+    applySomeTableBatch,
+    redeliverSomeTableBatch,
+    discardSomeReplay,
+    reportBackpressure,
+    pauseRuntime,
+    resumeRuntime,
+    rejectCommunityGracefulStop,
+    stopRuntime,
+    finishStopping,
+    acknowledgeStartResnapshot,
+    startRuntime,
+    startPaused,
+    markUnavailable,
+    markFailed,
+    recoverRuntime,
+    loseStatus,
+    resolveUnknown,
+    subscribeSomeClient,
+    openUpstreamSender(0, 0),
+    openUpstreamSender(0, 1),
+    openUpstreamSender(1, 0),
+    openUpstreamSender(1, 1),
+    rejectConcurrentUpstreamSender,
+    receiveUpstreamDataBatch,
+    completeUpstreamAtExplicitBatchLimit,
+    terminateUpstreamUnexpectedly(CleanEof),
+    terminateUpstreamUnexpectedly(RequestsTimeout),
+    terminateUpstreamUnexpectedly(TruncatedChunk),
+    terminateUpstreamUnexpectedly(SenderEviction),
+    acknowledgeSomeSubscriber,
+    signalSomeResync,
+    completeSomeResync,
+    heartbeatSomeSubscriber,
+    endSomeSubscription,
+    disconnectSomeSubscriber,
+    querySomeClient,
+    rejectSomeQuery,
+    rejectSomeDuplicateViewKeyAcrossBoundary,
+  }
+}
 ```
 
 ## 21. Tangling and validation
@@ -15543,7 +16161,8 @@ quint test --main PgViewKitTests spec/pgviewkit_tests.qnt
 quint run spec/pgviewkit.qnt \
   --main PgViewKit \
   --invariants TypeOK transactionInvariant connectorInvariant viewInvariant \
-    runtimeAdmissionInvariant generationLedgerInvariant vNextControlInvariant \
+    runtimeAdmissionInvariant alphaFailClosedQualificationInvariant \
+    generationLedgerInvariant vNextControlInvariant \
     backendExecutableInvariant subscriptionReadInvariant \
     planningInspectionInvariant sourceContractInvariant \
     observerSafetyInvariant controllerLifecycleInvariant \
@@ -15556,16 +16175,44 @@ quint run spec/pgviewkit.qnt \
   --max-steps=20 \
   --max-samples=10000 \
   --seed=0x5eed
+quint run spec/pgviewkit_tests.qnt \
+  --main PgViewKitQualifiedSimulation \
+  --init qualifiedSimulationInit \
+  --step qualifiedSimulationStep \
+  --invariants TypeOK transactionInvariant connectorInvariant viewInvariant \
+    runtimeAdmissionInvariant generationLedgerInvariant \
+    planningInspectionInvariant sourceContractInvariant \
+    observerSafetyInvariant e2eDatabaseSafetyInvariant \
+    lifecycleInvariant controllerLifecycleInvariant \
+    asyncArchitectureInvariant asyncServiceLifecycleInvariant \
+    fastApiAsyncInvariant \
+    vNextControlInvariant backendExecutableInvariant \
+    subscriptionReadInvariant subscriberInvariant \
+    upstreamSenderInvariant queryInvariant quiescentEquivalence \
+    qualifiedFixtureAdmissionInvariant qualifiedDataPlaneSeedInvariant \
+  --witnesses qualifiedConnectorAdvanced qualifiedDataPlaneConverged \
+    qualifiedLifecycleMoved qualifiedQueryServed \
+    qualifiedSubscriptionOpened \
+  --max-steps=20 \
+  --max-samples=10000 \
+  --seed=0xc0ffee
 ```
 
 The 2026-08-03 closure run passed every deterministic scenario, including the
-durable-v3, completion-receipt, async-pool, and readiness refinements. A
-separate 10,000-sample, 20-step simulation including
+durable-v3, completion-receipt, async-pool, and readiness refinements. The
+production 10,000-sample, 20-step simulation includes
 `asyncArchitectureInvariant`, `asyncServiceLifecycleInvariant`,
 `fastApiAsyncInvariant`, `backendExecutableInvariant`,
 `durableControlV3Invariant` through `vNextControlInvariant`,
 `subscriptionReadInvariant`, and `upstreamSenderInvariant` found no violation
-with the fixed reproduction seed `0x5eed`.
+with the fixed reproduction seed `0x5eed`; it additionally requires the alpha
+qualification registry to remain empty and managed native-CDC deployment to
+remain closed. A separate test-only simulation uses seed `0xc0ffee` and a
+custom initializer/step relation. Its initializer selects the hypothetical
+future-qualified identity, completes admission/deployment/snapshot, and commits
+one cross-table transaction before randomized lifecycle, connector, query, and
+subscription exploration. Its fixture and data-plane seed invariants make
+deployment and CDC work non-vacuous while leaving `PgViewKit.step` unchanged.
 
 `quint verify` may additionally check bounded invariants with Apalache or TLC.
 The real Chinook dataset is not placed in the model checker; it belongs in
@@ -15589,7 +16236,9 @@ does not use them.
 | Lock/ledger lifecycle errors are detached; uncertain advisory state invalidates its session; known contention does not; cleanup cannot mask the primary body error | `raiseControllerBodyError`, `failControllerLifecycleCleanup`, `failControllerAdvisoryAcquireOrRelease`, `observeKnownControllerLockContention`, `controllerLifecycleInvariant`, `controllerCleanupFailureCannotMaskBodyErrorTest`, `uncertainAdvisoryProtocolInvalidatesSessionAndPreservesBodyTest`, `knownTryLockContentionDoesNotInvalidateSessionTest` |
 | Immutable required runtime fields with conditional expected-digest matching | `bindRuntimeIdentity`, `runtimeIdentityOK`, `runtimeIdentityMatchesExpected`, `runtimeAdmissionInvariant`, `validationIsNonMutatingAndIdentityBoundTest`, `runtimeBuildAndPlatformAreIdentityDimensionsTest`, `omittedExpectedDigestAcceptsObservedDigestTest` |
 | Runtime-version and platform-compiler environment overrides are outside the authenticated program and fail closed | `deploymentEnvironmentOverridesAbsent`, `observeRuntimeVersionEnvironmentOverride`, `observePlatformCompilerEnvironmentOverride`, `ValidationBlockedRuntimeOverride`, `runtimeAndPlatformCompilerEnvironmentOverridesAreRejectedTest` |
-| Narrow `validate_program` endpoint-generation capability fence | `recordNativeCdcCapability`, `STOCK_RUNTIME`, `CDC_RUNTIME`, `pinnedCapabilityObservationOK`, `runtimeBuildAndPlatformAreIdentityDimensionsTest`, `unsupportedStockRuntimeCleanlyBlocksTest` |
+| Narrow `validate_program` endpoint-generation probe, separate from deployment qualification | `recordNativeCdcCapability`, `STOCK_RUNTIME`, `CDC_RUNTIME`, `QUALIFIED_RUNTIME`, `pinnedCapabilityObservationOK`, `runtimeBuildAndPlatformAreIdentityDimensionsTest`, `unsupportedStockRuntimeCleanlyBlocksTest` |
+| Exact runtime qualification fails closed for `KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, and `IDENTITY_MISMATCH`; the alpha registry is empty and a verified probe alone cannot admit deployment | `RuntimeQualificationReason`, `ALPHA_QUALIFIED_RUNTIME_IDENTITIES`, `KNOWN_BROKEN_RUNTIME_IDENTITIES`, `expectedRuntimeQualification`, `runtimeQualificationAdmits`, `runtimeAdmissionInvariant`, `verifiedProbeCannotBypassEmptyAlphaQualificationRegistryTest`, `knownBrokenRuntimeCannotBeQualifiedByVerifiedProbeTest`, `unattestedRuntimeIdentityFailsAsUnknownTest`, `suppliedExpectedDigestMustMatchObservationTest`, `unknownNativeCdcCapabilityFailsClosedTest` |
+| Randomized formal exploration checks both production alpha fail-closed admission and a non-vacuous hypothetical qualified lifecycle/data plane without adding the fixture transition to production `step` | `alphaFailClosedQualificationInvariant`, `selectFutureQualifiedRuntimeFixture`, `PgViewKitQualifiedSimulation`, `qualifiedSimulationInit`, `qualifiedSimulationStep`, `qualifiedFixtureAdmissionInvariant`, `qualifiedDataPlaneSeedInvariant` |
 | Structured exact-one PostgreSQL CDC source contract | `compiledDeploymentContractAdmissible`, `recordCompiledDeploymentContract`, `runtimeAdmissionInvariant`, `structuredExactSourceConnectorContractIsMandatoryTest` |
 | Native CDC UNKNOWN fails closed | `expectedValidation`, `unknownNativeCdcCapabilityFailsClosedTest` |
 | Capability AUTH_FAILED is distinct | `ValidationBlockedCdcAuthFailed`, `authenticatedCapabilityProbeFailureIsDistinctTest` |
@@ -15643,7 +16292,7 @@ does not use them.
 | Internal reliable backpressure | `reliableSubscribersCanAccept`, `reliableSubscriberBackpressuresTheWorkerTest` |
 | Explicit lossy overflow/resync | `publishDataQueues`, `lossySubscriberOverflowsWithoutBlockingTest` |
 | HTTP SSE/WebSocket are best-effort | `subscriberInvariant`, `httpSseAndWebSocketAreAlwaysBestEffortTest` |
-| One global upstream sender; clean EOF, requests timeout, truncated chunk, or eviction is terminal non-lossless resynchronization while explicit `max_batches` completion is normal | `UpstreamTerminationCause`, `upstreamSenderActive`, `openUpstreamSender`, `rejectConcurrentUpstreamSender`, `terminateUpstreamUnexpectedly`, `completeUpstreamAtExplicitBatchLimit`, `upstreamSenderInvariant`, `oneGlobalUpstreamSenderRejectsCompetitorAndEofRequiresResyncTest`, `requestsTimeoutBecomesTerminalResyncInsteadOfStreamErrorTest`, `truncatedChunkBecomesTerminalResyncInsteadOfStreamErrorTest`, `explicitMaxBatchesCompletionIsNormalWithoutResyncTest` |
+| One global upstream sender is cancelled when its owner disconnects or the runtime stops; clean EOF, requests timeout, truncated chunk, or eviction fans terminal non-lossless resynchronization to every active subscriber, while explicit `max_batches` completion is normal | `UpstreamTerminationCause`, `upstreamSenderActive`, `openUpstreamSender`, `disconnectSubscriber`, `finishStopping`, `forceStopCommunity`, `rejectConcurrentUpstreamSender`, `terminateUpstreamUnexpectedly`, `completeUpstreamAtExplicitBatchLimit`, `upstreamSenderInvariant`, `disconnectingUpstreamOwnerCancelsSenderTest`, `oneGlobalUpstreamSenderRejectsCompetitorAndEofRequiresResyncTest`, `requestsTimeoutBecomesTerminalResyncInsteadOfStreamErrorTest`, `truncatedChunkBecomesTerminalResyncInsteadOfStreamErrorTest`, `explicitMaxBatchesCompletionIsNormalWithoutResyncTest` |
 | Subscription construction and each iterator advance require `running`, never `paused` | `subscriptionAdmissible`, `subscriptionAdvanceAdmissible`, `pausedPipelineRejectsSubscriptionConstructionAndAdvanceTest` |
 | Stream control kinds | `StreamEnvelope`, `heartbeatAndEndAreExplicitControlEventsTest` |
 | Deterministic keyset query/no offset; page-plus-lookahead `ViewKey` validation rejects a duplicate split across the boundary | `keysetPage`, `keysetLookahead`, `viewKeysUnique`, `rejectDuplicateViewKeyAcrossBoundary`, `queryInvariant`, `deterministicKeysetPagesExposeOneEnginePrefixTest`, `duplicateViewKeySplitAcrossPageLookaheadFailsClosedTest` |
