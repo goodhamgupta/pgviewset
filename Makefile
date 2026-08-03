@@ -89,6 +89,6 @@ spec-simulate:
 		--seed=0x5eed
 
 release-build:
-	SOURCE_DATE_EPOCH=$(RELEASE_SOURCE_DATE_EPOCH) uv run --locked python scripts/repro_build.py
+	SOURCE_DATE_EPOCH=$(RELEASE_SOURCE_DATE_EPOCH) uv run --locked python -m scripts.repro_build
 
 check: lint typecheck audit test test-anyio spec-check

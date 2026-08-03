@@ -88,6 +88,13 @@ def test_executable_workflows_use_uv_for_python_tooling() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_release_build_invokes_reproducibility_check_as_module() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    assert "uv run --locked python -m scripts.repro_build" in makefile
+    assert "python scripts/repro_build.py" not in makefile
+
+
 def test_testpypi_publish_workflow_is_pinned_and_secret_isolated() -> None:
     workflow = (ROOT / ".github" / "workflows" / "publish-testpypi.yml").read_text(encoding="utf-8")
     publish_job = workflow.split("\n  publish:\n", maxsplit=1)[1].split(
