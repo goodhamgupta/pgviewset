@@ -21,6 +21,15 @@ on:
       platform:
         required: true
         type: string
+      distribution-artifact:
+        required: true
+        type: string
+      distribution-wheel:
+        required: true
+        type: string
+      package-version:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       image:
@@ -67,15 +76,54 @@ jobs:
           version: "0.9.16"
           python-version: "3.13"
           enable-cache: true
+      - name: Download the exact release distributions
+        if: ${{ inputs.distribution-artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.distribution-artifact }}
+          path: dist/
+      - name: Build a wheel for an independent manual qualification
+        if: ${{ inputs.distribution-artifact == '' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          uv sync --locked --all-extras --dev
+          make release-build
+      - id: distribution
+        name: Validate the wheel under test
+        shell: bash
+        env:
+          INPUT_WHEEL: ${{ inputs.distribution-wheel }}
+          INPUT_VERSION: ${{ inputs.package-version }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -n "${INPUT_WHEEL}" ]]; then
+            wheel="dist/${INPUT_WHEEL}"
+            expected_version="${INPUT_VERSION}"
+          else
+            expected_version="$(uv run --no-project --python 3.13 scripts/project_version.py)"
+            wheel="dist/pgviewkit-${expected_version}-py3-none-any.whl"
+          fi
+          [[ -f "${wheel}" && ! -L "${wheel}" ]] || {
+            printf 'release wheel is missing or unsafe: %s\n' "${wheel}" >&2
+            exit 1
+          }
+          uv run --isolated --no-project --python 3.13 --with "${wheel}" python -c 'import pgviewkit; print(pgviewkit.__version__)' > observed-wheel-version.txt
+          IFS= read -r observed_version < observed-wheel-version.txt
+          [[ "${observed_version}" == "${expected_version}" ]] || {
+            printf 'release wheel version mismatch\n' >&2
+            exit 1
+          }
+          printf 'wheel=%s\n' "${wheel}" >> "${GITHUB_OUTPUT}"
       - name: Verify Podman
         run: |
           podman --version
           podman compose version
       - name: Start Podman API service
         run: bash scripts/ci_podman_service.sh start
-      - run: uv sync --locked --all-extras --dev
       - name: Run stock production qualification
         env:
+          PGVIEWKIT_E2E_WHEEL: ${{ steps.distribution.outputs.wheel }}
           PGVIEWKIT_PRODUCTION_FELDERA_IMAGE: ${{ inputs.image }}
           PGVIEWKIT_PRODUCTION_FELDERA_PLATFORM: ${{ inputs.platform }}
           PGVIEWKIT_E2E_EXPECTED_VERSION: ${{ inputs.version }}

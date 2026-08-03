@@ -168,6 +168,10 @@ def test_production_release_uses_trusted_publishing_and_exact_artifacts() -> Non
     assert "--require-stable" in workflow
     assert 'git verify-tag "${GITHUB_REF_NAME}"' in workflow
     assert "uses: ./.github/workflows/production-runtime.yml" in workflow
+    assert "needs: build" in workflow
+    assert "distribution-artifact: pgviewkit-production-dist" in workflow
+    assert "distribution-wheel: ${{ needs.build.outputs.wheel }}" in workflow
+    assert "package-version: ${{ needs.build.outputs.version }}" in workflow
     assert "environment: testpypi" in workflow
     assert "environment: pypi" in workflow
     assert workflow.count("id-token: write") == 2
@@ -192,11 +196,16 @@ def test_production_runtime_requires_official_digest_and_podman() -> None:
 
     assert "podman compose" in workflow
     assert "bash scripts/run_production_e2e.sh" in workflow
+    assert "Download the exact release distributions" in workflow
+    assert "PGVIEWKIT_E2E_WHEEL" in workflow
     assert "PGVIEWKIT_PRODUCTION_FELDERA_IMAGE" in workflow
     assert "@sha256:[0-9a-f]{64}" in runner
     assert "podman pull --platform" in runner
     assert "org.opencontainers.image.revision" in runner
     assert "PGVIEWKIT_E2E_PROFILE=verified-positive" in runner
+    assert '--with "${WHEEL}[all]"' in runner
+    assert "--isolated --no-project" in runner
+    assert "uv run --locked pytest" not in runner
     assert "PGVIEWKIT_PRODUCTION_FELDERA_IMAGE" in compose
     assert "build:" not in compose
 

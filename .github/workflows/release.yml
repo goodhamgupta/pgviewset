@@ -71,6 +71,7 @@ jobs:
 
   runtime:
     name: Qualify official runtime
+    needs: build
     uses: ./.github/workflows/production-runtime.yml
     with:
       image: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_IMAGE }}
@@ -79,6 +80,9 @@ jobs:
       revision: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_REVISION }}
       build-id: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_BUILD_ID }}
       platform: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_PLATFORM }}
+      distribution-artifact: pgviewkit-production-dist
+      distribution-wheel: ${{ needs.build.outputs.wheel }}
+      package-version: ${{ needs.build.outputs.version }}
 
   publish-testpypi:
     name: Publish exact artifacts to TestPyPI

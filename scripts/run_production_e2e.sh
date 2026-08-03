@@ -35,6 +35,8 @@ EXPECTED_DIGEST="$(required PGVIEWKIT_E2E_EXPECTED_IMAGE_DIGEST)"
 readonly EXPECTED_DIGEST
 EXPECTED_BUILD_ID="$(required PGVIEWKIT_E2E_EXPECTED_BUILD_ID)"
 readonly EXPECTED_BUILD_ID
+WHEEL="$(required PGVIEWKIT_E2E_WHEEL)"
+readonly WHEEL
 
 [[ "${IMAGE_REF}" =~ @sha256:[0-9a-f]{64}$ ]] \
   || fail "PGVIEWKIT_PRODUCTION_FELDERA_IMAGE must use an immutable sha256 digest"
@@ -44,6 +46,8 @@ readonly EXPECTED_BUILD_ID
   || fail "image reference and expected digest differ"
 [[ "${PLATFORM}" == "linux/amd64" || "${PLATFORM}" == "linux/arm64" ]] \
   || fail "platform must be linux/amd64 or linux/arm64"
+[[ -f "${WHEEL}" && ! -L "${WHEEL}" ]] \
+  || fail "PGVIEWKIT_E2E_WHEEL must name a real wheel file"
 
 podman pull --platform "${PLATFORM}" "${IMAGE_REF}"
 
@@ -90,4 +94,8 @@ PGVIEWKIT_E2E_PIPELINE_NAME="pgviewkit_production_e2e_${GITHUB_RUN_ID:-local}_$$
 PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_RUNTIME="${DESTRUCTIVE_RUNTIME_ACK}" \
 PGVIEWKIT_E2E_DATABASE_SENTINEL="${DATABASE_SENTINEL}" \
 PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_DATABASE="${DESTRUCTIVE_DATABASE_ACK}" \
-  uv run --locked pytest tests/e2e/test_chinook_cdc.py -m e2e -vv
+  uv run --isolated --no-project --python 3.13 \
+    --with "${WHEEL}[all]" \
+    --with 'pytest>=9.0.3,<10' \
+    --with 'pytest-asyncio>=1.0,<2' \
+    pytest tests/e2e/test_chinook_cdc.py -m e2e -vv
