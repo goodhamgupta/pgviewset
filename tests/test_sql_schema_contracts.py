@@ -175,6 +175,44 @@ def test_recursive_type_shape_and_duplicate_identifiers_fail_closed() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "kind",
+    [
+        FelderaSqlType.REAL,
+        FelderaSqlType.DOUBLE,
+        FelderaSqlType.INTERVAL_DAY,
+        FelderaSqlType.INTERVAL_YEAR_MONTH,
+        FelderaSqlType.ARRAY,
+        FelderaSqlType.MAP,
+        FelderaSqlType.STRUCT,
+        FelderaSqlType.NULL,
+        FelderaSqlType.VARIANT,
+    ],
+)
+def test_output_key_rejects_types_without_a_total_cursor_encoding(
+    kind: FelderaSqlType,
+) -> None:
+    if kind is FelderaSqlType.ARRAY:
+        data_type = FelderaType.array(
+            FelderaType.scalar(FelderaSqlType.INTEGER, nullable=True),
+            nullable=False,
+        )
+    elif kind is FelderaSqlType.MAP:
+        data_type = FelderaType.map(
+            FelderaType.scalar(FelderaSqlType.VARCHAR, nullable=False),
+            FelderaType.scalar(FelderaSqlType.INTEGER, nullable=True),
+            nullable=False,
+        )
+    elif kind is FelderaSqlType.STRUCT:
+        data_type = FelderaType.struct((), nullable=False)
+    else:
+        data_type = FelderaType.scalar(kind, nullable=False)
+    schema = OutputSchema(columns=(FelderaField(name="key", data_type=data_type),))
+
+    with pytest.raises(ValueError, match="total-orderable scalar types"):
+        schema.validate_key(ViewKey(("key",)))
+
+
 def test_program_info_output_contract_requires_exact_compiler_metadata() -> None:
     program_info = {
         "schema": {

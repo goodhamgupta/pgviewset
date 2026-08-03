@@ -86,12 +86,31 @@ class FelderaSqlType(StrEnum):
     VARIANT = "VARIANT"
 
 
-_NON_ORDERABLE_TYPES = {
+_NON_CURSOR_KEY_TYPES = {
     FelderaSqlType.ARRAY,
     FelderaSqlType.STRUCT,
     FelderaSqlType.MAP,
     FelderaSqlType.NULL,
     FelderaSqlType.VARIANT,
+    # QueryResult deliberately rejects non-finite database values, while SQL
+    # floating-point keys can contain NaN or infinities.  A schema alone cannot
+    # prove that every future key remains cursor-encodable.
+    FelderaSqlType.REAL,
+    FelderaSqlType.DOUBLE,
+    # The public cursor codec has no lossless, dialect-stable interval atom.
+    FelderaSqlType.INTERVAL_DAY,
+    FelderaSqlType.INTERVAL_DAY_HOUR,
+    FelderaSqlType.INTERVAL_DAY_MINUTE,
+    FelderaSqlType.INTERVAL_DAY_SECOND,
+    FelderaSqlType.INTERVAL_HOUR,
+    FelderaSqlType.INTERVAL_HOUR_MINUTE,
+    FelderaSqlType.INTERVAL_HOUR_SECOND,
+    FelderaSqlType.INTERVAL_MINUTE,
+    FelderaSqlType.INTERVAL_MINUTE_SECOND,
+    FelderaSqlType.INTERVAL_MONTH,
+    FelderaSqlType.INTERVAL_SECOND,
+    FelderaSqlType.INTERVAL_YEAR,
+    FelderaSqlType.INTERVAL_YEAR_MONTH,
 }
 
 
@@ -138,7 +157,7 @@ class FelderaType(_FrozenSchemaModel):
     def total_orderable(self) -> bool:
         """Whether PgViewKit can use this non-null scalar in a keyset cursor."""
 
-        return self.kind not in _NON_ORDERABLE_TYPES
+        return self.kind not in _NON_CURSOR_KEY_TYPES
 
     @classmethod
     def scalar(
