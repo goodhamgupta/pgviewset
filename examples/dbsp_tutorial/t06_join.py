@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pgviewkit import MaterializedView
+from pgviewkit.sql import ProgramSql
 
 VIEW_NAME = "t06_monthly_with_averages"
 
-SQL = """
+SQL = ProgramSql("""
 SELECT
     "totals"."location",
     "totals"."report_year",
@@ -18,7 +19,7 @@ JOIN "t05_rolling_averages" AS "averages"
     ON "averages"."location" = "totals"."location"
     AND "averages"."report_year" = "totals"."report_year"
     AND "averages"."report_month" = "totals"."report_month"
-""".strip()
+""")
 
 VIEW = MaterializedView(
     name=VIEW_NAME,

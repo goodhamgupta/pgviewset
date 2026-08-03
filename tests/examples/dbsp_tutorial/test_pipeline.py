@@ -9,6 +9,8 @@ from examples.dbsp_tutorial.pipeline import (
 )
 from examples.dbsp_tutorial.schema import populations, vaccinations
 from examples.dbsp_tutorial.source import read_fixture_async
+from examples.dbsp_tutorial.t02_execution import OUTPUT_SCHEMA as RECORD_COUNT_SCHEMA
+from examples.dbsp_tutorial.t02_execution import VIEW as RECORD_COUNT_VIEW
 from examples.dbsp_tutorial.t05_rolling_average import SQL as ROLLING_SQL
 from examples.dbsp_tutorial.t07_topk import SQL as TOP_THREE_SQL
 from examples.dbsp_tutorial.t09_incremental import (
@@ -52,6 +54,20 @@ def test_composed_pipeline_has_two_declared_sources_and_all_safe_views() -> None
     ]
     assert pipeline.views == TUTORIAL_VIEWS
     assert all(view.primary_key for view in pipeline.views)
+
+
+def test_record_count_declares_an_exact_live_compiler_contract() -> None:
+    assert RECORD_COUNT_VIEW.key is not None
+    assert RECORD_COUNT_VIEW.key.columns == ("metric_id",)
+    assert RECORD_COUNT_VIEW.output_schema == RECORD_COUNT_SCHEMA
+    observed = [
+        (field.name, field.data_type.kind.value, field.data_type.nullable)
+        for field in RECORD_COUNT_SCHEMA.columns
+    ]
+    assert observed == [
+        ("metric_id", "INTEGER", False),
+        ("record_count", "BIGINT", False),
+    ]
 
 
 def test_source_keys_preserve_identity_and_order_as_separate_constraints() -> None:

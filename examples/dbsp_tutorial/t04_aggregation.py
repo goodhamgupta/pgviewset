@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pgviewkit import MaterializedView
+from pgviewkit.sql import ProgramSql
 
 VIEW_NAME = "t04_monthly_totals"
 
-SQL = """
+SQL = ProgramSql("""
 SELECT
     "location",
     CAST(EXTRACT(YEAR FROM "report_date") AS INTEGER) AS "report_year",
@@ -21,7 +22,7 @@ GROUP BY
     "location",
     EXTRACT(YEAR FROM "report_date"),
     EXTRACT(MONTH FROM "report_date")
-""".strip()
+""")
 
 VIEW = MaterializedView(
     name=VIEW_NAME,

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pgviewkit import MaterializedView
+from pgviewkit.sql import ProgramSql
 
 VIEW_NAME = "t05_rolling_averages"
 
-SQL = """
+SQL = ProgramSql("""
 WITH "windowed" AS (
     SELECT
         "location",
@@ -36,7 +37,7 @@ SELECT
         AS BIGINT
     ) AS "rolling_average"
 FROM "windowed"
-""".strip()
+""")
 
 VIEW = MaterializedView(
     name=VIEW_NAME,

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pgviewkit import MaterializedView
+from pgviewkit.sql import ProgramSql
 
 VIEW_NAME = "t03_uk_vaccinations"
 
-SQL = """
+SQL = ProgramSql("""
 SELECT
     "location",
     "report_date",
@@ -14,7 +15,7 @@ SELECT
     "source_ordinal"
 FROM "vaccinations"
 WHERE "location" IN ('England', 'Northern Ireland', 'Scotland', 'Wales')
-""".strip()
+""")
 
 VIEW = MaterializedView(
     name=VIEW_NAME,

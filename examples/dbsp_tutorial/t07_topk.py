@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pgviewkit import MaterializedView
+from pgviewkit.sql import ProgramSql
 
 VIEW_NAME = "t07_top_three_months"
 
@@ -10,7 +11,7 @@ VIEW_NAME = "t07_top_three_months"
 # Packing the non-negative integer total and month ordinal into one DECIMAL
 # preserves the required lexicographic order:
 #     monthly_total DESC, report_year DESC, report_month DESC.
-SQL = """
+SQL = ProgramSql("""
 WITH "ranked" AS (
     SELECT
         "location",
@@ -37,7 +38,7 @@ SELECT
     "monthly_total"
 FROM "ranked"
 WHERE "top_rank" <= 3
-""".strip()
+""")
 
 VIEW = MaterializedView(
     name=VIEW_NAME,

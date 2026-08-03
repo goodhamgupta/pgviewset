@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pgviewkit import MaterializedView
+from pgviewkit.sql import ProgramSql
 
 VIEW_NAME = "t01_input_records"
 
-SQL = """
+SQL = ProgramSql("""
 SELECT
     "source_ordinal",
     "location",
@@ -17,7 +18,7 @@ SELECT
     ) AS "epoch_day",
     "daily_vaccinations"
 FROM "vaccinations"
-""".strip()
+""")
 
 VIEW = MaterializedView(
     name=VIEW_NAME,
