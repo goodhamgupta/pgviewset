@@ -554,7 +554,7 @@ async def test_sync_deployment_provider_uses_service_owned_bounded_observation()
     assert service.state is PGViewServiceState.CLOSED
 
 
-def test_async_deployment_route_awaits_provider_directly() -> None:
+def test_async_deployment_route_awaits_native_provider() -> None:
     provider_calls = 0
 
     async def provider() -> DeploymentInspection:
@@ -571,6 +571,44 @@ def test_async_deployment_route_awaits_provider_directly() -> None:
     assert response.status_code == 200
     assert response.json()["disposition"] == "apply"
     assert provider_calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_async_deployment_provider_has_cleanup_first_finite_observation(
+    anyio_backend: str,
+) -> None:
+    provider_entered = anyio.Event()
+    provider_cleaned = anyio.Event()
+    active_providers = 0
+
+    async def provider() -> DeploymentInspection:
+        nonlocal active_providers
+        active_providers += 1
+        provider_entered.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            # Prove that the timeout waits for cooperative async cleanup instead
+            # of abandoning provider work behind the completed HTTP request.
+            with anyio.CancelScope(shield=True):
+                await anyio.lowlevel.checkpoint()
+                active_providers -= 1
+                provider_cleaned.set()
+
+    service = _service(observation_timeout_s=0.02)
+    transport = httpx.ASGITransport(app=_app(service, async_inspection_provider=provider))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/pgviewkit/deployment")
+
+    assert provider_entered.is_set()
+    assert provider_cleaned.is_set()
+    assert active_providers == 0
+    assert response.status_code == 504
+    assert response.json()["detail"]["code"] == "PGVK_BACKEND_TIMEOUT"
+    assert service.active_operations == 0
+    assert service._runner.active_workers == 0
+    await service.aclose(timeout_s=1)
 
 
 @pytest.mark.asyncio

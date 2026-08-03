@@ -234,8 +234,9 @@ def create_router(
 ) -> APIRouter:
     """Create stateless routes. No route deploys or mutates a pipeline.
 
-    A synchronous inspection provider is isolated in a bounded worker.  A
-    native async provider is awaited directly; the two modes are exclusive.
+    A synchronous inspection provider is isolated in a bounded worker. A
+    native async provider runs on the event loop with cooperative cancellation.
+    Both modes use the service's finite observation budget and are exclusive.
     Authorization dependencies are mandatory unless the caller makes the
     explicit development-only ``allow_unauthenticated=True`` choice.
     """
@@ -306,9 +307,16 @@ def create_router(
             try:
                 async with service.unary_operation():
                     if async_inspection_provider is not None:
-                        return _require_sync_result(
-                            await async_inspection_provider(),
-                            operation="async_inspection_provider",
+
+                        async def inspect_async() -> DeploymentInspection:
+                            return _require_sync_result(
+                                await async_inspection_provider(),
+                                operation="async_inspection_provider",
+                            )
+
+                        return await service._async_observation_call(
+                            inspect_async,
+                            operation="deployment inspection",
                         )
                     assert inspection_provider is not None
                     return await service._observation_call(
