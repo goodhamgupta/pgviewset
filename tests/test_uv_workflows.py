@@ -176,8 +176,63 @@ def test_testpypi_publish_workflow_releases_every_declared_version() -> None:
         is None
     )
 
-    assert workflow.count("if: github.ref == 'refs/heads/main'") == 3
+    assert workflow.count("if: github.ref == 'refs/heads/main'") == 6
     assert "persist-credentials: false" in workflow
+
+
+def test_testpypi_secret_is_downstream_of_exact_sha_quality_gates() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "publish-testpypi.yml").read_text(encoding="utf-8")
+    publish_job = workflow.split("\n  publish:\n", maxsplit=1)[1].split(
+        "\n  verify:\n", maxsplit=1
+    )[0]
+
+    assert 'python-version: ["3.11", "3.12", "3.13"]' in workflow
+    assert 'uv run pytest -m "not integration and not e2e" --cov' in workflow
+    assert "uv run pytest -o asyncio_mode=strict tests/test_service_fastapi.py" in workflow
+    assert "make audit" in workflow
+    assert "make spec-check" in workflow
+    assert "podman compose -f compose.e2e.yaml up -d --wait postgres" in workflow
+    assert "uv run pytest -m integration" in workflow
+    assert "podman compose -f compose.e2e.yaml down --volumes" in workflow
+    assert "needs: [quality, formal-model, postgres-integration, build]" in publish_job
+    assert publish_job.index("needs: [quality, formal-model, postgres-integration, build]") < (
+        publish_job.index("UV_PUBLISH_TOKEN")
+    )
+
+
+def test_current_testpypi_wheel_smoke_is_source_isolated_and_fail_closed() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "publish-testpypi.yml").read_text(encoding="utf-8")
+    smoke = (ROOT / "scripts" / "smoke_alpha_wheel.py").read_text(encoding="utf-8")
+
+    assert workflow.count("scripts/smoke_alpha_wheel.py") == 1
+    assert "if: matrix.version == '0.4.0a1'" in workflow
+    assert "if: matrix.version != '0.4.0a1'" in workflow
+    assert "working-directory: ${{ runner.temp }}" in workflow
+    assert (
+        '--with "${{ github.workspace }}/dist/pgviewkit-${{ matrix.version }}-py3-none-any.whl"'
+        in workflow
+    )
+    assert 'python "${{ github.workspace }}/scripts/smoke_alpha_wheel.py"' in workflow
+    assert "uv run --isolated --no-project --no-cache --python 3.13" in workflow
+
+    assert 'EXPECTED_VERSION = "0.4.0a1"' in smoke
+    assert 'importlib.metadata.distribution("pgviewkit")' in smoke
+    assert "not module_file.is_relative_to(repository_root)" in smoke
+    assert "not checkout_modules" in smoke
+    assert "NativePostgresCdcCapability.VERIFIED" in smoke
+    assert "RuntimeQualificationReason.KNOWN_BROKEN" in smoke
+    assert "RuntimeQualificationReason.UNQUALIFIED_RUNTIME" in smoke
+    assert "not report.deployment_eligible" in smoke
+    assert "not decision.deployment_eligible" in smoke
+    assert "sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48" in smoke
+    assert "sha256:6832945b559795936d3051dd610618f2d0b716117ad3bb95cecf2028479e7ae5" in smoke
+    assert "sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2" in smoke
+    assert 'UPSTREAM_VERSION = "0.324.0"' in smoke
+    assert 'UPSTREAM_REVISION = "79b56b76bc4f23b7d518ce5d48c6f5b21b269214"' in smoke
+    assert 'RUNTIME_PLATFORM = "linux/arm64"' in smoke
+    assert 'STOCK_BUILD_ID = "feldera-official-0.324.0-arm64"' in smoke
+    assert 'OVERLAY_BUILD_ID = "pgviewkit-test-postgres-cdc-classifier-v1"' in smoke
+    assert 'revision="wheel-smoke"' not in smoke
 
 
 def test_all_workflow_actions_are_pinned_to_commits() -> None:
