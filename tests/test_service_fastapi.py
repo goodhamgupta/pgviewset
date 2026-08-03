@@ -70,6 +70,7 @@ from pgviewkit.service import (
     PGViewService,
     PGViewServiceState,
     StreamingWorkerOwnership,
+    _PaginationInvariantError,
 )
 
 _CURSOR_SIGNING_KEY = b"pgviewkit-service-test-signing-key-v1"
@@ -1784,7 +1785,7 @@ async def test_cursor_round_trips_supported_scalar_key_values_safely(
             ),
         )
     )
-    backend = _Backend(rows=({"cursor_key": value}, {"cursor_key": value}))
+    backend = _Backend(rows=({"cursor_key": value}, {"cursor_key": 999}))
     service = PGViewService(
         backend,  # type: ignore[arg-type]
         program,
@@ -1820,7 +1821,7 @@ async def test_binary_cursor_atoms_are_typed_canonical_and_deterministic() -> No
     cursors: set[str] = set()
 
     for value in (b"\xfb\xff\x00", bytearray(b"\xfb\xff\x00"), memoryview(b"\xfb\xff\x00")):
-        backend = _Backend(rows=({"cursor_key": value}, {"cursor_key": value}))
+        backend = _Backend(rows=({"cursor_key": value}, {"cursor_key": b"\xfc"}))
         service = PGViewService(
             backend,  # type: ignore[arg-type]
             program,
@@ -1843,6 +1844,50 @@ async def test_binary_cursor_atoms_are_typed_canonical_and_deterministic() -> No
         )
 
     assert len(cursors) == 1
+
+
+@pytest.mark.asyncio
+async def test_snapshot_rejects_duplicate_view_keys_across_the_page_boundary() -> None:
+    backend = _Backend(
+        rows=(
+            {"artist_id": 1, "region": "APAC"},
+            {"artist_id": 2, "region": "EU"},
+            {"artist_id": 2, "region": "EU"},
+        )
+    )
+    service = _service(backend)
+
+    with pytest.raises(_PaginationInvariantError, match="duplicate declared view-key"):
+        await service.snapshot("artist_sales", limit=2)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_validates_every_lookahead_key_before_issuing_a_cursor() -> None:
+    backend = _Backend(
+        rows=(
+            {"artist_id": 1, "region": "APAC"},
+            {"artist_id": 2, "region": None},
+        )
+    )
+    service = _service(backend)
+
+    with pytest.raises(_PaginationInvariantError, match="invalid primary-key cursor value"):
+        await service.snapshot("artist_sales", limit=1)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_rejects_backend_rows_beyond_the_requested_window() -> None:
+    backend = _Backend(
+        rows=(
+            {"artist_id": 1, "region": "APAC"},
+            {"artist_id": 2, "region": "EU"},
+            {"artist_id": 3, "region": "NA"},
+        )
+    )
+    service = _service(backend)
+
+    with pytest.raises(_PaginationInvariantError, match="exceeded"):
+        await service.snapshot("artist_sales", limit=1)
 
 
 @pytest.mark.asyncio
@@ -2964,7 +3009,7 @@ def test_http_snapshot_rejects_noncanonical_binary_cursor_atoms(
     backend = _Backend(
         rows=(
             {"artist_id": b"\xff", "region": "APAC"},
-            {"artist_id": b"\xff", "region": "APAC"},
+            {"artist_id": b"\xff", "region": "EU"},
         )
     )
     client = _client(_service(backend))

@@ -227,34 +227,34 @@ def _detached_exception(exception: Exception) -> Exception:
     return detached
 
 
-def _encode_cursor_atom(value: Any) -> list[str]:
+def _encode_cursor_atom(value: Any) -> tuple[str, str]:
     if value is None:
         raise ValueError("primary-key cursor values must not be null")
     if isinstance(value, bool):
-        return ["b", "1" if value else "0"]
+        return ("b", "1" if value else "0")
     if isinstance(value, int):
-        return ["i", str(value)]
+        return ("i", str(value))
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError("primary-key cursor values must be finite")
-        return ["f", repr(value)]
+        return ("f", repr(value))
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError("primary-key cursor values must be finite")
-        return ["d", str(value)]
+        return ("d", str(value))
     if isinstance(value, (bytes, bytearray, memoryview)):
         encoded = base64.urlsafe_b64encode(bytes(value)).rstrip(b"=").decode("ascii")
-        return ["bin", encoded]
+        return ("bin", encoded)
     if isinstance(value, str):
-        return ["s", value]
+        return ("s", value)
     if isinstance(value, datetime):
-        return ["dt", value.isoformat()]
+        return ("dt", value.isoformat())
     if isinstance(value, date):
-        return ["date", value.isoformat()]
+        return ("date", value.isoformat())
     if isinstance(value, time):
-        return ["time", value.isoformat()]
+        return ("time", value.isoformat())
     if isinstance(value, UUID):
-        return ["u", str(value)]
+        return ("u", str(value))
     raise ValueError(f"unsupported primary-key cursor value type {type(value).__name__!r}")
 
 
@@ -338,22 +338,13 @@ def _encode_cursor(
     keys: tuple[str, ...],
     row: Mapping[str, Any],
 ) -> str:
-    try:
-        values = [_encode_cursor_atom(row[key]) for key in keys]
-    except KeyError as exc:
-        raise _PaginationInvariantError(
-            f"query result is missing cursor key column {exc.args[0]!r}"
-        ) from exc
-    except (TypeError, ValueError) as exc:
-        raise _PaginationInvariantError(
-            "query result contains an invalid primary-key cursor value"
-        ) from exc
+    values = _cursor_atoms(row, keys=keys)
     payload = [
         _CURSOR_VERSION,
         cursor_namespace,
         view_name,
         list(keys),
-        values,
+        [list(atom) for atom in values],
     ]
     payload_raw = json.dumps(
         payload,
@@ -377,6 +368,53 @@ def _encode_cursor(
     if len(cursor) > _MAX_CURSOR_LENGTH:
         raise _PaginationInvariantError("primary-key values are too large for a cursor")
     return cursor
+
+
+def _cursor_atoms(
+    row: Mapping[str, Any],
+    *,
+    keys: tuple[str, ...],
+) -> tuple[tuple[str, str], ...]:
+    """Return a hashable canonical key or reject malformed backend data."""
+
+    try:
+        values = tuple(_encode_cursor_atom(row[key]) for key in keys)
+    except KeyError as exc:
+        raise _PaginationInvariantError(
+            f"query result is missing cursor key column {exc.args[0]!r}"
+        ) from exc
+    except (TypeError, ValueError) as exc:
+        raise _PaginationInvariantError(
+            "query result contains an invalid primary-key cursor value"
+        ) from exc
+    return values
+
+
+def _validate_page_keys(
+    rows: tuple[dict[str, Any], ...],
+    *,
+    keys: tuple[str, ...],
+    maximum_rows: int,
+) -> None:
+    """Fail closed if one key can make this page's cursor ambiguous.
+
+    The query asks for one look-ahead row. Therefore a duplicate split across
+    the visible page boundary is present in this validation window. A later
+    duplicate is checked when its own page is read. This gives keyset traversal
+    an executable uniqueness guard even though Feldera view indexes themselves
+    do not enforce uniqueness.
+    """
+
+    if len(rows) > maximum_rows:
+        raise _PaginationInvariantError("query result exceeded the requested pagination window")
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for row in rows:
+        encoded = _cursor_atoms(row, keys=keys)
+        if encoded in seen:
+            raise _PaginationInvariantError(
+                "query result contains duplicate declared view-key values"
+            )
+        seen.add(encoded)
 
 
 def _decode_cursor(
@@ -1515,6 +1553,11 @@ class PGViewService:
                 )
                 if result.observed_state is not None:
                     span.annotate(state=result.observed_state.value)
+                _validate_page_keys(
+                    result.rows,
+                    keys=keys,
+                    maximum_rows=limit + 1,
+                )
                 visible_rows = result.rows[:limit]
                 next_cursor = None
                 if len(result.rows) > limit:
