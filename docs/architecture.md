@@ -964,6 +964,12 @@ timeouts, truncated chunked responses, and transport resets are translated into
 the same terminal non-lossless record as clean unexpected EOF; malformed data
 that is not a transport-continuity failure remains a typed stream error.
 
+PgViewKit's built-in hub is process-local. A host must explicitly designate one
+dedicated streaming worker and route all stream traffic for a pipeline to that
+process; other workers are declared unary-only and reject stream admission.
+No worker-local flag is represented as a distributed lease, and arbitrary
+multi-worker stream routing is unsupported without an external fan-out tier.
+
 ## V1 guarantees and non-guarantees
 
 For an **admitted and successfully running** runtime, the principal correctness

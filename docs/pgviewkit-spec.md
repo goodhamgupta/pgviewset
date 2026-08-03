@@ -1588,6 +1588,14 @@ snapshot before applying later deltas. Only termination caused by reaching the
 requested `max_batches` count is normal completion without that terminal
 resynchronization envelope.
 
+The concrete process-local hub does not claim cross-process coordination.
+Streaming is disabled until the host explicitly declares one dedicated
+streaming worker process and routes all stream requests for that pipeline to
+it; other processes are unary-only workers. Omitting the ownership strategy or
+attempting to stream from a unary-only worker fails closed. Arbitrary
+multi-worker routing requires an external fan-out design and is not supported
+by this package contract.
+
 Requests-layer timeout exceptions, SDK communication errors, truncated chunked
 responses, and request-timeout exceptions are transport-continuity failures,
 not ordinary terminal completion and not row-decoding failures. The adapter
@@ -1678,6 +1686,12 @@ deployment route. `GET /deployment` is observation only and cannot invoke
 apply. Applications that build control routes call the typed backend or
 deployment controller explicitly and retain their authorization policy; doing
 so does not upgrade public streams to reliable delivery.
+
+Router construction requires application-supplied FastAPI authorization
+dependencies, which apply to HTTP, SSE, and WebSocket routes before view or
+pipeline details are disclosed. An empty dependency set is rejected unless the
+host explicitly passes `allow_unauthenticated=true`; that opt-out is intended
+only for controlled development deployments.
 
 Invalid cursor/request data maps to 422; an unexposed view maps to 404;
 ordinary invalid pipeline state maps to 409; a `DRAINING` or `CLOSED` service

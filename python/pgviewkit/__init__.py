@@ -68,6 +68,7 @@ from .errors import (
     QueryExecutionError,
     ServiceLifecycleError,
     SpecificationError,
+    StreamingWorkerOwnershipError,
     SubscriptionError,
     SubscriptionOverflowError,
     UnsupportedRuntimeCapabilityError,
@@ -175,7 +176,7 @@ from .postgres import (
     validate_logical_replication,
     validate_logical_replication_async,
 )
-from .service import PGViewService, PGViewServiceState
+from .service import PGViewService, PGViewServiceState, StreamingWorkerOwnership
 from .source_contract import (
     CompiledSourceContract,
     ContractColumn,
@@ -335,6 +336,8 @@ __all__ = [
     "SpecificationError",
     "StaleDeploymentGenerationError",
     "StateStoreSetupSummary",
+    "StreamingWorkerOwnership",
+    "StreamingWorkerOwnershipError",
     "SubscriptionBatch",
     "SubscriptionError",
     "SubscriptionMessageKind",

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.params import Depends as DependsParameter
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -27,6 +28,7 @@ from .errors import (
     PipelineNotFoundError,
     QueryExecutionError,
     ServiceLifecycleError,
+    StreamingWorkerOwnershipError,
 )
 from .inspection import DeploymentInspection
 from .models import PipelineState, PipelineStatus, QueryResult, SubscriptionBatch
@@ -92,6 +94,14 @@ def _service_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status_code=503,
             detail={"code": "PGVK_BACKEND_UNAVAILABLE", "message": "backend is unavailable"},
+        )
+    if isinstance(exc, StreamingWorkerOwnershipError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "PGVK_STREAMING_WORKER_UNAVAILABLE",
+                "message": "this worker does not serve pgviewkit streams",
+            },
         )
     if isinstance(exc, ServiceLifecycleError):
         return HTTPException(
@@ -215,11 +225,15 @@ def create_router(
     prefix: str = "/pgviewkit",
     inspection_provider: Callable[[], DeploymentInspection] | None = None,
     async_inspection_provider: (Callable[[], Awaitable[DeploymentInspection]] | None) = None,
+    authorization_dependencies: Sequence[DependsParameter] = (),
+    allow_unauthenticated: bool = False,
 ) -> APIRouter:
     """Create stateless routes. No route deploys or mutates a pipeline.
 
     A synchronous inspection provider is isolated in a bounded worker.  A
     native async provider is awaited directly; the two modes are exclusive.
+    Authorization dependencies are mandatory unless the caller makes the
+    explicit development-only ``allow_unauthenticated=True`` choice.
     """
 
     if inspection_provider is not None and async_inspection_provider is not None:
@@ -231,13 +245,24 @@ def create_router(
         )
     if async_inspection_provider is not None and not _is_async_callable(async_inspection_provider):
         raise TypeError("async_inspection_provider must be an async callable")
+    dependencies = tuple(authorization_dependencies)
+    if any(not isinstance(dependency, DependsParameter) for dependency in dependencies):
+        raise TypeError("authorization_dependencies must contain FastAPI Depends values")
+    if not dependencies and not allow_unauthenticated:
+        raise ValueError(
+            "authorization_dependencies are required unless allow_unauthenticated=True"
+        )
     unsafe_view_names = sorted(
         name for name in service.view_names if name in {".", ".."} or "/" in name or "\\" in name
     )
     if unsafe_view_names:
         raise ValueError("FastAPI-exposed view names must be unambiguous single path segments")
 
-    router = APIRouter(prefix=prefix, tags=["pgviewkit"])
+    router = APIRouter(
+        prefix=prefix,
+        tags=["pgviewkit"],
+        dependencies=list(dependencies),
+    )
     inspection_runner = BoundedSyncRunner(4)
 
     @router.get("/health", response_model=HealthResponse)
@@ -370,6 +395,14 @@ def create_router(
     ) -> None:
         if view_name not in service.view_names:
             await websocket.close(code=4404, reason="unknown view")
+            return
+        try:
+            await service.preflight_subscription()
+        except Exception:
+            # Authorization dependencies have already run. Keep deployment,
+            # ownership, and backend preflight details private and reject the
+            # handshake before accepting a stream that cannot be served.
+            await websocket.close(code=1013, reason="stream unavailable")
             return
         await websocket.accept()
         subscription = service.subscribe(

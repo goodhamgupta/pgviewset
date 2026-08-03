@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import copy
 import hashlib
 import hmac
+import importlib
 import inspect
 import json
 import math
+import os
 import secrets
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -25,13 +31,19 @@ import anyio
 from ._async import BoundedSyncRunner, complete_async_call
 from .backend import Backend
 from .compiler import quote_identifier, quote_sql_string
-from .errors import InvalidPipelineStateError, ServiceLifecycleError
+from .errors import (
+    InvalidPipelineStateError,
+    ServiceLifecycleError,
+    StreamingWorkerOwnershipError,
+    SubscriptionOverflowError,
+)
 from .models import (
     CompiledProgram,
     PipelineState,
     PipelineStatus,
     QueryResult,
     SubscriptionBatch,
+    SubscriptionMessageKind,
 )
 from .observer import ObserverCallback, OperationAction, observe_operation
 
@@ -39,6 +51,84 @@ T = TypeVar("T")
 _END = object()
 _CURSOR_VERSION = 1
 _MAX_CURSOR_LENGTH = 4_096
+
+
+@dataclass(frozen=True, slots=True)
+class StreamingWorkerOwnership:
+    """Declare this process's dedicated streaming-worker role.
+
+    The registry and fan-out queues are process-local. Applications running more
+    than one process MUST route every streaming request for a pipeline to one
+    dedicated owner process. Unary-only workers must use :meth:`unary_only`.
+    This declaration is intentionally not a distributed lease and does not make
+    arbitrary multi-worker streaming safe.
+    """
+
+    worker_id: str
+    owns_upstream_listeners: bool = True
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.worker_id, str)
+            or not self.worker_id
+            or len(self.worker_id) > 255
+            or "\x00" in self.worker_id
+        ):
+            raise ValueError(
+                "streaming worker_id must be a non-empty string of at most 255 characters"
+            )
+        if not isinstance(self.owns_upstream_listeners, bool):
+            raise TypeError("owns_upstream_listeners must be a boolean")
+
+    @classmethod
+    def dedicated_process(
+        cls,
+        worker_id: str | None = None,
+    ) -> StreamingWorkerOwnership:
+        """Declare this process the sole routed streaming owner."""
+
+        resolved = worker_id or f"pid-{os.getpid()}"
+        return cls(worker_id=resolved, owns_upstream_listeners=True)
+
+    @classmethod
+    def unary_only(cls, worker_id: str | None = None) -> StreamingWorkerOwnership:
+        """Declare a worker that must reject every streaming operation."""
+
+        resolved = worker_id or f"pid-{os.getpid()}"
+        return cls(worker_id=resolved, owns_upstream_listeners=False)
+
+
+@dataclass(slots=True, eq=False)
+class _FanoutSubscriber:
+    include_snapshot: bool
+    reliable: bool
+    queue_capacity: int
+    max_batches: int | None
+    stop_signal: ThreadEvent
+    queue: deque[SubscriptionBatch] = field(default_factory=deque)
+    next_sequence: int = 0
+    delivered_data_batches: int = 0
+    accepting: bool = True
+    terminal: bool = False
+    continuity_lost: bool = False
+    failure: Exception | None = None
+
+
+@dataclass(slots=True, eq=False)
+class _ViewUpstream:
+    view_name: str
+    include_snapshot: bool
+    timeout_s: float | None
+    subscribers: set[_FanoutSubscriber] = field(default_factory=set)
+    iterator: Iterator[SubscriptionBatch] | None = None
+    producer_task: asyncio.Task[None] | None = None
+    producer_cancel_scope: anyio.CancelScope | None = None
+    closed: anyio.Event = field(default_factory=anyio.Event)
+    stop_requested: bool = False
+    done: bool = False
+    read_started: bool = False
+    last_kind: SubscriptionMessageKind | None = None
+    failure: Exception | None = None
 
 
 def _is_async_callable(function: Callable[..., Any]) -> bool:
@@ -89,6 +179,22 @@ def _next_or_end(iterator: Iterator[T]) -> T | object:
         return next(iterator)
     except StopIteration:
         return _END
+
+
+def _detached_exception(exception: Exception) -> Exception:
+    """Copy an exception so concurrent subscribers never share traceback state."""
+
+    try:
+        detached = copy.copy(exception).with_traceback(None)
+    except Exception:
+        # Exception subclasses can implement hostile or non-copyable reduce
+        # protocols. Failure fan-out must still terminate every waiter without
+        # retaining or disclosing the original message.
+        detached = RuntimeError("pgviewkit upstream subscription failed")
+    detached.__cause__ = None
+    detached.__context__ = None
+    detached.__suppress_context__ = True
+    return detached
 
 
 def _encode_cursor_atom(value: Any) -> list[str]:
@@ -359,6 +465,9 @@ class PGViewService:
         view_names: set[str] | frozenset[str] | tuple[str, ...],
         max_concurrency: int = 16,
         max_subscription_concurrency: int = 16,
+        subscription_queue_capacity: int = 64,
+        subscription_backpressure_timeout_s: float | None = 30.0,
+        streaming_worker_ownership: StreamingWorkerOwnership | None = None,
         observer: ObserverCallback | None = None,
         deployment_verifier: Callable[[], PipelineStatus] | None = None,
         deployment_executor: Callable[[Callable[[], Any]], Any] | None = None,
@@ -371,6 +480,17 @@ class PGViewService:
             raise ValueError("max_concurrency must be positive")
         if max_subscription_concurrency < 1:
             raise ValueError("max_subscription_concurrency must be positive")
+        if subscription_queue_capacity < 2:
+            raise ValueError("subscription_queue_capacity must be at least 2")
+        if (
+            subscription_backpressure_timeout_s is not None
+            and subscription_backpressure_timeout_s <= 0
+        ):
+            raise ValueError("subscription_backpressure_timeout_s must be positive")
+        if streaming_worker_ownership is not None and not isinstance(
+            streaming_worker_ownership, StreamingWorkerOwnership
+        ):
+            raise TypeError("streaming_worker_ownership must be StreamingWorkerOwnership")
         if deployment_verifier is not None and async_deployment_verifier is not None:
             raise ValueError("sync and async deployment verifiers are mutually exclusive")
         if deployment_executor is not None and async_deployment_executor is not None:
@@ -435,6 +555,11 @@ class PGViewService:
         # Subscription SDK calls use their own worker pool so a blocked stream
         # cannot consume capacity reserved for unary status/query operations.
         self._subscription_runner = BoundedSyncRunner(max_subscription_concurrency)
+        self._subscription_queue_capacity = subscription_queue_capacity
+        self._subscription_backpressure_timeout_s = subscription_backpressure_timeout_s
+        self._streaming_worker_ownership = streaming_worker_ownership
+        self._stream_condition = anyio.Condition()
+        self._view_upstreams: dict[str, _ViewUpstream] = {}
         self._lifecycle = PGViewServiceState.OPEN
         self._lifecycle_condition = anyio.Condition()
         self._active_unary = 0
@@ -448,6 +573,18 @@ class PGViewService:
     @property
     def active_operations(self) -> int:
         return self._active_unary + self._active_subscriptions
+
+    @property
+    def streaming_worker_ownership(self) -> StreamingWorkerOwnership | None:
+        """Return the explicit dedicated-worker declaration, when configured."""
+
+        return self._streaming_worker_ownership
+
+    @property
+    def active_upstream_listeners(self) -> int:
+        """Return the number of process-local view producers currently registered."""
+
+        return len(self._view_upstreams)
 
     @asynccontextmanager
     async def _admit(
@@ -511,11 +648,16 @@ class PGViewService:
             self._lifecycle_condition.notify_all()
         for stop_signal in stop_signals:
             stop_signal.set()
-        if timeout_s is None:
+
+        async def finish_drain() -> None:
+            await self._stop_all_upstreams()
             await self._wait_until_idle()
+
+        if timeout_s is None:
+            await finish_drain()
         else:
             with anyio.fail_after(timeout_s):
-                await self._wait_until_idle()
+                await finish_drain()
 
     async def aclose(self, *, timeout_s: float | None = None) -> None:
         """Drain unary work, cancel streams, and close only after workers exit.
@@ -526,6 +668,7 @@ class PGViewService:
 
         if timeout_s is not None and timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
+        started_at = anyio.current_time()
         async with self._lifecycle_condition:
             if self._lifecycle is PGViewServiceState.CLOSED:
                 return
@@ -534,11 +677,40 @@ class PGViewService:
             self._lifecycle_condition.notify_all()
         for stop_signal in stop_signals:
             stop_signal.set()
-        if timeout_s is None:
+
+        async def finish_drain() -> None:
+            await self._stop_all_upstreams()
             await self._wait_until_idle()
+
+        if timeout_s is None:
+            await finish_drain()
         else:
             with anyio.fail_after(timeout_s):
-                await self._wait_until_idle()
+                await finish_drain()
+
+        if timeout_s is None:
+            runner_timeout_s = 30.0
+        else:
+            runner_timeout_s = timeout_s - (anyio.current_time() - started_at)
+            if runner_timeout_s <= 0:
+                raise TimeoutError("pgviewkit service close exceeded its deadline")
+
+        runner_failures: list[BaseException] = []
+
+        async def close_runner(runner: BoundedSyncRunner) -> None:
+            try:
+                await runner.aclose(timeout_s=runner_timeout_s)
+            except BaseException as exc:
+                runner_failures.append(exc)
+
+        # No admitted operation can dispatch more SDK work after
+        # ``finish_drain``. Close both independent budgets concurrently so the
+        # caller's timeout remains one total service deadline.
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(close_runner, self._runner)
+            task_group.start_soon(close_runner, self._subscription_runner)
+        if runner_failures:
+            raise runner_failures[0]
 
         async def finish_close() -> None:
             async with self._lifecycle_condition:
@@ -603,15 +775,30 @@ class PGViewService:
     async def _guarded_subscription_probe(self) -> PipelineStatus:
         """Linearize one subscription boundary against the exact deployment."""
 
+        return await self._guarded_read_probe(
+            operation="subscribe",
+            allowed_states=frozenset({PipelineState.RUNNING}),
+            subscription=True,
+        )
+
+    async def _guarded_read_probe(
+        self,
+        *,
+        operation: str,
+        allowed_states: frozenset[PipelineState],
+        subscription: bool = False,
+    ) -> PipelineStatus:
+        """Verify one short read boundary without spanning external I/O."""
+
         status = await self._guarded_call(
             self.backend.status,
             self.program.name,
-            subscription=True,
+            subscription=subscription,
         )
-        if status.state is not PipelineState.RUNNING:
+        if status.state not in allowed_states:
             raise InvalidPipelineStateError(
-                "pipeline must be running to open or continue a subscription",
-                operation="subscribe",
+                f"pipeline state does not permit {operation}",
+                operation=operation,
                 pipeline_name=self.program.name,
                 details={"state": status.state.value},
             )
@@ -621,6 +808,415 @@ class PGViewService:
         if view_name not in self.view_names:
             raise KeyError(f"view {view_name!r} is not exposed by this service")
         return view_name
+
+    def _require_streaming_worker_owner(self) -> None:
+        ownership = self._streaming_worker_ownership
+        if ownership is None:
+            raise StreamingWorkerOwnershipError(
+                "streaming is disabled until a dedicated worker ownership strategy is configured"
+            )
+        if not ownership.owns_upstream_listeners:
+            raise StreamingWorkerOwnershipError(
+                "this pgviewkit service is not the designated streaming worker "
+                f"({ownership.worker_id!r})"
+            )
+
+    @staticmethod
+    def _subscriber_message(
+        subscriber: _FanoutSubscriber,
+        batch: SubscriptionBatch,
+    ) -> SubscriptionBatch:
+        lossless = batch.lossless and subscriber.reliable and not subscriber.continuity_lost
+        message = batch.model_copy(
+            update={
+                "sequence": subscriber.next_sequence,
+                "lossless": lossless,
+            }
+        )
+        subscriber.next_sequence += 1
+        return message
+
+    def _subscriber_control(
+        self,
+        subscriber: _FanoutSubscriber,
+        upstream: _ViewUpstream,
+        kind: SubscriptionMessageKind,
+        *,
+        dropped_batches: int = 0,
+    ) -> SubscriptionBatch:
+        message = SubscriptionBatch(
+            pipeline_name=self.program.name,
+            relation_name=upstream.view_name,
+            sequence=subscriber.next_sequence,
+            kind=kind,
+            snapshot=False,
+            lossless=False,
+            dropped_batches=dropped_batches,
+        )
+        subscriber.next_sequence += 1
+        return message
+
+    def _mark_subscriber_resync(
+        self,
+        subscriber: _FanoutSubscriber,
+        upstream: _ViewUpstream,
+        *,
+        terminal: bool = False,
+    ) -> None:
+        if subscriber.continuity_lost:
+            return
+        subscriber.continuity_lost = True
+        subscriber.queue.append(
+            self._subscriber_control(
+                subscriber,
+                upstream,
+                SubscriptionMessageKind.RESYNC_REQUIRED,
+            )
+        )
+        if terminal:
+            subscriber.accepting = False
+            subscriber.terminal = True
+
+    async def _register_fanout_subscriber(
+        self,
+        *,
+        view: str,
+        include_snapshot: bool,
+        reliable: bool,
+        timeout_s: float | None,
+        max_batches: int | None,
+        stop_signal: ThreadEvent,
+    ) -> tuple[_ViewUpstream, _FanoutSubscriber] | None:
+        created = False
+        while True:
+            async with self._stream_condition:
+                if stop_signal.is_set():
+                    return None
+                upstream = self._view_upstreams.get(view)
+                if upstream is not None and (upstream.done or upstream.stop_requested):
+                    await self._stream_condition.wait()
+                    continue
+                if upstream is None:
+                    upstream = _ViewUpstream(
+                        view_name=view,
+                        include_snapshot=include_snapshot,
+                        timeout_s=timeout_s,
+                    )
+                    self._view_upstreams[view] = upstream
+                    created = True
+
+                subscriber = _FanoutSubscriber(
+                    include_snapshot=include_snapshot,
+                    reliable=reliable,
+                    queue_capacity=self._subscription_queue_capacity,
+                    max_batches=max_batches,
+                    stop_signal=stop_signal,
+                )
+                # Public/lossy transports can never claim continuity. A late or
+                # differently configured internal joiner likewise cannot share
+                # the upstream's already-started snapshot boundary silently.
+                late_or_mismatched = (
+                    upstream.read_started or include_snapshot != upstream.include_snapshot
+                )
+                if late_or_mismatched:
+                    self._mark_subscriber_resync(
+                        subscriber,
+                        upstream,
+                        terminal=True,
+                    )
+                elif not reliable:
+                    self._mark_subscriber_resync(subscriber, upstream)
+                upstream.subscribers.add(subscriber)
+                self._stream_condition.notify_all()
+                break
+
+        if created:
+            self._spawn_upstream_producer(upstream)
+        return upstream, subscriber
+
+    def _spawn_upstream_producer(self, upstream: _ViewUpstream) -> None:
+        async def producer() -> None:
+            with anyio.CancelScope() as cancel_scope:
+                upstream.producer_cancel_scope = cancel_scope
+                if upstream.stop_requested:
+                    cancel_scope.cancel()
+                await self._run_upstream_producer(upstream)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - exercised by downstream Trio users
+            trio_lowlevel = importlib.import_module("trio.lowlevel")
+            trio_lowlevel.spawn_system_task(producer)
+        else:
+            upstream.producer_task = loop.create_task(
+                producer(),
+                name=f"pgviewkit:{self.program.name}:{upstream.view_name}",
+            )
+
+    @staticmethod
+    def _upstream_should_stop(upstream: _ViewUpstream) -> bool:
+        """Read cross-task stop state without relying on local type narrowing."""
+
+        return upstream.stop_requested
+
+    async def _publish_upstream_failure(
+        self,
+        upstream: _ViewUpstream,
+        failure: Exception,
+    ) -> None:
+        async with self._stream_condition:
+            upstream.failure = _detached_exception(failure)
+            for subscriber in upstream.subscribers:
+                if subscriber.accepting:
+                    subscriber.accepting = False
+                    subscriber.failure = _detached_exception(failure)
+            self._stream_condition.notify_all()
+
+    @staticmethod
+    def _subscriber_receives(
+        subscriber: _FanoutSubscriber,
+        batch: SubscriptionBatch,
+    ) -> bool:
+        return not (batch.snapshot is True and not subscriber.include_snapshot)
+
+    async def _fanout_batch(
+        self,
+        upstream: _ViewUpstream,
+        batch: SubscriptionBatch,
+    ) -> None:
+        deadline = (
+            None
+            if self._subscription_backpressure_timeout_s is None
+            else anyio.current_time() + self._subscription_backpressure_timeout_s
+        )
+        async with self._stream_condition:
+            while True:
+                blockers = [
+                    subscriber
+                    for subscriber in upstream.subscribers
+                    if subscriber.accepting
+                    and subscriber.reliable
+                    and self._subscriber_receives(subscriber, batch)
+                    and len(subscriber.queue) >= subscriber.queue_capacity
+                ]
+                if not blockers or upstream.stop_requested:
+                    break
+                if deadline is None:
+                    await self._stream_condition.wait()
+                    continue
+                remaining = deadline - anyio.current_time()
+                if remaining > 0:
+                    with anyio.move_on_after(remaining) as wait_scope:
+                        await self._stream_condition.wait()
+                    if not wait_scope.cancel_called:
+                        continue
+                for subscriber in blockers:
+                    subscriber.accepting = False
+                    subscriber.failure = SubscriptionOverflowError(
+                        "reliable subscriber did not drain its bounded fan-out queue",
+                        operation="subscribe",
+                        pipeline_name=self.program.name,
+                        details={"queue_capacity": subscriber.queue_capacity},
+                        retryable=True,
+                    )
+                self._stream_condition.notify_all()
+
+            if self._upstream_should_stop(upstream):
+                return
+
+            for subscriber in tuple(upstream.subscribers):
+                if not subscriber.accepting or not self._subscriber_receives(subscriber, batch):
+                    continue
+                if len(subscriber.queue) >= subscriber.queue_capacity:
+                    # Reliable queues were handled above. A lossy queue discards
+                    # all ambiguous buffered state, reports the loss, requires a
+                    # fresh snapshot, and then terminates this subscriber.
+                    dropped = sum(
+                        item.kind is SubscriptionMessageKind.DATA for item in subscriber.queue
+                    ) + int(batch.kind is SubscriptionMessageKind.DATA)
+                    subscriber.queue.clear()
+                    subscriber.accepting = False
+                    subscriber.terminal = True
+                    subscriber.continuity_lost = True
+                    subscriber.queue.append(
+                        self._subscriber_control(
+                            subscriber,
+                            upstream,
+                            SubscriptionMessageKind.OVERFLOW,
+                            dropped_batches=max(1, dropped),
+                        )
+                    )
+                    subscriber.queue.append(
+                        self._subscriber_control(
+                            subscriber,
+                            upstream,
+                            SubscriptionMessageKind.RESYNC_REQUIRED,
+                        )
+                    )
+                    continue
+                subscriber.queue.append(self._subscriber_message(subscriber, batch))
+            upstream.last_kind = batch.kind
+            if not any(subscriber.accepting for subscriber in upstream.subscribers):
+                upstream.stop_requested = True
+            self._stream_condition.notify_all()
+
+    async def _run_upstream_producer(self, upstream: _ViewUpstream) -> None:
+        iterator: Iterator[SubscriptionBatch] | None = None
+        permit_acquired = False
+        body_failure: Exception | None = None
+        cancelled_class = anyio.get_cancelled_exc_class()
+        try:
+            await self._subscription_limiter.acquire()
+            permit_acquired = True
+            if self._upstream_should_stop(upstream):
+                return
+            # Once backend construction starts, retain its returned resource
+            # even if the last client disconnects concurrently. Otherwise the
+            # completion-safe worker can return an iterator after cancellation
+            # while this task has lost the only reference capable of closing it.
+            with anyio.CancelScope(shield=True):
+                iterator = await self._guarded_call(
+                    self.backend.subscribe,
+                    self.program.name,
+                    upstream.view_name,
+                    include_snapshot=upstream.include_snapshot,
+                    backpressure=True,
+                    timeout_s=upstream.timeout_s,
+                    max_batches=None,
+                    subscription=True,
+                )
+                upstream.iterator = iterator
+            if self._upstream_should_stop(upstream):
+                return
+            while not self._upstream_should_stop(upstream):
+                await self._guarded_subscription_probe()
+                if self._upstream_should_stop(upstream):
+                    return
+                async with self._stream_condition:
+                    upstream.read_started = True
+                    self._stream_condition.notify_all()
+                item = await self._subscription_call(_next_or_end, iterator)
+                if self._upstream_should_stop(upstream):
+                    return
+                if item is _END:
+                    if upstream.last_kind is not SubscriptionMessageKind.RESYNC_REQUIRED:
+                        await self._fanout_batch(
+                            upstream,
+                            SubscriptionBatch(
+                                pipeline_name=self.program.name,
+                                relation_name=upstream.view_name,
+                                sequence=0,
+                                kind=SubscriptionMessageKind.RESYNC_REQUIRED,
+                                snapshot=False,
+                                lossless=False,
+                            ),
+                        )
+                    return
+                if not isinstance(item, SubscriptionBatch):
+                    raise TypeError("backend subscription yielded an invalid batch")
+                await self._guarded_subscription_probe()
+                if self._upstream_should_stop(upstream):
+                    return
+                await self._fanout_batch(upstream, item)
+                if item.kind in {
+                    SubscriptionMessageKind.END,
+                    SubscriptionMessageKind.RESYNC_REQUIRED,
+                }:
+                    return
+        except BaseException as exc:
+            if isinstance(exc, cancelled_class):
+                pass
+            elif isinstance(exc, Exception):
+                body_failure = exc
+                await self._publish_upstream_failure(upstream, exc)
+            else:  # pragma: no cover - process-level exceptions remain process-level
+                raise
+        finally:
+            # Cancellation may already be active in the producer scope. The
+            # SDK close, permit release, registry removal, and waiter signal
+            # form one cleanup transaction; shielding only the SDK close can
+            # strand subscribers forever on ``upstream.closed``.
+            with anyio.CancelScope(shield=True):
+                if iterator is not None:
+                    close = getattr(iterator, "close", None)
+                    if callable(close):
+                        try:
+                            await self._subscription_call(close)
+                        except Exception as exc:
+                            if body_failure is None:
+                                await self._publish_upstream_failure(upstream, exc)
+                if permit_acquired:
+                    self._subscription_limiter.release()
+                async with self._stream_condition:
+                    upstream.done = True
+                    upstream.stop_requested = True
+                    if self._view_upstreams.get(upstream.view_name) is upstream:
+                        del self._view_upstreams[upstream.view_name]
+                    upstream.closed.set()
+                    self._stream_condition.notify_all()
+
+    async def _request_upstream_stop(self, upstream: _ViewUpstream) -> None:
+        async with self._stream_condition:
+            if upstream.done:
+                return
+            upstream.stop_requested = True
+            cancel_scope = upstream.producer_cancel_scope
+            self._stream_condition.notify_all()
+        if cancel_scope is not None:
+            cancel_scope.cancel()
+        # Do not call ``asyncio.Task.cancel()`` here. Direct task cancellation
+        # can pierce AnyIO cleanup shields between SDK close and the registry
+        # notification. A producer that has not installed its scope yet sees
+        # ``stop_requested`` immediately on startup and cancels that scope.
+        await complete_async_call(upstream.closed.wait)
+
+    async def _stop_all_upstreams(self) -> None:
+        async with self._stream_condition:
+            upstreams = tuple(self._view_upstreams.values())
+        for upstream in upstreams:
+            await self._request_upstream_stop(upstream)
+
+    async def _unregister_fanout_subscriber(
+        self,
+        upstream: _ViewUpstream,
+        subscriber: _FanoutSubscriber,
+    ) -> None:
+        async with self._stream_condition:
+            upstream.subscribers.discard(subscriber)
+            should_stop = not upstream.subscribers and not upstream.done
+            self._stream_condition.notify_all()
+        if should_stop:
+            await self._request_upstream_stop(upstream)
+        if upstream.failure is not None:
+            raise _detached_exception(upstream.failure)
+
+    async def _next_fanout_batch(
+        self,
+        upstream: _ViewUpstream,
+        subscriber: _FanoutSubscriber,
+    ) -> SubscriptionBatch | object:
+        async with self._stream_condition:
+            while True:
+                if subscriber.stop_signal.is_set():
+                    return _END
+                if subscriber.queue:
+                    batch = subscriber.queue.popleft()
+                    if batch.kind is SubscriptionMessageKind.DATA:
+                        subscriber.delivered_data_batches += 1
+                        if (
+                            subscriber.max_batches is not None
+                            and subscriber.delivered_data_batches >= subscriber.max_batches
+                        ):
+                            subscriber.accepting = False
+                            subscriber.terminal = True
+                            subscriber.queue.clear()
+                    self._stream_condition.notify_all()
+                    return batch
+                if subscriber.failure is not None:
+                    raise subscriber.failure
+                if subscriber.terminal or upstream.done:
+                    return _END
+                await self._stream_condition.wait()
 
     async def status(self) -> PipelineStatus:
         async with self.unary_operation():
@@ -653,6 +1249,7 @@ class PGViewService:
         network read itself is deliberately outside the PostgreSQL lease.
         """
 
+        self._require_streaming_worker_owner()
         async with self.unary_operation():
             await self._guarded_subscription_probe()
 
@@ -697,13 +1294,22 @@ class PGViewService:
                     f"SELECT * FROM {quote_identifier(view)}{where} "
                     f"ORDER BY {order_by} LIMIT {int(limit) + 1}"
                 )
+                allowed_states = frozenset({PipelineState.RUNNING, PipelineState.PAUSED})
+                await self._guarded_read_probe(
+                    operation="query",
+                    allowed_states=allowed_states,
+                )
                 result = cast(
                     QueryResult,
-                    await self._guarded_call(
+                    await self._call(
                         self.backend.query,
                         self.program.name,
                         sql,
                     ),
+                )
+                await self._guarded_read_probe(
+                    operation="query",
+                    allowed_states=allowed_states,
                 )
                 if result.observed_state is not None:
                     span.annotate(state=result.observed_state.value)
@@ -734,7 +1340,25 @@ class PGViewService:
         timeout_s: float | None = 30.0,
         max_batches: int | None = None,
     ) -> AsyncIterator[SubscriptionBatch]:
-        """Yield normalized change batches without blocking the event loop."""
+        """Yield one bounded process-local fan-out of a view's upstream stream.
+
+        Exactly one backend iterator is opened for a view in this service
+        process. The first attached subscriber selects the upstream snapshot and
+        transport timeout options; later subscribers share that iterator. A
+        late join receives ``resync_required`` because a process-local transport
+        sequence is not a durable connector cursor.
+
+        Reliable internal subscribers backpressure the single producer while
+        their bounded queue is full. Public/lossy subscribers never block the
+        producer: overflow replaces ambiguous buffered state with explicit
+        ``overflow`` and ``resync_required`` records and terminates that client.
+        """
+
+        if timeout_s is not None and timeout_s <= 0:
+            raise ValueError("timeout_s must be positive")
+        if max_batches is not None and max_batches <= 0:
+            raise ValueError("max_batches must be positive")
+        self._require_streaming_worker_owner()
 
         stop_signal = ThreadEvent()
         async with self._admit(subscription_stop_signal=stop_signal):
@@ -744,57 +1368,36 @@ class PGViewService:
                 action=OperationAction.SUBSCRIBE,
             ):
                 view = self._view(view_name)
-                async with self._subscription_limiter:
-                    if stop_signal.is_set():
-                        return
-                    iterator = await self._guarded_call(
-                        self.backend.subscribe,
-                        self.program.name,
-                        view,
-                        include_snapshot=include_snapshot,
-                        backpressure=reliable,
-                        timeout_s=timeout_s,
-                        max_batches=max_batches,
-                        subscription=True,
-                    )
-                    primary_failure = False
+                registration = await self._register_fanout_subscriber(
+                    view=view,
+                    include_snapshot=include_snapshot,
+                    reliable=reliable,
+                    timeout_s=timeout_s,
+                    max_batches=max_batches,
+                    stop_signal=stop_signal,
+                )
+                if registration is None:
+                    return
+                upstream, subscriber = registration
+                primary_failure = False
+                try:
+                    while True:
+                        item = await self._next_fanout_batch(upstream, subscriber)
+                        if item is _END or stop_signal.is_set():
+                            return
+                        assert isinstance(item, SubscriptionBatch)
+                        yield item
+                except BaseException:
+                    primary_failure = True
+                    raise
+                finally:
                     try:
-                        while True:
-                            if stop_signal.is_set():
-                                return
-                            # Never retain a shared PostgreSQL lease while the
-                            # SDK blocks on an HTTP socket. The pre/post probes
-                            # discard a batch when lifecycle or drain wins.
-                            await self._guarded_subscription_probe()
-                            if stop_signal.is_set():
-                                return
-                            item = await self._subscription_call(
-                                _next_or_end,
-                                iterator,
-                            )
-                            if item is _END or stop_signal.is_set():
-                                return
-                            if not isinstance(item, SubscriptionBatch):
-                                raise TypeError("backend subscription yielded an invalid batch")
-                            await self._guarded_subscription_probe()
-                            if stop_signal.is_set():
-                                return
-                            yield item
+                        await complete_async_call(
+                            lambda: self._unregister_fanout_subscriber(upstream, subscriber)
+                        )
                     except BaseException:
-                        primary_failure = True
-                        raise
-                    finally:
-                        close = getattr(iterator, "close", None)
-                        if callable(close):
-                            # Client disconnect/cancellation must release the
-                            # public SDK stream before its lifetime permit
-                            # becomes available.
-                            try:
-                                with anyio.CancelScope(shield=True):
-                                    await self._subscription_call(close)
-                            except BaseException:
-                                if not primary_failure:
-                                    raise
+                        if not primary_failure:
+                            raise
 
 
-__all__ = ["PGViewService", "PGViewServiceState"]
+__all__ = ["PGViewService", "PGViewServiceState", "StreamingWorkerOwnership"]

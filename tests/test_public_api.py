@@ -60,6 +60,7 @@ PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "QueryExecutionError",
         "ServiceLifecycleError",
         "SpecificationError",
+        "StreamingWorkerOwnershipError",
         "SubscriptionError",
         "SubscriptionOverflowError",
         "UnsupportedRuntimeCapabilityError",
@@ -190,7 +191,11 @@ PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "validate_logical_replication",
         "validate_logical_replication_async",
     ),
-    "pgviewkit.service": ("PGViewService", "PGViewServiceState"),
+    "pgviewkit.service": (
+        "PGViewService",
+        "PGViewServiceState",
+        "StreamingWorkerOwnership",
+    ),
     "pgviewkit.source_contract": (
         "CompiledSourceContract",
         "ContractColumn",

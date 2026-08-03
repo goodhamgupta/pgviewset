@@ -24,6 +24,7 @@ __all__ = [
     "QueryExecutionError",
     "ServiceLifecycleError",
     "SpecificationError",
+    "StreamingWorkerOwnershipError",
     "SubscriptionError",
     "SubscriptionOverflowError",
     "UnsupportedRuntimeCapabilityError",
@@ -118,6 +119,10 @@ class QueryExecutionError(BackendError):
 
 class ServiceLifecycleError(PGViewKitError, RuntimeError):
     """The async service is draining or closed and cannot admit new work."""
+
+
+class StreamingWorkerOwnershipError(ServiceLifecycleError):
+    """This service process is not authorized to own backend stream listeners."""
 
 
 class SubscriptionError(BackendError):

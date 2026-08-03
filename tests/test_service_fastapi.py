@@ -17,10 +17,12 @@ from uuid import UUID
 import anyio
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, WebSocketException
 from fastapi.testclient import TestClient
+from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocketDisconnect
 
+from pgviewkit._async import AsyncExecutionState
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import (
     ControllerCompatibilityError,
@@ -36,6 +38,8 @@ from pgviewkit.errors import (
     PipelineConflictError,
     PipelineNotFoundError,
     ServiceLifecycleError,
+    StreamingWorkerOwnershipError,
+    SubscriptionOverflowError,
 )
 from pgviewkit.fastapi import _raise_service_error, create_lifespan, create_router
 from pgviewkit.inspection import (
@@ -54,6 +58,7 @@ from pgviewkit.models import (
     PipelineStatus,
     QueryResult,
     SubscriptionBatch,
+    SubscriptionMessageKind,
 )
 from pgviewkit.observer import (
     ObserverCallback,
@@ -61,10 +66,15 @@ from pgviewkit.observer import (
     OperationEvent,
     OperationOutcome,
 )
-from pgviewkit.service import PGViewService, PGViewServiceState
+from pgviewkit.service import (
+    PGViewService,
+    PGViewServiceState,
+    StreamingWorkerOwnership,
+)
 
 _CURSOR_SIGNING_KEY = b"pgviewkit-service-test-signing-key-v1"
 _ROTATED_CURSOR_SIGNING_KEY = b"pgviewkit-service-test-signing-key-v2"
+_STREAM_OWNER = StreamingWorkerOwnership.dedicated_process("test-stream-worker")
 
 
 def _program():
@@ -105,6 +115,27 @@ def _batch(
         ),
         snapshot=snapshot,
     )
+
+
+class _CloseTrackingIterator(Iterator[SubscriptionBatch]):
+    def __init__(
+        self,
+        iterator: Iterator[SubscriptionBatch],
+        on_close: Callable[[], None],
+    ) -> None:
+        self._iterator = iterator
+        self._on_close = on_close
+
+    def __next__(self) -> SubscriptionBatch:
+        return next(self._iterator)
+
+    def close(self) -> None:
+        try:
+            close = getattr(self._iterator, "close", None)
+            if callable(close):
+                close()
+        finally:
+            self._on_close()
 
 
 @dataclass
@@ -157,7 +188,10 @@ class _Backend:
             finally:
                 self.stream_closed = True
 
-        return stream()
+        return _CloseTrackingIterator(
+            stream(),
+            lambda: setattr(self, "stream_closed", True),
+        )
 
 
 @dataclass
@@ -308,6 +342,22 @@ class _FailingWebSocket:
         self.close_calls.append((code, reason))
 
 
+@dataclass
+class _RecordingWebSocket:
+    accepted: bool = False
+    sent: list[dict[str, Any]] = field(default_factory=list)
+    close_calls: list[tuple[int, str]] = field(default_factory=list)
+
+    async def accept(self) -> None:
+        self.accepted = True
+
+    async def send_json(self, message: dict[str, Any]) -> None:
+        self.sent.append(message)
+
+    async def close(self, *, code: int, reason: str) -> None:
+        self.close_calls.append((code, reason))
+
+
 def _service(
     backend: _Backend | None = None,
     *,
@@ -317,6 +367,9 @@ def _service(
     deployment_executor: Callable[[Callable[[], Any]], Any] | None = None,
     async_deployment_verifier: Callable[[], Awaitable[PipelineStatus]] | None = None,
     async_deployment_executor: (Callable[[Callable[[], Any]], Awaitable[Any]] | None) = None,
+    subscription_queue_capacity: int = 64,
+    subscription_backpressure_timeout_s: float | None = 30.0,
+    streaming_worker_ownership: StreamingWorkerOwnership | None = _STREAM_OWNER,
 ) -> PGViewService:
     return PGViewService(
         backend or _Backend(),  # type: ignore[arg-type]
@@ -324,6 +377,9 @@ def _service(
         view_names={"artist_sales", 'odd"name'},
         max_concurrency=2,
         max_subscription_concurrency=2,
+        subscription_queue_capacity=subscription_queue_capacity,
+        subscription_backpressure_timeout_s=subscription_backpressure_timeout_s,
+        streaming_worker_ownership=streaming_worker_ownership,
         observer=observer,
         cursor_signing_key=cursor_signing_key,
         deployment_verifier=deployment_verifier,
@@ -345,6 +401,7 @@ def _app(
             service,
             inspection_provider=inspection_provider,
             async_inspection_provider=async_inspection_provider,
+            allow_unauthenticated=True,
         )
     )
     return app
@@ -565,6 +622,78 @@ def test_deployment_provider_modes_are_exclusive_and_explicit() -> None:
     assert calls == 0
 
 
+def test_router_requires_explicit_authorization_or_unauthenticated_opt_out() -> None:
+    service = _service()
+
+    with pytest.raises(
+        ValueError,
+        match="authorization_dependencies are required",
+    ):
+        create_router(service)
+    with pytest.raises(TypeError, match="must contain FastAPI Depends"):
+        create_router(
+            service,
+            authorization_dependencies=(object(),),  # type: ignore[arg-type]
+        )
+
+    router = create_router(service, allow_unauthenticated=True)
+    assert router.routes
+
+
+def test_router_authorization_dependencies_guard_http_sse_and_websocket() -> None:
+    backend = _Backend()
+    service = _service(backend)
+    authorized_scopes: list[str] = []
+
+    async def authorize(connection: HTTPConnection) -> None:
+        if connection.headers.get("authorization") != "Bearer test-token":
+            if connection.scope["type"] == "websocket":
+                raise WebSocketException(code=4401, reason="unauthorized")
+            raise HTTPException(status_code=401, detail="unauthorized")
+        authorized_scopes.append(connection.scope["type"])
+
+    app = FastAPI()
+    app.include_router(
+        create_router(
+            service,
+            authorization_dependencies=(Depends(authorize),),
+        )
+    )
+    client = TestClient(app)
+
+    assert client.get("/pgviewkit/views").status_code == 401
+    assert client.get("/pgviewkit/views/artist_sales").status_code == 401
+    assert client.get("/pgviewkit/views/private/events").status_code == 401
+    assert backend.query_calls == []
+    assert backend.subscription_calls == []
+    with (
+        pytest.raises(WebSocketDisconnect) as unauthorized,
+        client.websocket_connect("/pgviewkit/views/artist_sales/ws"),
+    ):
+        pytest.fail("the authorization dependency must reject the WebSocket")
+    assert unauthorized.value.code == 4401
+    assert backend.worker_threads == []
+
+    headers = {"Authorization": "Bearer test-token"}
+    assert client.get("/pgviewkit/views/artist_sales", headers=headers).status_code == 200
+    events = client.get(
+        "/pgviewkit/views/artist_sales/events",
+        params={"max_batches": 1},
+        headers=headers,
+    )
+    assert events.status_code == 200
+    assert "event: resync_required" in events.text
+    assert "event: data" in events.text
+    with client.websocket_connect(
+        "/pgviewkit/views/artist_sales/ws",
+        headers=headers,
+    ) as websocket:
+        assert websocket.receive_json()["kind"] == "resync_required"
+
+    assert authorized_scopes.count("http") >= 2
+    assert "websocket" in authorized_scopes
+
+
 def test_dynamic_sync_inspection_provider_closes_returned_coroutine(
     recwarn: pytest.WarningsRecorder,
 ) -> None:
@@ -699,6 +828,38 @@ def test_service_construction_validates_bounded_worker_and_allowlist() -> None:
     assert not hasattr(service, "delete")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ownership",
+    [
+        None,
+        StreamingWorkerOwnership.unary_only("unary-worker"),
+    ],
+)
+async def test_streaming_fails_closed_without_dedicated_worker_ownership(
+    ownership: StreamingWorkerOwnership | None,
+) -> None:
+    backend = _Backend()
+    service = _service(backend, streaming_worker_ownership=ownership)
+
+    assert (await service.snapshot("artist_sales")).row_count == 1
+    with pytest.raises(StreamingWorkerOwnershipError):
+        await service.preflight_subscription()
+    subscription = service.subscribe("artist_sales")
+    with pytest.raises(StreamingWorkerOwnershipError):
+        await anext(subscription)
+    assert backend.subscription_calls == []
+
+    response = _client(service).get("/pgviewkit/views/artist_sales/events")
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": {
+            "code": "PGVK_STREAMING_WORKER_UNAVAILABLE",
+            "message": "this worker does not serve pgviewkit streams",
+        }
+    }
+
+
 def test_service_rejects_sync_async_callback_mode_mixes_at_construction() -> None:
     def sync_verifier() -> PipelineStatus:
         raise AssertionError("constructor validation must not call callbacks")
@@ -806,7 +967,7 @@ async def test_async_deployment_callbacks_are_awaited_on_loop_and_sdk_stays_off_
     assert (await service.snapshot("artist_sales")).row_count == 1
 
     assert verifier_threads == [loop_thread]
-    assert executor_threads == [loop_thread]
+    assert executor_threads == [loop_thread, loop_thread]
     assert backend.worker_threads
     assert all(thread != loop_thread for thread in backend.worker_threads)
 
@@ -851,7 +1012,7 @@ async def test_deployment_executor_fences_subscription_boundaries_not_network_re
 
     class FencedBackend(_Backend):
         def query(self, pipeline_name: str, sql: str) -> QueryResult:
-            assert fence["active"] is True
+            assert fence["active"] is False
             observed.append("query")
             return super().query(pipeline_name, sql)
 
@@ -887,9 +1048,14 @@ async def test_deployment_executor_fences_subscription_boundaries_not_network_re
     await service.snapshot("artist_sales")
     batches = [batch async for batch in service.subscribe("artist_sales")]
 
-    assert len(batches) == 1
+    assert [batch.kind for batch in batches] == [
+        SubscriptionMessageKind.DATA,
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+    ]
     assert observed == [
+        "probe",
         "query",
+        "probe",
         "subscribe",
         "probe",
         "next",
@@ -898,7 +1064,7 @@ async def test_deployment_executor_fences_subscription_boundaries_not_network_re
         "next",
         "close",
     ]
-    assert fence == {"active": False, "calls": 5}
+    assert fence == {"active": False, "calls": 6}
 
 
 @pytest.mark.asyncio
@@ -936,6 +1102,43 @@ async def test_blocked_subscription_read_does_not_retain_deployment_fence() -> N
 
     assert received == [_batch()]
     assert backend.stream_closed is True
+
+
+@pytest.mark.asyncio
+async def test_snapshot_postcheck_discards_result_after_concurrent_mutation() -> None:
+    @dataclass
+    class BlockingQueryBackend(_Backend):
+        query_entered: threading.Event = field(default_factory=threading.Event)
+        query_release: threading.Event = field(default_factory=threading.Event)
+
+        def query(self, pipeline_name: str, sql: str) -> QueryResult:
+            self.query_entered.set()
+            if not self.query_release.wait(timeout=5):
+                raise RuntimeError("test query was not released")
+            return super().query(pipeline_name, sql)
+
+    backend = BlockingQueryBackend()
+    deployment_current = True
+    lifecycle_fence = threading.Lock()
+
+    def execute(operation: Callable[[], Any]) -> Any:
+        with lifecycle_fence:
+            if not deployment_current:
+                raise ControllerDriftError("deployment changed during snapshot query")
+            return operation()
+
+    service = _service(backend, deployment_executor=execute)
+    snapshot_task = asyncio.create_task(service.snapshot("artist_sales"))
+    assert await anyio.to_thread.run_sync(backend.query_entered.wait, 2)
+
+    with lifecycle_fence:
+        deployment_current = False
+    backend.query_release.set()
+
+    with pytest.raises(ControllerDriftError):
+        await snapshot_task
+    assert len(backend.query_calls) == 1
+    assert service.active_operations == 0
 
 
 @pytest.mark.asyncio
@@ -1263,7 +1466,7 @@ async def test_service_retains_reliable_subscription_for_trusted_internal_caller
                 "include_snapshot": True,
                 "backpressure": True,
                 "timeout_s": 4.5,
-                "max_batches": 2,
+                "max_batches": None,
             },
         )
     ]
@@ -1301,37 +1504,156 @@ async def test_subscription_close_failure_surfaces_without_a_primary_failure() -
 
 @pytest.mark.asyncio
 async def test_subscription_concurrency_bounds_complete_open_stream_lifetime() -> None:
-    backend = _Backend()
+    @dataclass
+    class GatedSharedBackend(_BlockingSubscriptionBackend):
+        first_probe_entered: threading.Event = field(default_factory=threading.Event)
+        first_probe_release: threading.Event = field(default_factory=threading.Event)
+        probe_calls: int = 0
+
+        def status(self, pipeline_name: str) -> PipelineStatus:
+            self.probe_calls += 1
+            if self.probe_calls == 1:
+                self.first_probe_entered.set()
+                if not self.first_probe_release.wait(timeout=5):
+                    raise RuntimeError("test probe was not released")
+            return super().status(pipeline_name)
+
+    backend = GatedSharedBackend()
     service = PGViewService(
         backend,  # type: ignore[arg-type]
         _program(),
         view_names={"artist_sales"},
         max_subscription_concurrency=1,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
     first = service.subscribe("artist_sales")
-    second_observed = anyio.Event()
+    second = service.subscribe("artist_sales")
+    observed: dict[str, SubscriptionBatch] = {}
 
-    assert (await anext(first)).sequence == 0
-
-    async def consume_second() -> None:
-        second = service.subscribe("artist_sales")
+    async def consume(name: str, subscription: Any) -> None:
         try:
-            assert (await anext(second)).sequence == 0
-            second_observed.set()
+            observed[name] = await anext(subscription)
         finally:
-            await second.aclose()
+            await subscription.aclose()
 
     async with anyio.create_task_group() as task_group:
-        task_group.start_soon(consume_second)
-        await anyio.sleep(0.05)
-        assert len(backend.subscription_calls) == 1
-        assert second_observed.is_set() is False
-
-        await first.aclose()
+        task_group.start_soon(consume, "first", first)
+        assert await anyio.to_thread.run_sync(backend.first_probe_entered.wait, 2)
+        task_group.start_soon(consume, "second", second)
         with anyio.fail_after(1):
-            await second_observed.wait()
+            while service.active_operations != 2:
+                await anyio.lowlevel.checkpoint()
+        assert len(backend.subscription_calls) == 1
+        backend.first_probe_release.set()
+        assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+        backend.next_release.set()
 
-    assert len(backend.subscription_calls) == 2
+    assert set(observed) == {"first", "second"}
+    assert all(batch.kind is SubscriptionMessageKind.DATA for batch in observed.values())
+    assert len(backend.subscription_calls) == 1
+    assert backend.stream_closed is True
+    assert service.active_upstream_listeners == 0
+
+
+@pytest.mark.asyncio
+async def test_lossy_slow_subscriber_gets_terminal_overflow_and_resync() -> None:
+    backend = _Backend(batches=tuple(_batch(sequence=index) for index in range(10)))
+    service = _service(backend, subscription_queue_capacity=2)
+    subscription = service.subscribe("artist_sales", reliable=False)
+
+    initial = await anext(subscription)
+    assert initial.kind is SubscriptionMessageKind.RESYNC_REQUIRED
+    with anyio.fail_after(1):
+        while not backend.stream_closed:
+            await anyio.lowlevel.checkpoint()
+    terminal = [batch async for batch in subscription]
+
+    assert [batch.kind for batch in terminal] == [
+        SubscriptionMessageKind.OVERFLOW,
+        SubscriptionMessageKind.RESYNC_REQUIRED,
+    ]
+    assert terminal[0].dropped_batches >= 1
+    assert all(batch.lossless is False for batch in (initial, *terminal))
+    sequences = [initial.sequence, *(batch.sequence for batch in terminal)]
+    assert sequences == sorted(set(sequences))
+    assert len(backend.subscription_calls) == 1
+    assert service.active_upstream_listeners == 0
+
+
+@pytest.mark.asyncio
+async def test_reliable_slow_subscriber_backpressures_then_times_out_without_dropping() -> None:
+    backend = _Backend(batches=tuple(_batch(sequence=index) for index in range(10)))
+    service = _service(
+        backend,
+        subscription_queue_capacity=2,
+        subscription_backpressure_timeout_s=0.05,
+    )
+    subscription = service.subscribe("artist_sales", reliable=True)
+    observed = [await anext(subscription)]
+
+    with anyio.fail_after(1):
+        while not backend.stream_closed:
+            await anyio.lowlevel.checkpoint()
+    with pytest.raises(SubscriptionOverflowError) as raised:
+        while True:
+            observed.append(await anext(subscription))
+
+    assert [batch.sequence for batch in observed] == [0, 1, 2]
+    assert all(batch.kind is SubscriptionMessageKind.DATA for batch in observed)
+    assert all(batch.lossless is True for batch in observed)
+    assert raised.value.details == {"queue_capacity": 2}
+    assert len(backend.subscription_calls) == 1
+    assert service.active_upstream_listeners == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_upstream_failure_is_copied_per_subscriber() -> None:
+    @dataclass
+    class GatedFailureBackend(_Backend):
+        first_probe_entered: threading.Event = field(default_factory=threading.Event)
+        first_probe_release: threading.Event = field(default_factory=threading.Event)
+        probe_calls: int = 0
+
+        def status(self, pipeline_name: str) -> PipelineStatus:
+            self.probe_calls += 1
+            if self.probe_calls == 1:
+                self.first_probe_entered.set()
+                if not self.first_probe_release.wait(timeout=5):
+                    raise RuntimeError("test probe was not released")
+            return super().status(pipeline_name)
+
+    backend = GatedFailureBackend(
+        batches=(),
+        stream_error=RuntimeError("shared upstream failed"),
+    )
+    service = _service(backend)
+    failures: list[RuntimeError] = []
+
+    async def consume() -> None:
+        subscription = service.subscribe("artist_sales")
+        try:
+            await anext(subscription)
+        except RuntimeError as exc:
+            failures.append(exc)
+        finally:
+            await subscription.aclose()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume)
+        assert await anyio.to_thread.run_sync(backend.first_probe_entered.wait, 2)
+        task_group.start_soon(consume)
+        with anyio.fail_after(1):
+            while service.active_operations != 2:
+                await anyio.lowlevel.checkpoint()
+        backend.first_probe_release.set()
+
+    assert len(failures) == 2
+    assert failures[0] is not failures[1]
+    assert all(failure.__cause__ is None for failure in failures)
+    assert all(failure.__context__ is None for failure in failures)
+    assert len(backend.subscription_calls) == 1
+    assert backend.stream_closed is True
+    assert service.active_upstream_listeners == 0
 
 
 @pytest.mark.asyncio
@@ -1343,6 +1665,7 @@ async def test_blocked_subscription_worker_does_not_starve_unary_calls() -> None
         view_names={"artist_sales"},
         max_concurrency=1,
         max_subscription_concurrency=1,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
 
     async def consume_one() -> None:
@@ -1372,6 +1695,7 @@ async def test_cancelling_blocked_subscription_waits_before_closing_iterator() -
         _program(),
         view_names={"artist_sales"},
         max_subscription_concurrency=1,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
     cancel_scope = anyio.CancelScope()
     finished = anyio.Event()
@@ -1401,6 +1725,52 @@ async def test_cancelling_blocked_subscription_waits_before_closing_iterator() -
             await finished.wait()
 
     assert backend.stream_closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_listener_cancellation_leaks_no_background_task_on_anyio_backend(
+    anyio_backend: str,
+) -> None:
+    backend = _BlockingSubscriptionBackend()
+    service = _service(backend)
+    subscription = service.subscribe("artist_sales")
+    cancel_scope = anyio.CancelScope()
+    finished = anyio.Event()
+
+    async def consume() -> None:
+        try:
+            with cancel_scope:
+                await anext(subscription)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await subscription.aclose()
+            finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume)
+        assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+        cancel_scope.cancel()
+        await anyio.sleep(0.02)
+        assert finished.is_set() is False
+        backend.next_release.set()
+        with anyio.fail_after(1):
+            await finished.wait()
+
+    await service.aclose(timeout_s=1)
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+    assert service.active_upstream_listeners == 0
+    assert service._runner.state is AsyncExecutionState.CLOSED
+    assert service._subscription_runner.state is AsyncExecutionState.CLOSED
+    if anyio_backend == "asyncio":
+        await anyio.lowlevel.checkpoint()
+        assert not [
+            task
+            for task in asyncio.all_tasks()
+            if task is not asyncio.current_task()
+            and task.get_name().startswith("pgviewkit:chinook:")
+        ]
 
 
 @pytest.mark.asyncio
@@ -1523,6 +1893,7 @@ async def test_direct_task_cancellation_waits_before_closing_subscription() -> N
         _program(),
         view_names={"artist_sales"},
         max_subscription_concurrency=1,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
     subscription = service.subscribe("artist_sales")
     next_task = asyncio.create_task(anext(subscription))
@@ -1602,6 +1973,7 @@ async def test_aclose_signals_blocked_stream_discards_batch_and_retains_permit()
         _program(),
         view_names={"artist_sales"},
         max_subscription_concurrency=1,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
     received: list[SubscriptionBatch] = []
     close_finished = anyio.Event()
@@ -1659,6 +2031,7 @@ async def test_drain_signals_blocked_stream_and_remains_draining() -> None:
         _program(),
         view_names={"artist_sales"},
         max_subscription_concurrency=1,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
     received: list[SubscriptionBatch] = []
     drain_finished = anyio.Event()
@@ -1692,33 +2065,37 @@ async def test_drain_signals_blocked_stream_and_remains_draining() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aclose_does_not_construct_stream_waiting_for_lifetime_permit() -> None:
-    backend = _Backend(batches=(_batch(sequence=1),))
+async def test_aclose_race_keeps_one_listener_and_terminates_late_joiner() -> None:
+    backend = _BlockingSubscriptionBackend()
     service = PGViewService(
         backend,
         _program(),
         view_names={"artist_sales"},
         max_subscription_concurrency=1,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
     first = service.subscribe("artist_sales")
     second = service.subscribe("artist_sales")
-    assert (await anext(first)).sequence == 1
+    first_finished = anyio.Event()
     second_finished = anyio.Event()
+    second_observed: list[SubscriptionBatch] = []
+
+    async def consume_first() -> None:
+        with pytest.raises(StopAsyncIteration):
+            await anext(first)
+        first_finished.set()
 
     async def consume_second() -> None:
-        with pytest.raises(StopAsyncIteration):
-            await anext(second)
+        second_observed.extend([batch async for batch in second])
         second_finished.set()
 
-    async def close_service() -> None:
-        await service.aclose()
-
     async with anyio.create_task_group() as task_group:
+        task_group.start_soon(consume_first)
+        assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
         task_group.start_soon(consume_second)
         with anyio.fail_after(1):
-            while service.active_operations != 2:
-                await anyio.lowlevel.checkpoint()
-        task_group.start_soon(close_service)
+            await second_finished.wait()
+        close_task = asyncio.create_task(service.aclose())
         with anyio.fail_after(1):
             while service.state is PGViewServiceState.OPEN:
                 await anyio.lowlevel.checkpoint()
@@ -1735,11 +2112,13 @@ async def test_aclose_does_not_construct_stream_waiting_for_lifetime_permit() ->
                 },
             )
         ]
-        assert second_finished.is_set() is False
-        await first.aclose()
+        assert close_task.done() is False
+        backend.next_release.set()
         with anyio.fail_after(1):
-            await second_finished.wait()
+            await first_finished.wait()
+            await close_task
 
+    assert [batch.kind for batch in second_observed] == [SubscriptionMessageKind.RESYNC_REQUIRED]
     assert len(backend.subscription_calls) == 1
     assert service.state is PGViewServiceState.CLOSED
 
@@ -1762,6 +2141,7 @@ async def test_aclose_after_subscription_probe_never_enters_blocking_next() -> N
         _program(),
         view_names={"artist_sales"},
         async_deployment_executor=execute,
+        streaming_worker_ownership=_STREAM_OWNER,
     )
     subscription = service.subscribe("artist_sales")
     consume_finished = anyio.Event()
@@ -1842,7 +2222,7 @@ async def test_subscription_can_resume_and_close_from_different_tasks() -> None:
         task_group.start_soon(close_from_third_task)
         await close_finished.wait()
 
-    assert observed == [1, 2]
+    assert observed == [0, 1]
     assert backend.stream_closed is True
     assert service.active_operations == 0
 
@@ -1877,6 +2257,8 @@ async def test_aclose_timeout_leaves_draining_and_can_be_completed_later() -> No
     assert service.state is PGViewServiceState.DRAINING
     await service.aclose(timeout_s=1)
     assert service.state is PGViewServiceState.CLOSED
+    assert service._runner.state is AsyncExecutionState.CLOSED
+    assert service._subscription_runner.state is AsyncExecutionState.CLOSED
 
 
 @pytest.mark.asyncio
@@ -1910,6 +2292,8 @@ async def test_concurrent_aclose_is_idempotent_and_never_closes_caller_backend()
 
     assert closed_callers == 8
     assert service.state is PGViewServiceState.CLOSED
+    assert service._runner.state is AsyncExecutionState.CLOSED
+    assert service._subscription_runner.state is AsyncExecutionState.CLOSED
     await service.aclose()
 
     caller_owned_backend = _CallerOwnedBackend()
@@ -2239,12 +2623,14 @@ def test_sse_encodes_batches_and_surfaces_terminal_stream_errors() -> None:
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
-    assert "id: 7\nevent: data\ndata: " in response.text
+    assert "id: 0\nevent: resync_required\ndata: " in response.text
+    assert "id: 1\nevent: data\ndata: " in response.text
     assert '"snapshot":null' in response.text
     assert '"payload":{"$pgviewkit.binary.v1":"AP8="}' in response.text
     assert "event: error\ndata: pgviewkit stream failed\n\n" in response.text
     assert "upstream" not in response.text
-    assert backend.subscription_calls[0][2]["backpressure"] is False
+    assert '"lossless":false' in response.text
+    assert backend.subscription_calls[0][2]["backpressure"] is True
     parameters = client.get("/openapi.json").json()["paths"]["/pgviewkit/views/{view_name}/events"][
         "get"
     ]["parameters"]
@@ -2253,7 +2639,7 @@ def test_sse_encodes_batches_and_surfaces_terminal_stream_errors() -> None:
 
 @pytest.mark.asyncio
 async def test_early_sse_body_close_closes_subscription_before_body_completion() -> None:
-    backend = _Backend(batches=(_batch(sequence=1), _batch(sequence=2)))
+    backend = _BlockingSubscriptionBackend()
     service = _service(backend)
     endpoint = _route_endpoint(
         _app(service),
@@ -2269,15 +2655,61 @@ async def test_early_sse_body_close_closes_subscription_before_body_completion()
     body = response.body_iterator
     first = await anext(body)
 
-    assert first.startswith(b"id: 1\n")
+    assert first.startswith(b"id: 0\nevent: resync_required\n")
     assert service.active_operations == 1
     assert backend.stream_closed is False
+    assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
 
-    await body.aclose()
+    close_task = asyncio.create_task(body.aclose())
+    await anyio.sleep(0.02)
+    assert close_task.done() is False
+    backend.next_release.set()
+    await close_task
 
     assert backend.stream_closed is True
     assert service.active_operations == 0
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sse_discards_batch_when_deployment_changes_during_upstream_read() -> None:
+    backend = _BlockingSubscriptionBackend()
+    deployment_current = True
+    lifecycle_fence = threading.Lock()
+
+    def execute(operation: Callable[[], Any]) -> Any:
+        with lifecycle_fence:
+            if not deployment_current:
+                raise ControllerDriftError("deployment changed during SSE read")
+            return operation()
+
+    service = _service(backend, deployment_executor=execute)
+    endpoint = _route_endpoint(
+        _app(service),
+        "/pgviewkit/views/{view_name}/events",
+    )
+    response = await endpoint(
+        view_name="artist_sales",
+        include_snapshot=True,
+        timeout_s=30.0,
+        max_batches=None,
+    )
+    body = response.body_iterator
+
+    assert b"event: resync_required" in await anext(body)
+    data_task = asyncio.create_task(anext(body))
+    assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+    with lifecycle_fence:
+        deployment_current = False
+    backend.next_release.set()
+
+    terminal = await data_task
+    assert terminal == b"event: error\ndata: pgviewkit stream failed\n\n"
+    with pytest.raises(StopAsyncIteration):
+        await anext(body)
+    assert b"event: data" not in terminal
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
 
 
 def test_sse_rejects_unknown_view_before_sending_stream_headers() -> None:
@@ -2342,10 +2774,15 @@ def test_websocket_streams_best_effort_snapshot_batches() -> None:
     client = _client(_service(backend))
 
     with client.websocket_connect("/pgviewkit/views/artist_sales/ws") as websocket:
+        initial = websocket.receive_json()
         message = websocket.receive_json()
 
-    assert message["sequence"] == 3
+    assert initial["sequence"] == 0
+    assert initial["kind"] == "resync_required"
+    assert initial["lossless"] is False
+    assert message["sequence"] == 1
     assert message["snapshot"] is None
+    assert message["lossless"] is False
     assert message["events"][0]["row"]["payload"] == {"$pgviewkit.binary.v1": "gAA="}
     assert backend.subscription_calls == [
         (
@@ -2353,7 +2790,7 @@ def test_websocket_streams_best_effort_snapshot_batches() -> None:
             "artist_sales",
             {
                 "include_snapshot": True,
-                "backpressure": False,
+                "backpressure": True,
                 "timeout_s": 30.0,
                 "max_batches": None,
             },
@@ -2389,6 +2826,67 @@ async def test_websocket_send_exit_closes_subscription_before_handler_completion
     else:
         assert websocket.close_calls == []
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_websocket_discards_batch_when_deployment_changes_during_read() -> None:
+    backend = _BlockingSubscriptionBackend()
+    deployment_current = True
+    lifecycle_fence = threading.Lock()
+
+    def execute(operation: Callable[[], Any]) -> Any:
+        with lifecycle_fence:
+            if not deployment_current:
+                raise ControllerDriftError("deployment changed during WebSocket read")
+            return operation()
+
+    service = _service(backend, deployment_executor=execute)
+    endpoint = _route_endpoint(
+        _app(service),
+        "/pgviewkit/views/{view_name}/ws",
+    )
+    websocket = _RecordingWebSocket()
+    handler = asyncio.create_task(endpoint(websocket=websocket, view_name="artist_sales"))
+    assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
+    assert [message["kind"] for message in websocket.sent] == ["resync_required"]
+
+    with lifecycle_fence:
+        deployment_current = False
+    backend.next_release.set()
+    await handler
+
+    assert [message["kind"] for message in websocket.sent] == ["resync_required"]
+    assert websocket.close_calls == [(1011, "subscription failed")]
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["non_owner", "not_running"])
+async def test_websocket_preflight_rejects_before_accept(
+    failure_kind: str,
+) -> None:
+    backend = _Backend(
+        state=(PipelineState.STOPPED if failure_kind == "not_running" else PipelineState.RUNNING)
+    )
+    ownership = (
+        StreamingWorkerOwnership.unary_only("unary-worker")
+        if failure_kind == "non_owner"
+        else _STREAM_OWNER
+    )
+    service = _service(backend, streaming_worker_ownership=ownership)
+    endpoint = _route_endpoint(
+        _app(service),
+        "/pgviewkit/views/{view_name}/ws",
+    )
+    websocket = _RecordingWebSocket()
+
+    await endpoint(websocket=websocket, view_name="artist_sales")
+
+    assert websocket.accepted is False
+    assert websocket.sent == []
+    assert websocket.close_calls == [(1013, "stream unavailable")]
+    assert backend.subscription_calls == []
 
 
 def test_websocket_rejects_unknown_views_with_application_close_code() -> None:
