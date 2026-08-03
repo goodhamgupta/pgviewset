@@ -22,8 +22,12 @@ from .async_postgres import (
 from .backend import Backend, BackendPipelineIdentity
 from .capabilities import (
     NativePostgresCdcCapability,
+    RuntimeAdmissionDecision,
     RuntimeCapabilityReport,
     RuntimeIdentity,
+    RuntimeQualificationReason,
+    evaluate_native_postgres_cdc_admission,
+    qualify_native_postgres_cdc_runtime,
     runtime_identity_matches,
 )
 from .compiler import (
@@ -345,8 +349,10 @@ __all__ = [
     "ReplicationPreconditionError",
     "ReplicationValidationError",
     "ReplicationValidationReport",
+    "RuntimeAdmissionDecision",
     "RuntimeCapabilityReport",
     "RuntimeIdentity",
+    "RuntimeQualificationReason",
     "SQLAlchemyIntegrationError",
     "SQLAlchemyTableRegistration",
     "SchemaDiagnostic",
@@ -381,6 +387,7 @@ __all__ = [
     "create_table_ddl",
     "diff_source_contracts",
     "emit_operation_event",
+    "evaluate_native_postgres_cdc_admission",
     "format_postgres_relation",
     "generate_postgres_setup",
     "generate_postgres_state_store_setup",
@@ -394,6 +401,7 @@ __all__ = [
     "postgres_cdc_state_is_reset_async",
     "postgresql_type_to_feldera",
     "prepare_native_postgres_pipeline_async",
+    "qualify_native_postgres_cdc_runtime",
     "quote_feldera_identifier",
     "quote_identifier",
     "quote_postgres_identifier",

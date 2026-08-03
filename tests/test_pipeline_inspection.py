@@ -20,6 +20,7 @@ from pgviewkit.capabilities import (
     NativePostgresCdcCapability,
     RuntimeCapabilityReport,
     RuntimeIdentity,
+    RuntimeQualificationReason,
 )
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import (
@@ -101,6 +102,8 @@ _IDENTITY = RuntimeIdentity(
     platform="linux/arm64",
     image_digest=f"sha256:{'a' * 64}",
 )
+
+pytestmark = pytest.mark.usefixtures("synthetic_qualified_runtime_registry")
 _ORDER_TOTALS_OUTPUT_SCHEMA = OutputSchema(
     columns=(
         FelderaField(
@@ -483,6 +486,10 @@ class _Backend:
             raise self.capability_error
         return self.capability_report
 
+    def runtime_identity(self) -> RuntimeIdentity:
+        self.reads.append("runtime_identity")
+        return self.capability_report.identity
+
     def status(self, pipeline_name: str) -> PipelineStatus:
         self.reads.append(f"status:{pipeline_name}")
         if self.status_error is not None:
@@ -774,6 +781,30 @@ def _manifest(
     )
 
 
+def _non_native_manifest(*, identity: RuntimeIdentity = _IDENTITY) -> DeploymentManifest:
+    program = compile_pipeline(
+        PipelineSpec(
+            name="ordinary_pipeline",
+            views=(
+                MaterializedView(
+                    name="constant_view",
+                    query="SELECT 1 AS id",
+                    key=ViewKey(("id",)),
+                    output_schema=_ID_OUTPUT_SCHEMA,
+                ),
+            ),
+        )
+    )
+    return DeploymentManifest.create(
+        deployment_identity_key=_DEPLOYMENT_IDENTITY_KEY,
+        generation=1,
+        program=program,
+        runtime_identity=identity,
+        sdk_version="0.324.0",
+        alpha_accepted=True,
+    )
+
+
 def _record(
     manifest: DeploymentManifest,
     *,
@@ -852,6 +883,30 @@ def test_inspector_rejects_a_manifest_authenticated_by_another_key() -> None:
         )
 
 
+def test_inspection_of_non_native_manifest_checks_identity_without_cdc_qualification() -> None:
+    unqualified_identity = _IDENTITY.model_copy(update={"image_digest": f"sha256:{'e' * 64}"})
+    manifest = _non_native_manifest(identity=unqualified_identity)
+    backend = _Backend(
+        capability_report=_capability(identity=unqualified_identity),
+        deployed_hash=manifest.program_identity,
+        status_error=_not_found(),
+    )
+
+    inspected = _inspect(
+        manifest,
+        backend=backend,
+        ledger=_ReadableLedger(_ledger_absent()),
+    )
+
+    assert inspected.disposition is DeploymentDisposition.APPLY
+    assert inspected.capability is None
+    assert inspected.qualification_reason is None
+    assert InspectionReason.RUNTIME_UNQUALIFIED not in inspected.reason_codes
+    assert InspectionReason.RUNTIME_CAPABILITY_UNKNOWN not in inspected.reason_codes
+    assert backend.reads[0] == "runtime_identity"
+    assert "capabilities" not in backend.reads
+
+
 def test_plan_and_inspection_treat_omitted_expected_image_digest_as_wildcard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -884,6 +939,33 @@ def test_plan_and_inspection_treat_omitted_expected_image_digest_as_wildcard(
     )
     assert inspected.disposition is DeploymentDisposition.NOOP
     assert InspectionReason.RUNTIME_IDENTITY_MISMATCH not in inspected.reason_codes
+
+
+def test_plan_rejects_verified_but_unqualified_runtime_without_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unqualified_identity = _IDENTITY.model_copy(update={"image_digest": f"sha256:{'e' * 64}"})
+    monkeypatch.setattr(
+        pipeline_module,
+        "reflect_table",
+        _ReflectionSpy(_registration()),
+    )
+    backend = _Backend(capability_report=_capability(identity=unqualified_identity))
+
+    plan = _pipeline().plan(
+        backend,  # type: ignore[arg-type]
+        generation=1,
+        runtime_identity=unqualified_identity,
+        sdk_version="0.324.0",
+        alpha_accepted=True,
+        postgres_connection_resolver=_Resolver(),
+    )
+
+    assert plan.report.ready is False
+    assert plan.report.blockers == (PreparationBlocker.RUNTIME_CAPABILITY_UNVERIFIED,)
+    assert plan.report.capability is NativePostgresCdcCapability.VERIFIED
+    assert plan.report.qualification_reason is RuntimeQualificationReason.UNQUALIFIED_RUNTIME
+    assert backend.mutations == []
 
 
 def test_plan_is_mutation_free_deterministic_and_equivalent_to_primitives(
@@ -1542,6 +1624,8 @@ def test_normalized_backend_not_found_is_absent_without_hash_lookup() -> None:
         ("capability_error", InspectionReason.RUNTIME_CAPABILITY_UNKNOWN),
         ("capability_unknown", InspectionReason.RUNTIME_CAPABILITY_UNKNOWN),
         ("unsupported", InspectionReason.RUNTIME_CAPABILITY_UNSUPPORTED),
+        ("known_broken", InspectionReason.RUNTIME_KNOWN_BROKEN),
+        ("unqualified", InspectionReason.RUNTIME_UNQUALIFIED),
         ("identity", InspectionReason.RUNTIME_IDENTITY_MISMATCH),
         ("schema_error", InspectionReason.SCHEMA_INSPECTION_FAILED),
         ("schema_malformed", InspectionReason.SCHEMA_INSPECTION_FAILED),
@@ -1579,6 +1663,20 @@ def test_inspection_fail_closed_blocker_matrix(
         backend.capability_report = _capability(NativePostgresCdcCapability.UNKNOWN)
     elif case == "unsupported":
         backend.capability_report = _capability(NativePostgresCdcCapability.UNSUPPORTED)
+    elif case == "known_broken":
+        identity = _IDENTITY.model_copy(
+            update={
+                "image_digest": (
+                    "sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"
+                )
+            }
+        )
+        manifest = _manifest(identity=identity)
+        backend.capability_report = _capability(identity=identity)
+    elif case == "unqualified":
+        identity = _IDENTITY.model_copy(update={"image_digest": f"sha256:{'e' * 64}"})
+        manifest = _manifest(identity=identity)
+        backend.capability_report = _capability(identity=identity)
     elif case == "identity":
         backend.capability_report = _capability(
             identity=_IDENTITY.model_copy(update={"build_id": "different-build"})

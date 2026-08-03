@@ -1005,19 +1005,22 @@ class FelderaBackend(Backend):
         return self._sdk.version
 
     def capabilities(self) -> RuntimeCapabilityReport:
-        """Probe only ``validate_program`` connector endpoint generation.
+        """Probe endpoint generation and qualify the exact runtime artifact.
 
-        A verified result does not prove full Rust compilation, pipeline
-        creation, startup, or connectivity to PostgreSQL.
+        A verified probe does not prove full Rust compilation, pipeline
+        creation, startup, PostgreSQL connectivity, or runtime qualification.
+        Managed deployment is eligible only when the exact observed identity is
+        present in PgViewKit's source-controlled qualification registry.
         """
 
         validate_program = getattr(self._client, "validate_program", None)
         identity = self.runtime_identity()
 
         if not callable(validate_program):
+            probe = NativePostgresCdcCapability.UNKNOWN
             return RuntimeCapabilityReport(
                 identity=identity,
-                native_postgres_cdc=NativePostgresCdcCapability.UNKNOWN,
+                native_postgres_cdc=probe,
                 reason="FelderaClient.validate_program is unavailable",
             )
 
@@ -1037,9 +1040,10 @@ class FelderaBackend(Backend):
                 reason=f"{_NATIVE_CDC_PROBE_SCOPE} returned an unrecognized response",
             )
         if "Success" in result:
+            probe = NativePostgresCdcCapability.VERIFIED
             return RuntimeCapabilityReport(
                 identity=identity,
-                native_postgres_cdc=NativePostgresCdcCapability.VERIFIED,
+                native_postgres_cdc=probe,
                 reason=(
                     "Feldera validate_program generated the postgres_cdc_input "
                     "endpoint; compile/start were not probed"
@@ -1050,14 +1054,16 @@ class FelderaBackend(Backend):
             error_type = str(diagnostic.get("error_type", ""))
             message = str(diagnostic.get("message", ""))
             if error_type == "ConnectorGenerationError" and "expected an input variant" in message:
+                probe = NativePostgresCdcCapability.UNSUPPORTED
                 return RuntimeCapabilityReport(
                     identity=identity,
-                    native_postgres_cdc=NativePostgresCdcCapability.UNSUPPORTED,
+                    native_postgres_cdc=probe,
                     reason=("runtime cannot generate an input endpoint for postgres_cdc_input"),
                 )
+        probe = NativePostgresCdcCapability.UNKNOWN
         return RuntimeCapabilityReport(
             identity=identity,
-            native_postgres_cdc=NativePostgresCdcCapability.UNKNOWN,
+            native_postgres_cdc=probe,
             reason=f"{_NATIVE_CDC_PROBE_SCOPE} failed for another reason",
         )
 

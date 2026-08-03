@@ -23,6 +23,9 @@ from .backend import Backend
 from .capabilities import (
     NativePostgresCdcCapability,
     RuntimeCapabilityReport,
+    RuntimeIdentity,
+    RuntimeQualificationReason,
+    evaluate_native_postgres_cdc_admission,
     runtime_identity_matches,
 )
 from .controller import (
@@ -57,6 +60,8 @@ class InspectionReason(StrEnum):
     RUNTIME_AUTH_FAILED = "RUNTIME_AUTH_FAILED"
     RUNTIME_CAPABILITY_UNKNOWN = "RUNTIME_CAPABILITY_UNKNOWN"
     RUNTIME_CAPABILITY_UNSUPPORTED = "RUNTIME_CAPABILITY_UNSUPPORTED"
+    RUNTIME_KNOWN_BROKEN = "RUNTIME_KNOWN_BROKEN"
+    RUNTIME_UNQUALIFIED = "RUNTIME_UNQUALIFIED"
     RUNTIME_IDENTITY_MISMATCH = "RUNTIME_IDENTITY_MISMATCH"
     SCHEMA_INSPECTION_FAILED = "SCHEMA_INSPECTION_FAILED"
     SCHEMA_DRIFT = "SCHEMA_DRIFT"
@@ -330,6 +335,7 @@ class DeploymentInspection(BaseModel):
     ledger: DeploymentLedgerObservation
     backend: BackendInspection | None = None
     capability: NativePostgresCdcCapability | None = None
+    qualification_reason: RuntimeQualificationReason | None = None
     runtime_identity_fingerprint: str | None = Field(
         default=None,
         pattern=r"^[0-9a-f]{64}$",
@@ -346,8 +352,15 @@ class DeploymentInspection(BaseModel):
     observed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
-def runtime_identity_fingerprint(report: RuntimeCapabilityReport) -> str:
-    payload = report.identity.model_dump(mode="json", round_trip=True)
+def runtime_identity_fingerprint(
+    observation: RuntimeCapabilityReport | RuntimeIdentity,
+) -> str:
+    """Fingerprint either a capability observation or a bare runtime identity."""
+
+    identity = (
+        observation.identity if isinstance(observation, RuntimeCapabilityReport) else observation
+    )
+    payload = identity.model_dump(mode="json", round_trip=True)
     encoded = json.dumps(
         payload,
         allow_nan=False,
@@ -445,28 +458,55 @@ class DeploymentInspector:
         manifest.verify_deployment_identities(self._deployment_identity_key)
         reasons: list[InspectionReason] = []
         capability: NativePostgresCdcCapability | None = None
+        qualification_reason: RuntimeQualificationReason | None = None
         runtime_fingerprint: str | None = None
 
-        try:
-            report = self._backend.capabilities()
-            capability = report.native_postgres_cdc
-            runtime_fingerprint = runtime_identity_fingerprint(report)
-        except BackendAuthenticationError:
-            capability = NativePostgresCdcCapability.AUTH_FAILED
-            reasons.append(InspectionReason.RUNTIME_AUTH_FAILED)
-            report = None
-        except (BackendError, Exception):
-            capability = NativePostgresCdcCapability.UNKNOWN
-            reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
-            report = None
-
-        if report is not None:
-            if capability is NativePostgresCdcCapability.UNSUPPORTED:
-                reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNSUPPORTED)
-            elif capability is not NativePostgresCdcCapability.VERIFIED:
+        if manifest.requires_native_postgres_cdc:
+            try:
+                report = self._backend.capabilities()
+                capability = report.native_postgres_cdc
+                runtime_fingerprint = runtime_identity_fingerprint(report)
+            except BackendAuthenticationError:
+                capability = NativePostgresCdcCapability.AUTH_FAILED
+                qualification_reason = RuntimeQualificationReason.PROBE_FAILED
+                reasons.append(InspectionReason.RUNTIME_AUTH_FAILED)
+                report = None
+            except (BackendError, Exception):
+                capability = NativePostgresCdcCapability.UNKNOWN
+                qualification_reason = RuntimeQualificationReason.PROBE_FAILED
                 reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
-            if not runtime_identity_matches(manifest.runtime_identity, report.identity):
-                reasons.append(InspectionReason.RUNTIME_IDENTITY_MISMATCH)
+                report = None
+
+            if report is not None:
+                decision = evaluate_native_postgres_cdc_admission(
+                    report,
+                    expected_identity=manifest.runtime_identity,
+                )
+                qualification_reason = decision.reason
+                if capability is NativePostgresCdcCapability.UNSUPPORTED:
+                    reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNSUPPORTED)
+                elif capability is not NativePostgresCdcCapability.VERIFIED:
+                    reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
+                if decision.reason is RuntimeQualificationReason.KNOWN_BROKEN:
+                    reasons.append(InspectionReason.RUNTIME_KNOWN_BROKEN)
+                elif decision.reason is RuntimeQualificationReason.IDENTITY_MISMATCH:
+                    reasons.append(InspectionReason.RUNTIME_IDENTITY_MISMATCH)
+                elif (
+                    capability is NativePostgresCdcCapability.VERIFIED
+                    and not decision.deployment_eligible
+                ):
+                    reasons.append(InspectionReason.RUNTIME_UNQUALIFIED)
+        else:
+            try:
+                observed_identity = self._backend.runtime_identity()
+                runtime_fingerprint = runtime_identity_fingerprint(observed_identity)
+            except BackendAuthenticationError:
+                reasons.append(InspectionReason.RUNTIME_AUTH_FAILED)
+            except (BackendError, Exception):
+                reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
+            else:
+                if not runtime_identity_matches(manifest.runtime_identity, observed_identity):
+                    reasons.append(InspectionReason.RUNTIME_IDENTITY_MISMATCH)
 
         observed_schema: str | None = None
         try:
@@ -606,6 +646,8 @@ class DeploymentInspector:
             InspectionReason.RUNTIME_AUTH_FAILED,
             InspectionReason.RUNTIME_CAPABILITY_UNKNOWN,
             InspectionReason.RUNTIME_CAPABILITY_UNSUPPORTED,
+            InspectionReason.RUNTIME_KNOWN_BROKEN,
+            InspectionReason.RUNTIME_UNQUALIFIED,
             InspectionReason.RUNTIME_IDENTITY_MISMATCH,
             InspectionReason.SCHEMA_INSPECTION_FAILED,
             InspectionReason.SCHEMA_DRIFT,
@@ -634,6 +676,7 @@ class DeploymentInspector:
             ledger=ledger,
             backend=backend,
             capability=capability,
+            qualification_reason=qualification_reason,
             runtime_identity_fingerprint=runtime_fingerprint,
             observed_source_schema_fingerprint=observed_schema,
             preflight=tuple(preflight),

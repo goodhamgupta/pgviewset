@@ -31,6 +31,7 @@ from pgviewkit.capabilities import (
     NativePostgresCdcCapability,
     RuntimeCapabilityReport,
     RuntimeIdentity,
+    RuntimeQualificationReason,
 )
 from pgviewkit.controller import PostgresResnapshotToken
 from pgviewkit.inspection import (
@@ -70,7 +71,10 @@ _IDENTITY = RuntimeIdentity(
     revision="async-facade-test",
     build_id="async-facade-test-build",
     platform="linux/arm64",
+    image_digest=f"sha256:{'c' * 64}",
 )
+
+pytestmark = pytest.mark.usefixtures("synthetic_qualified_runtime_registry")
 _BACKEND_IDENTITY = BackendPipelineIdentity(
     pipeline_id="01983f1e-7b2a-7c4d-8e9f-0123456789ab",
     pipeline_version=1,
@@ -501,6 +505,44 @@ async def test_plan_async_is_deterministic_mode_pure_and_uses_one_source_session
     ):
         assert reflection[0] is preflight[0]
     assert async_primitives["connections"] == [async_engine, async_engine]
+    await async_engine.dispose()
+
+
+async def test_plan_async_rejects_verified_but_unqualified_runtime(
+    async_engine: AsyncEngine,
+    async_primitives: dict[str, list[Any]],
+    execution_pool: AsyncExecutionPool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del async_primitives
+    backend = _Backend()
+    unqualified_identity = _IDENTITY.model_copy(update={"image_digest": f"sha256:{'e' * 64}"})
+
+    def unqualified() -> RuntimeCapabilityReport:
+        return RuntimeCapabilityReport(
+            identity=unqualified_identity,
+            native_postgres_cdc=NativePostgresCdcCapability.VERIFIED,
+            reason="probe succeeded but runtime is not qualified",
+        )
+
+    monkeypatch.setattr(backend, "capabilities", unqualified)
+
+    async def resolver(_config: PostgresCDCConfig) -> AsyncEngine:
+        return async_engine
+
+    plan = await _pipeline().plan_async(
+        backend,  # type: ignore[arg-type]
+        generation=1,
+        runtime_identity=unqualified_identity,
+        sdk_version="0.324.0",
+        alpha_accepted=True,
+        postgres_connection_resolver=resolver,
+        execution_pool=execution_pool,
+    )
+
+    assert plan.report.ready is False
+    assert plan.report.blockers == (PreparationBlocker.RUNTIME_CAPABILITY_UNVERIFIED,)
+    assert plan.report.qualification_reason is RuntimeQualificationReason.UNQUALIFIED_RUNTIME
     await async_engine.dispose()
 
 

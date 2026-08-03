@@ -15,6 +15,7 @@ import anyio
 import pytest
 
 import pgviewkit.async_controller as async_controller_module
+import pgviewkit.capabilities as capabilities_module
 from pgviewkit._async import AsyncExecutionTimeoutError, BoundedSyncRunner
 from pgviewkit.async_controller import AsyncDeploymentController
 from pgviewkit.backend import BackendPipelineIdentity
@@ -22,6 +23,7 @@ from pgviewkit.capabilities import (
     NativePostgresCdcCapability,
     RuntimeCapabilityReport,
     RuntimeIdentity,
+    RuntimeQualificationReason,
 )
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import (
@@ -81,6 +83,8 @@ _CDC_CONFIG = PostgresCDCConfig(
     publication="orders_publication",
     source_table="public.orders",
 )
+
+pytestmark = pytest.mark.usefixtures("synthetic_qualified_runtime_registry")
 
 
 def _program():
@@ -223,6 +227,7 @@ def _manifest(
     *,
     generation: int = 1,
     program: Any | None = None,
+    runtime_identity: RuntimeIdentity = _RUNTIME_IDENTITY,
 ) -> DeploymentManifest:
     selected_program = _program() if program is None else program
     evidence = _native_evidence() if selected_program.sources else ()
@@ -230,7 +235,7 @@ def _manifest(
         deployment_identity_key=_IDENTITY_KEY,
         generation=generation,
         program=selected_program,
-        runtime_identity=_RUNTIME_IDENTITY,
+        runtime_identity=runtime_identity,
         sdk_version="0.324.0",
         alpha_accepted=True,
         postgres_preflight_evidence=evidence,
@@ -822,17 +827,20 @@ class _Backend:
     status_delay_s: float = 0.0
     deploy_started: threading.Event | None = None
     deploy_release: threading.Event | None = None
+    capability_report: RuntimeCapabilityReport = field(
+        default_factory=lambda: RuntimeCapabilityReport(
+            identity=_RUNTIME_IDENTITY,
+            native_postgres_cdc=NativePostgresCdcCapability.VERIFIED,
+            reason="qualified in test",
+        )
+    )
 
     def _thread(self) -> None:
         self.worker_threads.add(threading.get_ident())
 
     def capabilities(self) -> RuntimeCapabilityReport:
         self._thread()
-        return RuntimeCapabilityReport(
-            identity=_RUNTIME_IDENTITY,
-            native_postgres_cdc=NativePostgresCdcCapability.VERIFIED,
-            reason="verified in test",
-        )
+        return self.capability_report
 
     def runtime_identity(self) -> RuntimeIdentity:
         self._thread()
@@ -1087,6 +1095,70 @@ def _controller(
         database_timeout_s=database_timeout_s,
         **_runner_pair(max_backend_concurrency),
     )
+
+
+def _install_reset_native_async_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[PostgresCDCConfig], Any]:
+    preflight_report = validate_logical_replication(
+        _PreflightConnection(),
+        _CDC_CONFIG,
+        raise_on_error=True,
+    )
+
+    async def validate_async(
+        _connectable: object,
+        _config: PostgresCDCConfig,
+        *,
+        raise_on_error: bool,
+        timeout_s: float,
+    ) -> Any:
+        assert raise_on_error
+        assert timeout_s == 30.0
+        await anyio.lowlevel.checkpoint()
+        return preflight_report
+
+    async def is_reset_async(
+        _connectable: object,
+        _configs: tuple[PostgresCDCConfig, ...],
+        *,
+        timeout_s: float,
+    ) -> bool:
+        assert timeout_s == 30.0
+        await anyio.lowlevel.checkpoint()
+        return True
+
+    async def forbidden_reset_async(
+        _connectable: object,
+        _configs: tuple[PostgresCDCConfig, ...],
+        *,
+        destructive_acknowledged: bool,
+        timeout_s: float,
+    ) -> tuple[int, ...]:
+        del destructive_acknowledged, timeout_s
+        raise AssertionError("already-reset native CDC state must not be reset again")
+
+    monkeypatch.setattr(
+        async_controller_module,
+        "validate_logical_replication_async",
+        validate_async,
+    )
+    monkeypatch.setattr(
+        async_controller_module,
+        "postgres_cdc_state_is_reset_async",
+        is_reset_async,
+    )
+    monkeypatch.setattr(
+        async_controller_module,
+        "reset_postgres_cdc_state_async",
+        forbidden_reset_async,
+    )
+
+    async def resolver(_config: PostgresCDCConfig) -> object:
+        await anyio.lowlevel.checkpoint()
+        return object()
+
+    return resolver
 
 
 @pytest.mark.asyncio
@@ -1889,6 +1961,93 @@ async def test_native_reset_transition_and_decommission_are_async_and_idempotent
 
 
 @pytest.mark.asyncio
+async def test_native_decommission_survives_withdrawn_runtime_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    resolver = _install_reset_native_async_dependencies(monkeypatch)
+    controller = _controller(backend, lock, ledger, resolver=resolver)
+    manifest = _manifest(program=_native_program())
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    await controller.apply(manifest)
+    identity_calls = 0
+
+    monkeypatch.setattr(
+        capabilities_module,
+        "_QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES",
+        frozenset(),
+    )
+
+    def forbidden_capability_probe() -> RuntimeCapabilityReport:
+        raise AssertionError("decommission must not probe native CDC qualification")
+
+    def runtime_identity() -> RuntimeIdentity:
+        nonlocal identity_calls
+        identity_calls += 1
+        backend._thread()
+        return _RUNTIME_IDENTITY
+
+    monkeypatch.setattr(backend, "capabilities", forbidden_capability_probe)
+    monkeypatch.setattr(backend, "runtime_identity", runtime_identity)
+
+    deleted = await controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+    )
+
+    assert deleted.existed is True
+    assert identity_calls == 1
+    assert backend.delete_calls == 1
+    assert ledger.owners == {}
+    assert ledger.postgres_ids[manifest.program.name] == ()
+    assert ledger.decommissioned == {manifest.program.name}
+    assert pipeline_id not in ledger.owners
+
+
+@pytest.mark.asyncio
+async def test_native_decommission_rejects_mismatched_runtime_after_qualification_withdrawal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    resolver = _install_reset_native_async_dependencies(monkeypatch)
+    controller = _controller(backend, lock, ledger, resolver=resolver)
+    manifest = _manifest(program=_native_program())
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    await controller.apply(manifest)
+
+    monkeypatch.setattr(
+        capabilities_module,
+        "_QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES",
+        frozenset(),
+    )
+
+    def forbidden_capability_probe() -> RuntimeCapabilityReport:
+        raise AssertionError("decommission must not probe native CDC qualification")
+
+    def mismatched_runtime_identity() -> RuntimeIdentity:
+        backend._thread()
+        return manifest.runtime_identity.model_copy(update={"build_id": "different-build"})
+
+    monkeypatch.setattr(backend, "capabilities", forbidden_capability_probe)
+    monkeypatch.setattr(backend, "runtime_identity", mismatched_runtime_identity)
+
+    with pytest.raises(ControllerCompatibilityError, match="runtime identity"):
+        await controller.decommission(
+            manifest,
+            destructive_acknowledged=True,
+        )
+
+    assert backend.delete_calls == 0
+    assert ledger.owners == {pipeline_id: manifest.program.name}
+    assert ledger.postgres_ids[manifest.program.name] == (pipeline_id,)
+    assert ledger.decommissioned == set()
+
+
+@pytest.mark.asyncio
 async def test_validate_manifest_uses_async_runtime_path_and_rejects_mismatch() -> None:
     lock = _AsyncLock()
     ledger = _AsyncLedger(lock)
@@ -1954,6 +2113,88 @@ async def test_native_runtime_capability_failures_are_fail_closed() -> None:
     backend.capabilities = None  # type: ignore[method-assign]
     with pytest.raises(UnsupportedRuntimeCapabilityError, match="cannot verify"):
         await controller.validate_manifest(manifest)
+
+
+@pytest.mark.asyncio
+async def test_known_broken_runtime_rejects_before_async_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    known_broken_identity = RuntimeIdentity(
+        version="0.324.0",
+        revision="79b56b76bc4f23b7d518ce5d48c6f5b21b269214",
+        build_id="pgviewkit-test-postgres-cdc-classifier-v1",
+        platform="linux/arm64",
+        image_digest=("sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"),
+    )
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(
+        lock,
+        capability_report=RuntimeCapabilityReport(
+            identity=known_broken_identity,
+            native_postgres_cdc=NativePostgresCdcCapability.VERIFIED,
+            reason="the exact test runtime is known broken",
+        ),
+    )
+    resolver_calls: list[PostgresCDCConfig] = []
+    schema_calls = 0
+
+    def resolver(config: PostgresCDCConfig) -> object:
+        resolver_calls.append(config)
+        return object()
+
+    async def inspect_source(
+        manifest: DeploymentManifest,
+        _connection: Any | None,
+    ) -> str:
+        nonlocal schema_calls
+        schema_calls += 1
+        return manifest.program.source_schema_fingerprint
+
+    async def forbidden_source_state_call(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("source-side connector state must not be touched")
+
+    monkeypatch.setattr(
+        async_controller_module,
+        "postgres_cdc_state_is_reset_async",
+        forbidden_source_state_call,
+    )
+    monkeypatch.setattr(
+        async_controller_module,
+        "reset_postgres_cdc_state_async",
+        forbidden_source_state_call,
+    )
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        resolver=resolver,
+        source_schema_inspector=inspect_source,
+    )
+
+    with pytest.raises(UnsupportedRuntimeCapabilityError) as raised:
+        await controller.apply(
+            _manifest(
+                program=_native_program(),
+                runtime_identity=known_broken_identity,
+            )
+        )
+
+    assert raised.value.error_code == "PGVK_RUNTIME_CAPABILITY_MISSING"
+    assert raised.value.details["state"] == NativePostgresCdcCapability.VERIFIED.value
+    assert raised.value.details["reason"] == RuntimeQualificationReason.KNOWN_BROKEN.value
+    assert backend.deploy_calls == 0
+    assert backend.hashes == {}
+    assert ledger.records == {}
+    assert ledger.identities == {}
+    assert ledger.postgres_ids == {}
+    assert ledger.owners == {}
+    assert ledger.transitions == {}
+    assert ledger.receipts == {}
+    assert ledger.admissions == 0
+    assert ledger.commits == 0
+    assert resolver_calls == []
+    assert schema_calls == 0
 
 
 @pytest.mark.asyncio

@@ -10,12 +10,14 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
+import pgviewkit.capabilities as capabilities_module
 import pgviewkit.controller as controller_module
 from pgviewkit.backend import BackendPipelineIdentity
 from pgviewkit.capabilities import (
     NativePostgresCdcCapability,
     RuntimeCapabilityReport,
     RuntimeIdentity,
+    RuntimeQualificationReason,
 )
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import (
@@ -75,6 +77,8 @@ _TEST_BUILD_ID = "feldera-test-build"
 _TEST_PLATFORM = "linux/arm64"
 _DEPLOYMENT_IDENTITY_KEY = b"pgviewkit-test-deployment-identity-key-v1"
 _BACKEND_PIPELINE_ID = "01983f1e-7b2a-7c4d-8e9f-0123456789ab"
+
+pytestmark = pytest.mark.usefixtures("synthetic_qualified_runtime_registry")
 
 
 def _healthy_preflight_row(**overrides: object) -> dict[str, object]:
@@ -347,9 +351,12 @@ def _native_preflight_evidence(
 
 def _capability(
     state: NativePostgresCdcCapability = NativePostgresCdcCapability.VERIFIED,
+    *,
+    identity: RuntimeIdentity | None = None,
 ) -> RuntimeCapabilityReport:
     return RuntimeCapabilityReport(
-        identity=RuntimeIdentity(
+        identity=identity
+        or RuntimeIdentity(
             version="0.324.0",
             revision="test-revision",
             build_id=_TEST_BUILD_ID,
@@ -1250,11 +1257,13 @@ def _native_manifest(
     *,
     config: PostgresCDCConfig = _CDC_CONFIG,
     generation: int = 1,
+    runtime_identity: RuntimeIdentity | None = None,
 ) -> DeploymentManifest:
     return _manifest(
         generation=generation,
         program=_native_cdc_program(config=config),
         postgres_preflight_evidence=_native_preflight_evidence(config=config),
+        **({} if runtime_identity is None else {"runtime_identity": runtime_identity}),
     )
 
 
@@ -3266,6 +3275,92 @@ def test_native_decommission_resets_state_releases_ownership_and_tombstones_name
     assert len(backend.deploy_calls) == deploy_count
 
 
+def test_native_decommission_survives_withdrawn_runtime_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _native_manifest()
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG,),
+    )
+    controller.apply(manifest)
+    capability_calls_after_apply = backend.capability_calls
+
+    monkeypatch.setattr(
+        capabilities_module,
+        "_QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES",
+        frozenset(),
+    )
+
+    def forbidden_capability_probe() -> RuntimeCapabilityReport:
+        raise AssertionError("decommission must not probe native CDC qualification")
+
+    monkeypatch.setattr(backend, "capabilities", forbidden_capability_probe)
+
+    deleted = controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+    )
+
+    assert deleted.existed is True
+    assert backend.capability_calls == capability_calls_after_apply
+    assert backend.identity_calls == 1
+    assert backend.delete_calls == [(manifest.program.name, True, False)]
+    assert ledger.owners == {}
+    assert ledger.postgres_pipeline_ids[manifest.program.name] == ()
+    assert ledger.decommissioned == {manifest.program.name}
+    assert pipeline_id not in ledger.owners
+
+
+def test_native_decommission_rejects_mismatched_runtime_after_qualification_withdrawal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _native_manifest()
+    pipeline_id = postgres_cdc_pipeline_id(_CDC_CONFIG)
+    _install_cdc_state_model(
+        monkeypatch,
+        reset_configs=(_CDC_CONFIG,),
+    )
+    controller.apply(manifest)
+    capability_calls_after_apply = backend.capability_calls
+
+    monkeypatch.setattr(
+        capabilities_module,
+        "_QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES",
+        frozenset(),
+    )
+
+    def forbidden_capability_probe() -> RuntimeCapabilityReport:
+        raise AssertionError("decommission must not probe native CDC qualification")
+
+    def mismatched_runtime_identity() -> RuntimeIdentity:
+        return manifest.runtime_identity.model_copy(update={"build_id": "different-build"})
+
+    monkeypatch.setattr(backend, "capabilities", forbidden_capability_probe)
+    monkeypatch.setattr(backend, "runtime_identity", mismatched_runtime_identity)
+
+    with pytest.raises(ControllerCompatibilityError, match="runtime identity"):
+        controller.decommission(
+            manifest,
+            destructive_acknowledged=True,
+        )
+
+    assert backend.capability_calls == capability_calls_after_apply
+    assert backend.delete_calls == []
+    assert ledger.owners == {pipeline_id: manifest.program.name}
+    assert ledger.postgres_pipeline_ids[manifest.program.name] == (pipeline_id,)
+    assert ledger.decommissioned == set()
+
+
 def test_decommission_retry_tombstones_after_backend_delete_ledger_commit_failure() -> None:
     lock = _Lock()
     ledger = _Ledger(lock, release_commit_failures=1)
@@ -3451,6 +3546,7 @@ def test_native_cdc_capability_failure_is_stable_and_precedes_creation(
     assert error.details == {
         "capability": "feldera_validate_program_postgres_cdc_endpoint_generation",
         "state": state.value,
+        "reason": RuntimeQualificationReason.PROBE_FAILED.value,
         "runtime": {
             "version": "0.324.0",
             "revision": "test-revision",
@@ -3462,6 +3558,113 @@ def test_native_cdc_capability_failure_is_stable_and_precedes_creation(
     assert backend.capability_calls == 1
     assert lock.acquired == ["orders_cdc"]
     assert backend.deploy_calls == []
+
+
+def test_known_broken_runtime_rejects_before_pipeline_ledger_or_source_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    known_broken_identity = RuntimeIdentity(
+        version="0.324.0",
+        revision="79b56b76bc4f23b7d518ce5d48c6f5b21b269214",
+        build_id="pgviewkit-test-postgres-cdc-classifier-v1",
+        platform="linux/arm64",
+        image_digest=("sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"),
+    )
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(
+        lock,
+        capability_report=_capability(
+            NativePostgresCdcCapability.VERIFIED,
+            identity=known_broken_identity,
+        ),
+    )
+    preflight = _PreflightResolver()
+    state = _install_cdc_state_model(monkeypatch)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        postgres_preflight_connection_resolver=preflight,
+    )
+
+    with pytest.raises(UnsupportedRuntimeCapabilityError) as raised:
+        controller.apply(_native_manifest(runtime_identity=known_broken_identity))
+
+    assert raised.value.error_code == "PGVK_RUNTIME_CAPABILITY_MISSING"
+    assert raised.value.details["state"] == NativePostgresCdcCapability.VERIFIED.value
+    assert raised.value.details["reason"] == RuntimeQualificationReason.KNOWN_BROKEN.value
+    assert backend.deploy_calls == []
+    assert backend.deployed_hashes == {}
+    assert ledger.records == {}
+    assert ledger.backend_identities == {}
+    assert ledger.postgres_pipeline_ids == {}
+    assert ledger.owners == {}
+    assert ledger.transitions == {}
+    assert ledger.receipts == {}
+    assert ledger.head_phases == {}
+    assert preflight.configs == []
+    assert preflight.connection.statements == []
+    assert state.checks == []
+    assert state.resets == []
+
+
+def test_completed_apply_receipt_does_not_bypass_runtime_disqualification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operation_id = "00000000-0000-0000-0000-000000000991"
+    lock = _Lock()
+    ledger = _Ledger(lock)
+    backend = _Backend(lock)
+    preflight = _PreflightResolver()
+    state = _install_cdc_state_model(monkeypatch, reset_configs=(_CDC_CONFIG,))
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        postgres_preflight_connection_resolver=preflight,
+    )
+    manifest = _native_manifest()
+    completed = controller.apply(manifest, operation_id=operation_id)
+    before = (
+        list(backend.deploy_calls),
+        dict(backend.deployed_hashes),
+        dict(ledger.records),
+        dict(ledger.backend_identities),
+        dict(ledger.postgres_pipeline_ids),
+        dict(ledger.owners),
+        dict(ledger.transitions),
+        dict(ledger.receipts),
+        dict(ledger.head_phases),
+        list(preflight.configs),
+        list(preflight.connection.statements),
+        list(state.checks),
+        list(state.resets),
+    )
+    assert completed.operation_id == operation_id
+
+    backend.capability_report = _capability(
+        NativePostgresCdcCapability.UNSUPPORTED,
+    )
+    with pytest.raises(UnsupportedRuntimeCapabilityError) as raised:
+        controller.apply(manifest, operation_id=operation_id)
+
+    assert raised.value.details["reason"] == RuntimeQualificationReason.PROBE_FAILED.value
+    assert before == (
+        backend.deploy_calls,
+        backend.deployed_hashes,
+        ledger.records,
+        ledger.backend_identities,
+        ledger.postgres_pipeline_ids,
+        ledger.owners,
+        ledger.transitions,
+        ledger.receipts,
+        ledger.head_phases,
+        preflight.configs,
+        preflight.connection.statements,
+        state.checks,
+        state.resets,
+    )
 
 
 def test_verified_native_cdc_capability_allows_normal_validation_and_apply(
@@ -3661,9 +3864,11 @@ def test_verified_native_cdc_requires_the_exact_manifest_runtime_identity(
         ),
     )
 
-    with pytest.raises(ControllerCompatibilityError, match="runtime identity"):
+    with pytest.raises(UnsupportedRuntimeCapabilityError) as raised:
         _controller(backend, lock).apply(_manifest(program=_native_cdc_program()))
 
+    assert raised.value.error_code == "PGVK_RUNTIME_CAPABILITY_MISSING"
+    assert raised.value.details["reason"] == RuntimeQualificationReason.IDENTITY_MISMATCH.value
     assert lock.acquired == ["orders_cdc"]
     assert backend.deploy_calls == []
 
@@ -3687,6 +3892,7 @@ def test_capability_transport_failure_is_normalized_to_stable_unknown_error() ->
     assert raised.value.details == {
         "capability": "feldera_validate_program_postgres_cdc_endpoint_generation",
         "state": "unknown",
+        "reason": RuntimeQualificationReason.PROBE_FAILED.value,
     }
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None

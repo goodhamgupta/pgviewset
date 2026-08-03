@@ -40,8 +40,12 @@ PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     "pgviewkit.capabilities": (
         "NATIVE_POSTGRES_CDC_PROBE_SQL",
         "NativePostgresCdcCapability",
+        "RuntimeAdmissionDecision",
         "RuntimeCapabilityReport",
         "RuntimeIdentity",
+        "RuntimeQualificationReason",
+        "evaluate_native_postgres_cdc_admission",
+        "qualify_native_postgres_cdc_runtime",
         "runtime_identity_matches",
     ),
     "pgviewkit.compiler": (
@@ -252,6 +256,14 @@ def test_package_root_exports_are_unique_and_resolve() -> None:
     assert all(getattr(pgviewkit, name) is not None for name in pgviewkit.__all__)
     assert "AsyncDeploymentController" not in pgviewkit.__all__
     assert "AsyncDeploymentInspector" not in pgviewkit.__all__
+
+
+def test_runtime_qualification_is_a_computed_read_only_public_field() -> None:
+    fields = pgviewkit.RuntimeCapabilityReport.model_fields
+    schema = pgviewkit.RuntimeCapabilityReport.model_json_schema(mode="serialization")
+
+    assert "qualification_reason" not in fields
+    assert schema["properties"]["qualification_reason"]["readOnly"] is True
 
 
 @pytest.mark.parametrize(

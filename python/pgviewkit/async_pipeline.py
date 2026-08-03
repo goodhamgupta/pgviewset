@@ -42,7 +42,8 @@ from .backend import Backend
 from .capabilities import (
     NativePostgresCdcCapability,
     RuntimeIdentity,
-    runtime_identity_matches,
+    RuntimeQualificationReason,
+    evaluate_native_postgres_cdc_admission,
 )
 from .compiler import compile_pipeline, source_schema_fingerprint
 from .controller import (
@@ -547,6 +548,7 @@ async def _plan_native_postgres_pipeline_async_leased(
             )
 
         capability: NativePostgresCdcCapability | None = None
+        qualification_reason: RuntimeQualificationReason | None = None
         try:
             capability_report = await runner.run_observation(
                 backend.capabilities,
@@ -558,17 +560,21 @@ async def _plan_native_postgres_pipeline_async_leased(
             raise
         except BackendAuthenticationError:
             blockers.append(PreparationBlocker.RUNTIME_AUTH_FAILED)
+            qualification_reason = RuntimeQualificationReason.PROBE_FAILED
             capability_report = None
         except Exception:
             blockers.append(PreparationBlocker.RUNTIME_CAPABILITY_UNVERIFIED)
+            qualification_reason = RuntimeQualificationReason.PROBE_FAILED
             capability_report = None
         if capability_report is not None:
-            if capability is not NativePostgresCdcCapability.VERIFIED:
+            decision = evaluate_native_postgres_cdc_admission(
+                capability_report,
+                expected_identity=runtime_identity,
+            )
+            qualification_reason = decision.reason
+            if not decision.deployment_eligible:
                 blockers.append(PreparationBlocker.RUNTIME_CAPABILITY_UNVERIFIED)
-            if not runtime_identity_matches(
-                runtime_identity,
-                capability_report.identity,
-            ):
+            if decision.reason is RuntimeQualificationReason.IDENTITY_MISMATCH:
                 blockers.append(PreparationBlocker.RUNTIME_IDENTITY_MISMATCH)
         installed_sdk = getattr(backend, "sdk_version", None)
         if installed_sdk != sdk_version:
@@ -586,6 +592,7 @@ async def _plan_native_postgres_pipeline_async_leased(
             source_contract_fingerprint=source_contract_fingerprint(contracts),
             runtime_identity_fingerprint=_identity_fingerprint(runtime_identity),
             capability=capability,
+            qualification_reason=qualification_reason,
             sources=contracts,
             setup_plans=tuple(
                 SetupPlanSummary.from_plan(generate_postgres_setup(item.config))

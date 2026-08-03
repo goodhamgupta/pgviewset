@@ -28,6 +28,8 @@ from ._async import (
 from .backend import Backend
 from .capabilities import (
     NativePostgresCdcCapability,
+    RuntimeQualificationReason,
+    evaluate_native_postgres_cdc_admission,
     runtime_identity_matches,
 )
 from .controller import (
@@ -328,34 +330,67 @@ class AsyncDeploymentInspector:
         manifest.verify_deployment_identities(self._deployment_identity_key)
         reasons: list[InspectionReason] = []
         capability: NativePostgresCdcCapability | None = None
+        qualification_reason: RuntimeQualificationReason | None = None
         runtime_fingerprint: str | None = None
 
-        try:
-            report = await self._runner.run_observation(
-                self._backend.capabilities,
-                timeout_s=self._backend_timeout_s,
-                operation="runtime capability inspection",
-            )
-            capability = report.native_postgres_cdc
-            runtime_fingerprint = runtime_identity_fingerprint(report)
-        except AsyncExecutionClosedError:
-            raise
-        except BackendAuthenticationError:
-            capability = NativePostgresCdcCapability.AUTH_FAILED
-            reasons.append(InspectionReason.RUNTIME_AUTH_FAILED)
-            report = None
-        except (BackendError, Exception):
-            capability = NativePostgresCdcCapability.UNKNOWN
-            reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
-            report = None
-
-        if report is not None:
-            if capability is NativePostgresCdcCapability.UNSUPPORTED:
-                reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNSUPPORTED)
-            elif capability is not NativePostgresCdcCapability.VERIFIED:
+        if manifest.requires_native_postgres_cdc:
+            try:
+                report = await self._runner.run_observation(
+                    self._backend.capabilities,
+                    timeout_s=self._backend_timeout_s,
+                    operation="runtime capability inspection",
+                )
+                capability = report.native_postgres_cdc
+                runtime_fingerprint = runtime_identity_fingerprint(report)
+            except AsyncExecutionClosedError:
+                raise
+            except BackendAuthenticationError:
+                capability = NativePostgresCdcCapability.AUTH_FAILED
+                qualification_reason = RuntimeQualificationReason.PROBE_FAILED
+                reasons.append(InspectionReason.RUNTIME_AUTH_FAILED)
+                report = None
+            except (BackendError, Exception):
+                capability = NativePostgresCdcCapability.UNKNOWN
+                qualification_reason = RuntimeQualificationReason.PROBE_FAILED
                 reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
-            if not runtime_identity_matches(manifest.runtime_identity, report.identity):
-                reasons.append(InspectionReason.RUNTIME_IDENTITY_MISMATCH)
+                report = None
+
+            if report is not None:
+                decision = evaluate_native_postgres_cdc_admission(
+                    report,
+                    expected_identity=manifest.runtime_identity,
+                )
+                qualification_reason = decision.reason
+                if capability is NativePostgresCdcCapability.UNSUPPORTED:
+                    reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNSUPPORTED)
+                elif capability is not NativePostgresCdcCapability.VERIFIED:
+                    reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
+                if decision.reason is RuntimeQualificationReason.KNOWN_BROKEN:
+                    reasons.append(InspectionReason.RUNTIME_KNOWN_BROKEN)
+                elif decision.reason is RuntimeQualificationReason.IDENTITY_MISMATCH:
+                    reasons.append(InspectionReason.RUNTIME_IDENTITY_MISMATCH)
+                elif (
+                    capability is NativePostgresCdcCapability.VERIFIED
+                    and not decision.deployment_eligible
+                ):
+                    reasons.append(InspectionReason.RUNTIME_UNQUALIFIED)
+        else:
+            try:
+                observed_identity = await self._runner.run_observation(
+                    self._backend.runtime_identity,
+                    timeout_s=self._backend_timeout_s,
+                    operation="runtime identity inspection",
+                )
+                runtime_fingerprint = runtime_identity_fingerprint(observed_identity)
+            except AsyncExecutionClosedError:
+                raise
+            except BackendAuthenticationError:
+                reasons.append(InspectionReason.RUNTIME_AUTH_FAILED)
+            except (BackendError, Exception):
+                reasons.append(InspectionReason.RUNTIME_CAPABILITY_UNKNOWN)
+            else:
+                if not runtime_identity_matches(manifest.runtime_identity, observed_identity):
+                    reasons.append(InspectionReason.RUNTIME_IDENTITY_MISMATCH)
 
         observed_schema: str | None = None
         try:
@@ -533,6 +568,8 @@ class AsyncDeploymentInspector:
             InspectionReason.RUNTIME_AUTH_FAILED,
             InspectionReason.RUNTIME_CAPABILITY_UNKNOWN,
             InspectionReason.RUNTIME_CAPABILITY_UNSUPPORTED,
+            InspectionReason.RUNTIME_KNOWN_BROKEN,
+            InspectionReason.RUNTIME_UNQUALIFIED,
             InspectionReason.RUNTIME_IDENTITY_MISMATCH,
             InspectionReason.SCHEMA_INSPECTION_FAILED,
             InspectionReason.SCHEMA_DRIFT,
@@ -561,6 +598,7 @@ class AsyncDeploymentInspector:
             ledger=ledger,
             backend=backend,
             capability=capability,
+            qualification_reason=qualification_reason,
             runtime_identity_fingerprint=runtime_fingerprint,
             observed_source_schema_fingerprint=observed_schema,
             preflight=tuple(preflight),

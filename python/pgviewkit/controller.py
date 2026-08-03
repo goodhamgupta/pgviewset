@@ -25,6 +25,8 @@ from .backend import Backend, BackendPipelineIdentity
 from .capabilities import (
     NativePostgresCdcCapability,
     RuntimeIdentity,
+    RuntimeQualificationReason,
+    evaluate_native_postgres_cdc_admission,
     runtime_identity_matches,
 )
 from .compiler import canonical_json, sha256_json
@@ -5594,7 +5596,23 @@ class DeploymentController:
                     "native PostgreSQL CDC requires a trusted preflight connection resolver"
                 )
 
+    def _validate_live_runtime_identity(self, manifest: DeploymentManifest) -> None:
+        identity_provider = getattr(self._backend, "runtime_identity", None)
+        if not callable(identity_provider):
+            raise ControllerCompatibilityError(
+                "backend cannot report the runtime identity required by the manifest"
+            )
+        observed_identity = identity_provider()
+        if not runtime_identity_matches(manifest.runtime_identity, observed_identity):
+            raise ControllerCompatibilityError(
+                "observed Feldera runtime identity does not match the immutable manifest"
+            )
+
     def _validate_live_runtime(self, manifest: DeploymentManifest) -> None:
+        if not manifest.requires_native_postgres_cdc:
+            self._validate_live_runtime_identity(manifest)
+            return
+
         observed_identity: RuntimeIdentity
         if manifest.requires_native_postgres_cdc:
             provider = getattr(self._backend, "capabilities", None)
@@ -5604,7 +5622,11 @@ class DeploymentController:
                     operation="deploy",
                     pipeline_name=manifest.program.name,
                     error_code="PGVK_RUNTIME_CAPABILITY_MISSING",
-                    details={"capability": _NATIVE_CDC_PROBE_SCOPE, "state": "unknown"},
+                    details={
+                        "capability": _NATIVE_CDC_PROBE_SCOPE,
+                        "state": "unknown",
+                        "reason": RuntimeQualificationReason.UNKNOWN_RUNTIME.value,
+                    },
                 )
             try:
                 report = provider()
@@ -5632,30 +5654,31 @@ class DeploymentController:
                         details={
                             "capability": _NATIVE_CDC_PROBE_SCOPE,
                             "state": NativePostgresCdcCapability.UNKNOWN.value,
+                            "reason": RuntimeQualificationReason.PROBE_FAILED.value,
                         },
                         retryable=exc.retryable,
                     )
                 )
-            if report.native_postgres_cdc is not NativePostgresCdcCapability.VERIFIED:
+            admission = evaluate_native_postgres_cdc_admission(
+                report,
+                expected_identity=manifest.runtime_identity,
+            )
+            if not admission.deployment_eligible:
+                assert admission.reason is not None
                 raise UnsupportedRuntimeCapabilityError(
-                    f"Feldera native PostgreSQL CDC capability is not verified: {report.reason}",
+                    "Feldera native PostgreSQL CDC runtime is not qualified for managed "
+                    f"deployment: {report.reason}",
                     operation="deploy",
                     pipeline_name=manifest.program.name,
                     error_code="PGVK_RUNTIME_CAPABILITY_MISSING",
                     details={
                         "capability": _NATIVE_CDC_PROBE_SCOPE,
                         "state": report.native_postgres_cdc.value,
+                        "reason": admission.reason.value,
                         "runtime": report.identity.model_dump(mode="json"),
                     },
                 )
             observed_identity = report.identity
-        else:
-            identity_provider = getattr(self._backend, "runtime_identity", None)
-            if not callable(identity_provider):
-                raise ControllerCompatibilityError(
-                    "backend cannot report the runtime identity required by the manifest"
-                )
-            observed_identity = identity_provider()
 
         if not runtime_identity_matches(manifest.runtime_identity, observed_identity):
             raise ControllerCompatibilityError(
@@ -6592,7 +6615,7 @@ class DeploymentController:
                     existed=False,
                     storage_cleared=False,
                 )
-            self._validate_live_runtime(manifest)
+            self._validate_live_runtime_identity(manifest)
             try:
                 observed_source_schema = self._source_schema_inspector(manifest)
             except Exception:
@@ -7092,6 +7115,10 @@ class DeploymentController:
             begin_transition = self._ledger_method("begin_transition", control_connection)
             ledger_verify = self._ledger_method("verify", control_connection)
             ledger_admit = self._ledger_method("admit", control_connection)
+            # Runtime admission is checked before even an idempotent receipt
+            # can authorize managed native CDC. A completed operation must not
+            # become a bypass after its exact runtime is disqualified.
+            self._validate_live_runtime(manifest)
             if operation_id is not None:
                 inspect_completion = self._ledger_method(
                     "inspect_completion",
@@ -7119,7 +7146,6 @@ class DeploymentController:
                             "deployment operation UUID was reused with a conflicting intent"
                         )
                     return receipt.deployment_result
-            self._validate_live_runtime(manifest)
             try:
                 observed_source_schema = self._source_schema_inspector(manifest)
             except Exception:

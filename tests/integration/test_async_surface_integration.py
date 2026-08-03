@@ -49,7 +49,10 @@ from pgviewkit import (
     validate_logical_replication_async,
 )
 
-pytestmark = pytest.mark.integration
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.usefixtures("synthetic_qualified_runtime_registry"),
+]
 
 _CURSOR_KEY = b"live-async-surface-cursor-signing-key-v1"
 _DEPLOYMENT_KEY = b"live-async-surface-deployment-key-v1"
@@ -59,6 +62,7 @@ _RUNTIME_IDENTITY = RuntimeIdentity(
     revision="live-async-surface",
     build_id="live-async-surface-build",
     platform="linux/amd64",
+    image_digest=f"sha256:{'d' * 64}",
 )
 _STATE_RELATIONS = (
     "etl.replication_state",

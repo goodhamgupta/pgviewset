@@ -11,7 +11,7 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 _OCI_DIGEST = re.compile(r"^[a-z0-9][a-z0-9+._-]*:[0-9a-f]{32,}$")
 _OCI_PLATFORM = re.compile(
@@ -28,6 +28,16 @@ class NativePostgresCdcCapability(StrEnum):
     UNSUPPORTED = "unsupported"
     UNKNOWN = "unknown"
     AUTH_FAILED = "auth_failed"
+
+
+class RuntimeQualificationReason(StrEnum):
+    """Stable reason why an exact runtime cannot admit managed deployment."""
+
+    KNOWN_BROKEN = "KNOWN_BROKEN"
+    UNQUALIFIED_RUNTIME = "UNQUALIFIED_RUNTIME"
+    UNKNOWN_RUNTIME = "UNKNOWN_RUNTIME"
+    PROBE_FAILED = "PROBE_FAILED"
+    IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
 
 
 class RuntimeIdentity(BaseModel):
@@ -77,8 +87,62 @@ class RuntimeIdentity(BaseModel):
         return normalized
 
 
+# Qualification is exact and source controlled.  An entry may be added only
+# after that complete runtime identity has passed the release qualification
+# policy.  The alpha release intentionally qualifies no runtime.
+_QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES: frozenset[tuple[str, str, str, str, str]] = frozenset()
+
+# These immutable artifacts are diagnostic or proven-negative targets.  Both
+# stock digests are retained because existing deployments may bind either the
+# registry index or the linux/arm64 platform manifest.  The third digest is the
+# GHCR classifier-only diagnostic overlay; it does not contain the upstream
+# durability and shutdown fixes required for qualification.
+_KNOWN_BROKEN_NATIVE_POSTGRES_CDC_DIGESTS = frozenset(
+    {
+        "sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48",
+        "sha256:6832945b559795936d3051dd610618f2d0b716117ad3bb95cecf2028479e7ae5",
+        "sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2",
+    }
+)
+
+
+def qualify_native_postgres_cdc_runtime(
+    identity: RuntimeIdentity,
+    probe: NativePostgresCdcCapability,
+) -> RuntimeQualificationReason | None:
+    """Classify an observed artifact against the source-controlled registry.
+
+    This function has no override parameter.  A runtime becomes eligible only
+    through an exact entry in ``_QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES`` and
+    a successful live probe.
+    """
+
+    if identity.image_digest in _KNOWN_BROKEN_NATIVE_POSTGRES_CDC_DIGESTS:
+        return RuntimeQualificationReason.KNOWN_BROKEN
+    if probe is not NativePostgresCdcCapability.VERIFIED:
+        return RuntimeQualificationReason.PROBE_FAILED
+    if identity.image_digest is None:
+        return RuntimeQualificationReason.UNKNOWN_RUNTIME
+    identity_key = (
+        identity.version,
+        identity.revision,
+        identity.build_id,
+        identity.platform,
+        identity.image_digest,
+    )
+    if identity_key in _QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES:
+        return None
+    return RuntimeQualificationReason.UNQUALIFIED_RUNTIME
+
+
 class RuntimeCapabilityReport(BaseModel):
-    """Point-in-time result of a non-mutating connector-generation probe."""
+    """Probe observation plus qualification of the exact runtime artifact.
+
+    ``native_postgres_cdc`` records only the non-mutating connector-generation
+    probe. It is intentionally insufficient for managed deployment.
+    ``qualification_reason`` is computed from the exact identity, probe, and
+    private source-controlled registry. Callers cannot provide or override it.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -95,6 +159,40 @@ class RuntimeCapabilityReport(BaseModel):
             raise ValueError("capability reason must not be empty")
         return normalized
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def qualification_reason(self) -> RuntimeQualificationReason | None:
+        """Source-controlled qualification for this exact observation."""
+
+        return qualify_native_postgres_cdc_runtime(
+            self.identity,
+            self.native_postgres_cdc,
+        )
+
+    @property
+    def deployment_eligible(self) -> bool:
+        """Whether this exact runtime may admit managed native CDC deployment."""
+
+        return (
+            self.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED
+            and self.qualification_reason is None
+        )
+
+
+class RuntimeAdmissionDecision(BaseModel):
+    """Fail-closed managed-deployment decision for one capability report."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    deployment_eligible: bool
+    reason: RuntimeQualificationReason | None
+
+    @model_validator(mode="after")
+    def _decision_is_consistent(self) -> RuntimeAdmissionDecision:
+        if self.deployment_eligible != (self.reason is None):
+            raise ValueError("eligible runtime decisions must have no rejection reason")
+        return self
+
 
 def runtime_identity_matches(
     expected: RuntimeIdentity,
@@ -108,6 +206,36 @@ def runtime_identity_matches(
         and observed.build_id == expected.build_id
         and observed.platform == expected.platform
         and (expected.image_digest is None or observed.image_digest == expected.image_digest)
+    )
+
+
+def evaluate_native_postgres_cdc_admission(
+    report: RuntimeCapabilityReport,
+    *,
+    expected_identity: RuntimeIdentity | None = None,
+) -> RuntimeAdmissionDecision:
+    """Combine probe, qualification, and optional identity matching once.
+
+    The expected identity comes from the deployment manifest.  A mismatch is
+    reported before the runtime's intrinsic qualification reason because the
+    report then describes a different artifact than the requested deployment.
+    """
+
+    if expected_identity is not None and not runtime_identity_matches(
+        expected_identity,
+        report.identity,
+    ):
+        return RuntimeAdmissionDecision(
+            deployment_eligible=False,
+            reason=RuntimeQualificationReason.IDENTITY_MISMATCH,
+        )
+    qualification_reason = qualify_native_postgres_cdc_runtime(
+        report.identity,
+        report.native_postgres_cdc,
+    )
+    return RuntimeAdmissionDecision(
+        deployment_eligible=qualification_reason is None,
+        reason=qualification_reason,
     )
 
 
@@ -135,7 +263,11 @@ CREATE TABLE pgviewkit_capability_probe (
 __all__ = [
     "NATIVE_POSTGRES_CDC_PROBE_SQL",
     "NativePostgresCdcCapability",
+    "RuntimeAdmissionDecision",
     "RuntimeCapabilityReport",
     "RuntimeIdentity",
+    "RuntimeQualificationReason",
+    "evaluate_native_postgres_cdc_admission",
+    "qualify_native_postgres_cdc_runtime",
     "runtime_identity_matches",
 ]

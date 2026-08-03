@@ -29,6 +29,8 @@ from .backend import Backend, BackendPipelineIdentity
 from .capabilities import (
     NativePostgresCdcCapability,
     RuntimeIdentity,
+    RuntimeQualificationReason,
+    evaluate_native_postgres_cdc_admission,
     runtime_identity_matches,
 )
 from .controller import (
@@ -1157,6 +1159,23 @@ class AsyncDeploymentController:
         except Exception:
             _raise_detached_controller_error(ControllerCompatibilityError(message))
 
+    async def _validate_live_runtime_identity(
+        self,
+        manifest: DeploymentManifest,
+        *,
+        observation: bool = False,
+    ) -> None:
+        backend_call = self._backend_observation_call if observation else self._backend_call
+        if not callable(getattr(self._backend, "runtime_identity", None)):
+            raise ControllerCompatibilityError(
+                "backend cannot report the runtime identity required by the manifest"
+            )
+        observed_identity = await backend_call("runtime_identity")
+        if not runtime_identity_matches(manifest.runtime_identity, observed_identity):
+            raise ControllerCompatibilityError(
+                "observed Feldera runtime identity does not match the immutable manifest"
+            )
+
     async def _validate_live_runtime(
         self,
         manifest: DeploymentManifest,
@@ -1164,6 +1183,13 @@ class AsyncDeploymentController:
         observation: bool = False,
     ) -> None:
         backend_call = self._backend_observation_call if observation else self._backend_call
+        if not manifest.requires_native_postgres_cdc:
+            await self._validate_live_runtime_identity(
+                manifest,
+                observation=observation,
+            )
+            return
+
         observed_identity: RuntimeIdentity
         if manifest.requires_native_postgres_cdc:
             if not callable(getattr(self._backend, "capabilities", None)):
@@ -1172,7 +1198,11 @@ class AsyncDeploymentController:
                     operation="deploy",
                     pipeline_name=manifest.program.name,
                     error_code="PGVK_RUNTIME_CAPABILITY_MISSING",
-                    details={"capability": _NATIVE_CDC_PROBE_SCOPE, "state": "unknown"},
+                    details={
+                        "capability": _NATIVE_CDC_PROBE_SCOPE,
+                        "state": "unknown",
+                        "reason": RuntimeQualificationReason.UNKNOWN_RUNTIME.value,
+                    },
                 )
             try:
                 report = await backend_call("capabilities")
@@ -1202,29 +1232,31 @@ class AsyncDeploymentController:
                         details={
                             "capability": _NATIVE_CDC_PROBE_SCOPE,
                             "state": NativePostgresCdcCapability.UNKNOWN.value,
+                            "reason": RuntimeQualificationReason.PROBE_FAILED.value,
                         },
                         retryable=retryable,
                     )
                 )
-            if report.native_postgres_cdc is not NativePostgresCdcCapability.VERIFIED:
+            admission = evaluate_native_postgres_cdc_admission(
+                report,
+                expected_identity=manifest.runtime_identity,
+            )
+            if not admission.deployment_eligible:
+                assert admission.reason is not None
                 raise UnsupportedRuntimeCapabilityError(
-                    f"Feldera native PostgreSQL CDC capability is not verified: {report.reason}",
+                    "Feldera native PostgreSQL CDC runtime is not qualified for managed "
+                    f"deployment: {report.reason}",
                     operation="deploy",
                     pipeline_name=manifest.program.name,
                     error_code="PGVK_RUNTIME_CAPABILITY_MISSING",
                     details={
                         "capability": _NATIVE_CDC_PROBE_SCOPE,
                         "state": report.native_postgres_cdc.value,
+                        "reason": admission.reason.value,
                         "runtime": report.identity.model_dump(mode="json"),
                     },
                 )
             observed_identity = report.identity
-        else:
-            if not callable(getattr(self._backend, "runtime_identity", None)):
-                raise ControllerCompatibilityError(
-                    "backend cannot report the runtime identity required by the manifest"
-                )
-            observed_identity = await backend_call("runtime_identity")
 
         if not runtime_identity_matches(manifest.runtime_identity, observed_identity):
             raise ControllerCompatibilityError(
@@ -2340,7 +2372,7 @@ class AsyncDeploymentController:
                     storage_cleared=False,
                 )
 
-            await self._validate_live_runtime(manifest)
+            await self._validate_live_runtime_identity(manifest)
             observed = await self._inspect_source_schema(
                 manifest,
                 "source schema could not be re-observed before decommission",
@@ -2848,6 +2880,9 @@ class AsyncDeploymentController:
         self._validate_live_source_requirements(manifest)
 
         async def locked_apply(connection: Any | None) -> DeploymentResult:
+            # Apply runtime admission before consulting a completion receipt so
+            # an idempotent retry cannot bypass a newly disqualified runtime.
+            await self._validate_live_runtime(manifest)
             if operation_id is not None:
                 receipt = await self._ledger_inspect_completion(connection, operation_id)
                 if receipt is not None:
@@ -2869,7 +2904,6 @@ class AsyncDeploymentController:
                             "deployment operation UUID was reused with a conflicting intent"
                         )
                     return receipt.deployment_result
-            await self._validate_live_runtime(manifest)
             observed_schema = await self._inspect_source_schema(
                 manifest,
                 "source schema could not be re-observed before deployment",

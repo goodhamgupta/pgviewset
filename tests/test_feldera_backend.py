@@ -18,6 +18,7 @@ from pgviewkit.backend import Backend, BackendPipelineIdentity
 from pgviewkit.capabilities import (
     NATIVE_POSTGRES_CDC_PROBE_SQL,
     NativePostgresCdcCapability,
+    RuntimeQualificationReason,
 )
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.errors import (
@@ -499,7 +500,7 @@ def test_status_normalizes_pipeline_program_and_failure_diagnostics() -> None:
     assert backend.status("missing").state is PipelineState.NOT_FOUND
 
 
-def test_capabilities_success_is_verified_and_probe_is_non_mutating() -> None:
+def test_capabilities_success_is_verified_but_unqualified_and_non_mutating() -> None:
     existing = _Pipeline(state="RUNNING")
     client = _Client(
         pipelines={"existing": existing},
@@ -515,6 +516,8 @@ def test_capabilities_success_is_verified_and_probe_is_non_mutating() -> None:
     report = backend.capabilities()
 
     assert report.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED
+    assert report.qualification_reason is RuntimeQualificationReason.UNQUALIFIED_RUNTIME
+    assert report.deployment_eligible is False
     assert report.reason == (
         "Feldera validate_program generated the postgres_cdc_input endpoint; "
         "compile/start were not probed"
@@ -551,15 +554,22 @@ def test_capabilities_exact_stock_connector_generation_error_is_unsupported() ->
         }
     )
 
-    report = _backend(client=client).capabilities()
+    report = _backend(
+        client=client,
+        image_digest=("sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48"),
+    ).capabilities()
 
     assert report.native_postgres_cdc is NativePostgresCdcCapability.UNSUPPORTED
+    assert report.qualification_reason is RuntimeQualificationReason.KNOWN_BROKEN
+    assert report.deployment_eligible is False
     assert report.reason == ("runtime cannot generate an input endpoint for postgres_cdc_input")
     assert report.identity.version == "0.324.0"
     assert report.identity.revision == "test-revision"
     assert report.identity.build_id == _TEST_BUILD_ID
     assert report.identity.platform == _TEST_PLATFORM
-    assert report.identity.image_digest is None
+    assert report.identity.image_digest == (
+        "sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48"
+    )
     assert client.validation_calls == [NATIVE_POSTGRES_CDC_PROBE_SQL]
     assert client.pipelines == {}
     assert client.last_builder is None
@@ -603,6 +613,8 @@ def test_capabilities_unrelated_validation_failure_is_unknown(
     report = _backend(client=client).capabilities()
 
     assert report.native_postgres_cdc is NativePostgresCdcCapability.UNKNOWN
+    assert report.qualification_reason is RuntimeQualificationReason.PROBE_FAILED
+    assert report.deployment_eligible is False
     assert report.reason == (
         "feldera_validate_program_postgres_cdc_endpoint_generation failed for another reason"
     )
@@ -637,7 +649,28 @@ def test_sdk_calls_are_serialized_around_shared_http_header_state() -> None:
     assert all(
         report.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED for report in reports
     )
+    assert all(
+        report.qualification_reason is RuntimeQualificationReason.UNKNOWN_RUNTIME
+        for report in reports
+    )
+    assert all(report.deployment_eligible is False for report in reports)
     assert client.max_active == 1
+
+
+def test_capabilities_classifier_overlay_probe_success_remains_known_broken() -> None:
+    client = _Client(validation_response={"Success": {"program": "accepted"}})
+    backend = _backend(
+        client=client,
+        image_digest=("sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"),
+    )
+
+    report = backend.capabilities()
+
+    assert report.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED
+    assert report.qualification_reason is RuntimeQualificationReason.KNOWN_BROKEN
+    assert report.deployment_eligible is False
+    assert client.validation_calls == [NATIVE_POSTGRES_CDC_PROBE_SQL]
+    assert client.pipelines == {}
 
 
 def test_deploy_passes_typed_configuration_and_reports_create_or_replace() -> None:

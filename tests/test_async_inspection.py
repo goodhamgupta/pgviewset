@@ -26,6 +26,7 @@ from pgviewkit.capabilities import (
     NativePostgresCdcCapability,
     RuntimeCapabilityReport,
     RuntimeIdentity,
+    RuntimeQualificationReason,
 )
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import DeploymentManifest, PostgresPreflightEvidence
@@ -51,6 +52,13 @@ from pgviewkit.postgres import (
     postgres_cdc_pipeline_id,
     validate_logical_replication,
 )
+from pgviewkit.schema import (
+    FelderaField,
+    FelderaSqlType,
+    FelderaType,
+    OutputSchema,
+    ViewKey,
+)
 from pgviewkit.sqlalchemy import register_table
 
 _KEY = b"pgviewkit-async-inspection-test-key"
@@ -61,11 +69,22 @@ _IDENTITY = RuntimeIdentity(
     revision="async-test",
     build_id="async-test-build",
     platform="linux/arm64",
+    image_digest=f"sha256:{'b' * 64}",
 )
+
+pytestmark = pytest.mark.usefixtures("synthetic_qualified_runtime_registry")
 _CONFIG = PostgresCDCConfig(
     uri="postgresql://cdc:secret@postgres.internal/chinook",
     publication="orders_publication",
     source_table="public.orders",
+)
+_ID_OUTPUT_SCHEMA = OutputSchema(
+    columns=(
+        FelderaField(
+            name="id",
+            data_type=FelderaType.scalar(FelderaSqlType.INTEGER, nullable=False),
+        ),
+    )
 )
 
 
@@ -164,7 +183,11 @@ class _SyncPreflightConnection:
         return self.row
 
 
-def _manifest(*, generation: int = 2) -> tuple[DeploymentManifest, Any]:
+def _manifest(
+    *,
+    generation: int = 2,
+    identity: RuntimeIdentity = _IDENTITY,
+) -> tuple[DeploymentManifest, Any]:
     metadata = sa.MetaData()
     table = sa.Table(
         "orders",
@@ -206,12 +229,36 @@ def _manifest(*, generation: int = 2) -> tuple[DeploymentManifest, Any]:
         deployment_identity_key=_KEY,
         generation=generation,
         program=program,
-        runtime_identity=_IDENTITY,
+        runtime_identity=identity,
         sdk_version="0.324.0",
         alpha_accepted=True,
         postgres_preflight_evidence=(evidence,),
     )
     return manifest, report
+
+
+def _non_native_manifest(*, identity: RuntimeIdentity = _IDENTITY) -> DeploymentManifest:
+    program = compile_pipeline(
+        PipelineSpec(
+            name="ordinary_pipeline",
+            views=(
+                MaterializedView(
+                    name="constant_view",
+                    query="SELECT 1 AS id",
+                    key=ViewKey(("id",)),
+                    output_schema=_ID_OUTPUT_SCHEMA,
+                ),
+            ),
+        )
+    )
+    return DeploymentManifest.create(
+        deployment_identity_key=_KEY,
+        generation=1,
+        program=program,
+        runtime_identity=identity,
+        sdk_version="0.324.0",
+        alpha_accepted=True,
+    )
 
 
 def _capability() -> RuntimeCapabilityReport:
@@ -233,6 +280,7 @@ def _not_found() -> PipelineNotFoundError:
 @dataclass
 class _Backend:
     manifest: DeploymentManifest
+    capability_report: RuntimeCapabilityReport = field(default_factory=_capability)
     status_error: BaseException | None = None
     block_capabilities: threading.Event | None = None
     capability_started: threading.Event | None = None
@@ -252,7 +300,11 @@ class _Backend:
             self.capability_started.set()
         if self.block_capabilities is not None:
             assert self.block_capabilities.wait(timeout=5)
-        return _capability()
+        return self.capability_report
+
+    def runtime_identity(self) -> RuntimeIdentity:
+        self._called()
+        return self.capability_report.identity
 
     def status(self, _pipeline_name: str) -> PipelineStatus:
         self._called()
@@ -547,6 +599,65 @@ async def test_async_inspection_has_sync_reconciliation_parity(
     assert async_result.model_dump(exclude={"observed_at"}) == sync_result.model_dump(
         exclude={"observed_at"}
     )
+
+
+async def test_async_inspection_blocks_verified_but_unqualified_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_async_sqlalchemy: None,
+) -> None:
+    del fake_async_sqlalchemy
+    unqualified_identity = _IDENTITY.model_copy(update={"image_digest": f"sha256:{'e' * 64}"})
+    manifest, report = _manifest(identity=unqualified_identity)
+    backend = _Backend(
+        manifest,
+        capability_report=RuntimeCapabilityReport(
+            identity=unqualified_identity,
+            native_postgres_cdc=NativePostgresCdcCapability.VERIFIED,
+            reason="probe succeeded but exact runtime is unqualified",
+        ),
+    )
+
+    result = await _async_inspect(
+        monkeypatch,
+        manifest,
+        report,
+        backend=backend,
+        ledger=_AsyncLedger(_present(_record(manifest))),
+    )
+
+    assert result.disposition is DeploymentDisposition.BLOCKED
+    assert InspectionReason.RUNTIME_UNQUALIFIED in result.reason_codes
+    assert result.qualification_reason is RuntimeQualificationReason.UNQUALIFIED_RUNTIME
+
+
+async def test_async_inspection_of_non_native_manifest_uses_identity_without_cdc_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unqualified_identity = _IDENTITY.model_copy(update={"image_digest": f"sha256:{'e' * 64}"})
+    manifest = _non_native_manifest(identity=unqualified_identity)
+    backend = _Backend(
+        manifest,
+        capability_report=RuntimeCapabilityReport(
+            identity=unqualified_identity,
+            native_postgres_cdc=NativePostgresCdcCapability.VERIFIED,
+            reason="exact identity is intentionally outside the CDC qualification registry",
+        ),
+        status_error=_not_found(),
+    )
+
+    result = await _async_inspect(
+        monkeypatch,
+        manifest,
+        None,
+        backend=backend,
+        ledger=_AsyncLedger(DeploymentLedgerObservation(state=LedgerObservationState.ABSENT)),
+    )
+
+    assert result.disposition is DeploymentDisposition.APPLY
+    assert result.capability is None
+    assert result.qualification_reason is None
+    assert InspectionReason.RUNTIME_UNQUALIFIED not in result.reason_codes
+    assert InspectionReason.RUNTIME_CAPABILITY_UNKNOWN not in result.reason_codes
 
 
 async def test_async_callbacks_are_awaited_and_backend_calls_leave_event_loop(
