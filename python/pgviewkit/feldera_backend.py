@@ -1511,17 +1511,23 @@ class FelderaBackend(Backend):
 
         if not contracts:
             return
-        program_info = getattr(pipeline, "program_info", None)
-        if not callable(program_info):
+        program_info_member = getattr(pipeline, "program_info", None)
+        if callable(program_info_member):
+            raw_program_info = program_info_member()
+        else:
+            # ``Client._wait_for_compilation`` in the pinned 0.324 SDK returns
+            # ``feldera.rest.pipeline.Pipeline``. Its causal compiler metadata
+            # is a mapping attribute, whereas the public high-level Pipeline
+            # exposes a ``program_info()`` method. Both represent the exact
+            # expected program version selected by the waiter.
+            raw_program_info = program_info_member
+        if not isinstance(raw_program_info, Mapping):
             raise UnsupportedSDKVersionError(
                 f"Unsupported Feldera SDK {self._sdk.version}: "
-                "Pipeline.program_info is required for output contracts.",
+                "causal Pipeline.program_info is required for output contracts.",
                 operation="deploy",
             )
         try:
-            raw_program_info = program_info()
-            if not isinstance(raw_program_info, Mapping):
-                raise ValueError("program_info is not an object")
             verify_output_contracts(raw_program_info, contracts)
         except (TypeError, ValueError) as exc:
             public_error = CompilationError(

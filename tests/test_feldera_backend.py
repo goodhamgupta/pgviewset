@@ -156,9 +156,7 @@ class _Pipeline:
     udf_toml: str = ""
     program_config: dict[str, Any] = field(default_factory=dict)
     runtime_config: dict[str, Any] = field(default_factory=dict)
-    program_info_data: dict[str, Any] = field(
-        default_factory=lambda: {"schema": {"outputs": []}}
-    )
+    program_info_data: dict[str, Any] = field(default_factory=lambda: {"schema": {"outputs": []}})
     program_info_calls: int = 0
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
@@ -242,9 +240,7 @@ class _Client:
     compilation_waits: list[tuple[str, int, float | None]] = field(default_factory=list)
     stream_iteration_error: Exception | None = None
     stream_close_error: Exception | None = None
-    program_info_data: dict[str, Any] = field(
-        default_factory=lambda: {"schema": {"outputs": []}}
-    )
+    program_info_data: dict[str, Any] = field(default_factory=lambda: {"schema": {"outputs": []}})
 
     def get_config(self) -> object:
         self.get_config_calls += 1
@@ -698,6 +694,39 @@ def test_deploy_verifies_declared_output_contract_against_causal_compiler_info()
     backend.deploy(program, deployment_identity="d" * 64, wait=True)
 
     assert client.pipelines["orders"].program_info_calls == 1
+
+
+def test_deploy_accepts_causal_rest_pipeline_program_info_attribute() -> None:
+    @dataclass
+    class _RestCompilationResult:
+        program_info: dict[str, Any]
+
+    class _RestWaitClient(_Client):
+        def _wait_for_compilation(
+            self,
+            name: str,
+            *,
+            expected_program_version: int,
+            timeout_s: float | None = None,
+        ) -> object:
+            pipeline = super()._wait_for_compilation(
+                name,
+                expected_program_version=expected_program_version,
+                timeout_s=timeout_s,
+            )
+            return _RestCompilationResult(program_info=pipeline.program_info_data)
+
+    client = _RestWaitClient(program_info_data=_matching_program_info())
+    backend = _backend(client=client)
+
+    result = backend.deploy(
+        _program(output_contract=True),
+        deployment_identity="d" * 64,
+        wait=True,
+    )
+
+    assert result.status.state is PipelineState.STOPPED
+    assert client.compilation_waits[0][:2] == ("orders", 1)
 
 
 def test_deploy_rejects_unverified_or_mismatched_output_contract() -> None:
