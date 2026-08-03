@@ -92,6 +92,306 @@ module PgViewKitTests {
       .then(startControlBackend)
       .then(releaseExclusiveMutationLease)
 
+  action deployDurableV2GenerationOne =
+    acquireExactDurableV2SourceLocks
+      .then(beginDurableV2Operation(DurableApply, 1))
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(recordDurableV2BackendVerified)
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(finalizeDurableV2ServingRevision)
+
+  action resnapshotDurableV2GenerationTwo =
+    configureDurableV2Target(2, 2, Set(1))
+      .then(acquireExactDurableV2SourceLocks)
+      .then(beginDurableV2Operation(
+        DurableResnapshot,
+        2
+      ))
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(recordDurableV2ResetVerified)
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(resumeDurableV2ResnapshotApply)
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(recordDurableV2BackendVerified)
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(finalizeDurableV2ServingRevision)
+
+  run asyncFacadeRequiresApplicationOwnedExecutionPoolTest =
+    init
+      .then(selectAsyncApi)
+      .then(rejectAsyncFacadeWithoutExecutionPool)
+      .then(check(and {
+        state.asyncSystem.executionPoolMissingRejected,
+        state.asyncSystem.executionPoolOwnership
+          == ExecutionPoolNotSupplied,
+        not(state.asyncSystem.connectableAdmitted),
+        state.asyncSystem.executionPoolLeases == 0,
+        safety,
+      }))
+
+  run preparedFacadeReleasesButDoesNotCloseSharedExecutionPoolTest =
+    init
+      .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
+      .then(admitBorrowedAsyncEngine)
+      .then(closePreparedAsyncFacade)
+      .then(check(and {
+        state.asyncSystem.executionPoolOwnership
+          == ExecutionPoolApplicationOwned,
+        state.asyncSystem.executionPoolLifecycle
+          == ExecutionPoolOpen,
+        state.asyncSystem.executionPoolLeases == 0,
+        not(state.asyncSystem.preparedFacadeClosedPool),
+        safety,
+      }))
+
+  run cooperativeObservationDeadlineRetainsWorkerPermitTest =
+    init
+      .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
+      .then(admitBorrowedAsyncEngine)
+      .then(beginCooperativeAsyncObservation)
+      .then(expireCooperativeAsyncObservationDeadline)
+      .then(check(and {
+        state.asyncSystem.observationDeadlineExpired,
+        state.asyncSystem.observationCallerReturned,
+        state.asyncSystem.observationWorkerActive,
+        state.asyncSystem.observationPermitHeld,
+        not(state.asyncSystem.observationWorkerCompleted),
+        safety,
+      }))
+      .then(finishTimedOutAsyncObservationWorker)
+      .then(check(and {
+        state.asyncSystem.observationWorkerCompleted,
+        not(state.asyncSystem.observationWorkerActive),
+        not(state.asyncSystem.observationPermitHeld),
+        safety,
+      }))
+
+  run durableV2ApplyAppendsRevisionAndServesWithoutOperationTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(attemptDurableV2PreparedRead)
+      .then(check(and {
+        state.durableV2.revisionGenerations == List(1),
+        state.durableV2.revisionManifestIdentities
+          == List(1),
+        state.durableV2.headState == HeadServing,
+        not(state.durableV2.operationPresent),
+        state.durableV2.readAdmitted,
+        durableControlV2Invariant,
+        safety,
+      }))
+
+  run durableV2CompletionReceiptMakesRetryIdempotentAndRejectsReuseTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(retryExactDurableV2Completion(
+        1,
+        DurableApply,
+        0,
+        0,
+        Set(),
+        1,
+        1,
+        Set(0),
+        DurableServingCompletion
+      ))
+      .then(check(and {
+        state.durableV2.completionRetryMatched,
+        not(state.durableV2.completionConflictRejected),
+        state.durableV2.completionPresent.get(1),
+        not(state.durableV2.operationPresent),
+        state.durableV2.revisionGenerations == List(1),
+        safety,
+      }))
+      .then(rejectConflictingDurableV2CompletionReuse(
+        1,
+        DurableApply,
+        0,
+        0,
+        Set(),
+        2,
+        2,
+        Set(1),
+        DurableServingCompletion
+      ))
+      .then(check(and {
+        state.durableV2.completionConflictRejected,
+        not(state.durableV2.completionRetryMatched),
+        state.durableV2.revisionGenerations == List(1),
+        state.durableV2.headGeneration == 1,
+        safety,
+      }))
+
+  run durableV2ResetPoisonsAndExcludesReadsUntilExactResumeTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(configureDurableV2Target(2, 2, Set(1)))
+      .then(acquireExactDurableV2SourceLocks)
+      .then(beginDurableV2Operation(
+        DurableResnapshot,
+        2
+      ))
+      .then(attemptDurableV2PreparedRead)
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(recordDurableV2ResetVerified)
+      .then(check(and {
+        state.durableV2.headState == HeadPoisoned,
+        state.durableV2.operationPresent,
+        state.durableV2.operationCheckpoint
+          == DurableResetVerified,
+        not(state.durableV2.readAdmitted),
+        durableControlV2Invariant,
+        safety,
+      }))
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(resumeDurableV2ResnapshotApply)
+      .then(check(and {
+        state.durableV2.operationId == 2,
+        state.durableV2.ownerEpoch == 2,
+        state.durableV2.stateEpoch == 3,
+        state.durableV2.operationPhase == DurableApplying,
+        durableControlV2Invariant,
+        safety,
+      }))
+
+  run durableV2TakeoverFencesStaleRecoveryAuthorityTest =
+    init
+      .then(acquireExactDurableV2SourceLocks)
+      .then(beginDurableV2Operation(DurableApply, 1))
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(explicitlyTakeOverDurableV2Operation)
+      .then(rejectStaleDurableV2RecoveryAuthority)
+      .then(check(and {
+        state.durableV2.ownerEpoch == 2,
+        state.durableV2.stateEpoch == 2,
+        state.durableV2.staleRecoveryAuthorityRejected,
+        not(v2RecoveryAuthorityCurrent(state)),
+        durableControlV2Invariant,
+        safety,
+      }))
+
+  run durableV2SourceLocksUseExactGlobalOrderAcrossSwapTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(configureDurableV2Target(2, 2, Set(1)))
+      .then(acquireExactDurableV2SourceLocks)
+      .then(check(and {
+        state.durableV2.currentSourceIds == Set(0),
+        state.durableV2.targetSourceIds == Set(1),
+        state.durableV2.sourceLockOrder == List(0, 1),
+        v2SourceLockOrderExact(state),
+        v2SourceLocksStrictlyIncrease(state),
+        durableControlV2Invariant,
+        safety,
+      }))
+
+  run durableV2RevisionsRemainAppendOnlyAcrossResnapshotTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(resnapshotDurableV2GenerationTwo)
+      .then(check(and {
+        state.durableV2.revisionGenerations
+          == List(1, 2),
+        state.durableV2.revisionManifestIdentities
+          == List(1, 2),
+        state.durableV2.headGeneration == 2,
+        state.durableV2.headManifestIdentity == 2,
+        state.durableV2.headState == HeadServing,
+        not(state.durableV2.operationPresent),
+        durableControlV2Invariant,
+        safety,
+      }))
+
+  run durableV2DecommissionFinalizesPermanentTombstoneTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(beginDurableV2Operation(
+        DurableDecommission,
+        2
+      ))
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(recordDurableV2ResetVerified)
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(recordDurableV2BackendVerified)
+      .then(inspectDurableV2RecoveryAuthority)
+      .then(acquireExactDurableV2SourceLocks)
+      .then(finalizeDurableV2Tombstone)
+      .then(attemptDurableV2PreparedRead)
+      .then(check(and {
+        state.durableV2.headState == HeadTombstoned,
+        not(state.durableV2.operationPresent),
+        state.durableV2.currentSourceIds.size() == 0,
+        state.durableV2.revisionGenerations == List(1),
+        not(state.durableV2.readAdmitted),
+        durableControlV2Invariant,
+        safety,
+      }))
+
+  run structuralReadyNeverInventsEndToEndFreshnessTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(recordDurableV2StructuralEvidence(true))
+      .then(observeFreshnessWithoutAuthenticatedFrontier)
+      .then(check(and {
+        state.durableV2.structuralReadiness
+          == StructuralReady,
+        not(state.durableV2.authenticatedSourceFrontier),
+        state.durableV2.freshnessReadiness
+          == FreshnessUnknown,
+        durableControlV2Invariant,
+        safety,
+      }))
+      .then(expireDurableV2StructuralEvidence)
+      .then(check(and {
+        state.durableV2.structuralReadiness
+          == StructuralUnknown,
+        state.durableV2.freshnessReadiness
+          == FreshnessUnknown,
+        safety,
+      }))
+
+  run continuityLossIsStickyUntilCompletedResnapshotTest =
+    init
+      .then(deployDurableV2GenerationOne)
+      .then(detectDurableV2ContinuityLoss)
+      .then(recordDurableV2StructuralEvidence(true))
+      .then(attemptDurableV2PreparedRead)
+      .then(check(and {
+        state.durableV2.sourceContinuity
+          == ResnapshotRequired,
+        state.durableV2.structuralReadiness
+          == StructuralUnknown,
+        not(state.durableV2.readAdmitted),
+        state.durableV2.freshnessReadiness
+          == FreshnessUnknown,
+        safety,
+      }))
+      .then(resnapshotDurableV2GenerationTwo)
+      .then(check(and {
+        state.durableV2.sourceContinuity
+          == NoLossDetected,
+        state.durableV2.headState == HeadServing,
+        state.durableV2.revisionGenerations
+          == List(1, 2),
+        state.durableV2.freshnessReadiness
+          == FreshnessUnknown,
+        safety,
+      }))
+
   run syncAndAsyncPublicModesCannotMixTest =
     init
       .then(selectSyncApi)
@@ -119,6 +419,7 @@ module PgViewKitTests {
   run borrowedActiveAsyncConnectionTransactionFailsBeforeIoTest =
     init
       .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
       .then(rejectBorrowedAsyncConnectionWithTransaction)
       .then(check(and {
         state.asyncSystem.connectableOwnership
@@ -135,6 +436,7 @@ module PgViewKitTests {
   run nativeAsyncControlUsesOneSessionAndCleansBorrowedConnectionTest =
     init
       .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
       .then(admitBorrowedIdleAsyncConnection)
       .then(beginAsyncMutation)
       .then(acquireAsyncMutationLock)
@@ -176,6 +478,7 @@ module PgViewKitTests {
   run cancellationBeforeAsyncAcquireDispatchesNothingTest =
     init
       .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
       .then(admitBorrowedAsyncEngine)
       .then(beginAsyncMutation)
       .then(cancelAsyncMutationBeforeAcquire)
@@ -194,6 +497,7 @@ module PgViewKitTests {
   run cancellationAfterAcquireWaitsForWorkerLedgerAndUnlockTest =
     init
       .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
       .then(admitBorrowedAsyncEngine)
       .then(beginAsyncMutation)
       .then(acquireAsyncMutationLock)
@@ -234,6 +538,7 @@ module PgViewKitTests {
   run uncertainAsyncMutationReconcilesWithoutSecondDispatchTest =
     init
       .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
       .then(admitOwnedAsyncEngine)
       .then(beginAsyncMutation)
       .then(acquireAsyncMutationLock)
@@ -347,6 +652,7 @@ module PgViewKitTests {
   run fastApiAwaitsAsyncProviderAndPreservesPrimaryLifespanErrorTest =
     init
       .then(selectAsyncApi)
+      .then(supplyApplicationOwnedExecutionPool)
       .then(awaitFastApiAsyncProvider)
       .then(enterFastApiLifespan)
       .then(raiseFastApiLifespanBodyError)
@@ -781,69 +1087,6 @@ module PgViewKitTests {
           == state.controlBackendCoreVersion,
         state.physicalOwner.get(0)
           == PhysicalOwnedByCurrent,
-        safety,
-      }))
-
-  run resetCanPrecedeDurableTransitionStatusAdmitsButDataFailsTest =
-    init
-      .then(deployControlGenerationOneStopped)
-      .then(configureCurrentGenerationControlReset)
-      .then(acknowledgeControlResetDestruction)
-      .then(acquireExclusiveMutationLease)
-      .then(revalidateControlRuntimeUnderExclusiveLease)
-      .then(finishVerifiedControlReset)
-      .then(loseProcessLocalResnapshotToken)
-      .then(check(and {
-        state.controlDurableGeneration == 1,
-        state.controlBackendIdentity == ControlBackendPrior,
-        physicalIdsClean(
-          state,
-          state.controlPriorPhysicalIds
-        ),
-        not(state.resnapshotTokenPresent),
-        safety,
-      }))
-      .then(releaseExclusiveMutationLease)
-      .then(acquireSharedReadLease)
-      .then(attemptPreparedRead(1))
-      .then(check(and {
-        state.lastPreparedReadAdmitted,
-        state.lastPreparedReadUsedLockSession,
-        not(preparedDataReadAdmissible(state, 1)),
-        state.controlBackendIdentity == ControlBackendPrior,
-        physicalIdsClean(
-          state,
-          state.controlPriorPhysicalIds
-        ),
-        safety,
-      }))
-
-  run decommissionResetCanPrecedeTombstoneStatusAdmitsButDataFailsTest =
-    init
-      .then(deployControlGenerationOneStopped)
-      .then(acquireExclusiveMutationLease)
-      .then(revalidateControlRuntimeUnderExclusiveLease)
-      .then(acknowledgeControlDecommissionDestruction)
-      .then(resetExternalCdcStateBeforeDecommissionTransition)
-      .then(check(and {
-        state.controlDurableGeneration == 1,
-        not(state.pipelineNameTombstoned),
-        state.controlBackendIdentity == ControlBackendPrior,
-        physicalIdsClean(
-          state,
-          state.controlPriorPhysicalIds
-        ),
-        not(state.decommissionDestructiveAcknowledged),
-        safety,
-      }))
-      .then(releaseExclusiveMutationLease)
-      .then(acquireSharedReadLease)
-      .then(attemptPreparedRead(1))
-      .then(check(and {
-        state.lastPreparedReadAdmitted,
-        not(preparedDataReadAdmissible(state, 1)),
-        state.controlBackendIdentity == ControlBackendPrior,
-        not(state.pipelineNameTombstoned),
         safety,
       }))
 
