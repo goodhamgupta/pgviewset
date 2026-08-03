@@ -47,18 +47,25 @@ from examples.dbsp_tutorial import (
     oracle,
 )
 from pgviewkit import (
+    AdHocSql,
+    AsyncExecutionPool,
     AsyncPostgresAdvisoryLock,
     AsyncPostgresDeploymentLedger,
     AsyncPostgresDeploymentLedgerReader,
     ChangeOperation,
     DeploymentDisposition,
     FelderaBackend,
+    MaterializedView,
     NativePostgresPipeline,
+    PGViewService,
+    PipelineSpec,
     PipelineState,
     PostgresCDCConfig,
     RuntimeIdentity,
+    StreamingWorkerOwnership,
     SubscriptionBatch,
     SubscriptionMessageKind,
+    ViewKey,
     compile_pipeline,
     generate_postgres_setup,
     generate_postgres_state_store_setup,
@@ -274,6 +281,109 @@ def _quote_identifier(identifier: str) -> str:
     return f'"{identifier}"'
 
 
+@pytest.mark.e2e
+async def test_live_feldera_snapshot_rejects_duplicate_declared_view_keys(
+    live_config: LiveConfig,
+    backend: FelderaBackend,
+) -> None:
+    """A Feldera index is not proof that a declared serving key is unique."""
+
+    resources = _resources(live_config, "duplicatekey")
+    view_name = "duplicate_declared_keys"
+    program = compile_pipeline(
+        PipelineSpec(
+            name=resources.pipeline,
+            views=(
+                MaterializedView(
+                    name=view_name,
+                    query="""
+                    SELECT
+                      CAST(1 AS BIGINT) AS duplicate_key,
+                      CAST(10 AS BIGINT) AS payload
+                    UNION ALL
+                    SELECT
+                      CAST(1 AS BIGINT) AS duplicate_key,
+                      CAST(20 AS BIGINT) AS payload
+                    """,
+                    key=ViewKey(("duplicate_key",)),
+                ),
+            ),
+            description="Live fail-closed duplicate declared view-key regression",
+        )
+    )
+    deployment_identity = hashlib.sha256(
+        f"duplicate-key\0{program.name}\0{program.program_hash}".encode()
+    ).hexdigest()
+    runner = BoundedSyncRunner(1)
+    service: PGViewService | None = None
+    try:
+        assert (await runner.run(backend.status, program.name)).state is PipelineState.NOT_FOUND
+
+        with anyio.fail_after(600):
+            await runner.run(
+                backend.deploy,
+                program,
+                deployment_identity=deployment_identity,
+                replace=False,
+                wait=True,
+            )
+            started = await runner.run(
+                backend.start,
+                program.name,
+                wait=True,
+                timeout_s=180,
+            )
+            assert started.state is PipelineState.RUNNING
+
+            # The compiler accepted the synthesized Feldera index even though
+            # both materialized rows have the same declared key.
+            raw = await runner.run(
+                backend.query,
+                program.name,
+                AdHocSql(f'SELECT * FROM "{view_name}" ORDER BY "duplicate_key" LIMIT 2'),
+            )
+            normalized = _normalize_rows(raw.rows, keys=("duplicate_key", "payload"))
+            assert [row["duplicate_key"] for row in normalized] == [1, 1]
+            assert [row["payload"] for row in normalized] == [10, 20]
+
+            service = PGViewService(
+                backend,
+                program,
+                view_names=(view_name,),
+                max_concurrency=1,
+                cursor_signing_key=_CURSOR_KEY,
+            )
+            # limit=1 deliberately puts the second duplicate in the one-row
+            # look-ahead window rather than the visible page.
+            with pytest.raises(
+                RuntimeError,
+                match="query result contains duplicate declared view-key values",
+            ):
+                await service.snapshot(view_name, limit=1)
+    finally:
+        with anyio.CancelScope(shield=True):
+            if service is not None:
+                await service.aclose()
+            status = await runner.run(backend.status, program.name)
+            if status.state not in {PipelineState.STOPPED, PipelineState.NOT_FOUND}:
+                await runner.run(
+                    backend.shutdown,
+                    program.name,
+                    force=True,
+                    wait=True,
+                    timeout_s=180,
+                )
+            terminal = await runner.run(backend.status, program.name)
+            if terminal.state is not PipelineState.NOT_FOUND:
+                await runner.run(
+                    backend.delete,
+                    program.name,
+                    clear_storage=True,
+                    missing_ok=False,
+                )
+            await runner.aclose()
+
+
 async def _require_database_sentinel(engine: AsyncEngine, config: LiveConfig) -> None:
     failed = False
     observed: object | None = None
@@ -413,6 +523,7 @@ async def _prepare_safe(
     pipeline: NativePostgresPipeline,
     backend: FelderaBackend,
     expectation: RuntimeExpectation,
+    execution_pool: AsyncExecutionPool,
 ):
     ledger = AsyncPostgresDeploymentLedger(engine)
     async with engine.begin() as connection:
@@ -429,6 +540,7 @@ async def _prepare_safe(
         sdk_version=SDK_VERSION,
         alpha_accepted=True,
         postgres_connection_resolver=resolve_source,
+        execution_pool=execution_pool,
     )
     assert planned.report.ready
     assert len(planned.report.sources) == 2
@@ -446,7 +558,10 @@ async def _prepare_safe(
         readable_ledger=AsyncPostgresDeploymentLedgerReader(engine),
         cursor_signing_key=_CURSOR_KEY,
         deployment_identity_key=_DEPLOYMENT_KEY,
-        max_backend_concurrency=2,
+        execution_pool=execution_pool,
+        streaming_worker_ownership=StreamingWorkerOwnership.dedicated_process(
+            "dbsp-tutorial-e2e-stream-worker"
+        ),
     )
     inspected = await prepared.inspect()
     assert inspected.disposition is DeploymentDisposition.APPLY
@@ -575,26 +690,37 @@ async def _cleanup_safe(
     engine: AsyncEngine,
     resources: Resources,
     sources: SafeSources | None,
+    execution_pool: AsyncExecutionPool,
 ) -> None:
     with anyio.CancelScope(shield=True):
         configs: tuple[PostgresCDCConfig, ...] = ()
         if sources is not None:
             configs = (sources.vaccination_cdc, sources.population_cdc)
-        if prepared is not None:
-            status = await prepared.status()
-            if status.state not in {PipelineState.STOPPED, PipelineState.NOT_FOUND}:
-                await prepared.shutdown(force=True, wait=True, timeout_s=180)
-            if (await prepared.status()).state is not PipelineState.NOT_FOUND:
-                await prepared.decommission(destructive_acknowledged=True)
-                assert await postgres_cdc_state_is_reset_async(engine, configs)
-        async with engine.begin() as connection:
-            for config in configs:
-                await connection.exec_driver_sql(
-                    f"DROP PUBLICATION IF EXISTS {_quote_identifier(config.publication)}"
-                )
-            await connection.exec_driver_sql(
-                f"DROP SCHEMA IF EXISTS {_quote_identifier(resources.schema)} CASCADE"
-            )
+        try:
+            if prepared is not None:
+                status = await prepared.status()
+                if status.state not in {PipelineState.STOPPED, PipelineState.NOT_FOUND}:
+                    await prepared.shutdown(force=True, wait=True, timeout_s=180)
+                if (await prepared.status()).state is not PipelineState.NOT_FOUND:
+                    await prepared.decommission(destructive_acknowledged=True)
+                    assert await postgres_cdc_state_is_reset_async(engine, configs)
+        finally:
+            try:
+                if prepared is not None:
+                    await prepared.aclose()
+            finally:
+                try:
+                    async with engine.begin() as connection:
+                        for config in configs:
+                            await connection.exec_driver_sql(
+                                "DROP PUBLICATION IF EXISTS "
+                                f"{_quote_identifier(config.publication)}"
+                            )
+                        await connection.exec_driver_sql(
+                            f"DROP SCHEMA IF EXISTS {_quote_identifier(resources.schema)} CASCADE"
+                        )
+                finally:
+                    await execution_pool.aclose()
 
 
 @pytest.mark.e2e
@@ -605,6 +731,10 @@ async def test_dbsp_tutorials_01_through_08_match_independent_oracles(
 ) -> None:
     resources = _resources(live_config, "safe18")
     engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    execution_pool = AsyncExecutionPool(
+        max_mutation_concurrency=2,
+        max_observation_concurrency=2,
+    )
     prepared = None
     sources = None
     try:
@@ -617,6 +747,7 @@ async def test_dbsp_tutorials_01_through_08_match_independent_oracles(
             pipeline,
             backend,
             runtime_expectation,
+            execution_pool,
         )
         assert (await prepared.apply()).applied
         assert (
@@ -641,7 +772,7 @@ async def test_dbsp_tutorials_01_through_08_match_independent_oracles(
                 == expected
             )
     finally:
-        await _cleanup_safe(prepared, engine, resources, sources)
+        await _cleanup_safe(prepared, engine, resources, sources, execution_pool)
         await engine.dispose()
 
 
@@ -666,6 +797,10 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
 ) -> None:
     resources = _resources(live_config, "safe09")
     engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    execution_pool = AsyncExecutionPool(
+        max_mutation_concurrency=2,
+        max_observation_concurrency=2,
+    )
     prepared = None
     sources = None
     try:
@@ -687,6 +822,7 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
             pipeline,
             backend,
             runtime_expectation,
+            execution_pool,
         )
         await prepared.apply()
         await prepared.start(
@@ -862,7 +998,7 @@ async def test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs(
                 previous = current
             task_group.cancel_scope.cancel()
     finally:
-        await _cleanup_safe(prepared, engine, resources, sources)
+        await _cleanup_safe(prepared, engine, resources, sources, execution_pool)
         await engine.dispose()
 
 

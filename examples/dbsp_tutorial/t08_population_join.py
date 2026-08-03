@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from pgviewkit import MaterializedView
+from pgviewkit import MaterializedView, ViewKey
 from pgviewkit.sql import ProgramSql
+
+from .output_contracts import T08_OUTPUT_SCHEMA
 
 VIEW_NAME = "t08_vaccination_rates"
 
@@ -37,7 +39,8 @@ JOIN "populations"
 VIEW = MaterializedView(
     name=VIEW_NAME,
     query=SQL,
-    primary_key=("location", "report_year", "report_month"),
+    key=ViewKey(("location", "report_year", "report_month")),
+    output_schema=T08_OUTPUT_SCHEMA,
     description="Cumulative monthly vaccinations joined to fixed population inputs.",
 )
 

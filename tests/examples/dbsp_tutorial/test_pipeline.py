@@ -53,7 +53,14 @@ def test_composed_pipeline_has_two_declared_sources_and_all_safe_views() -> None
         "t08_vaccination_rates",
     ]
     assert pipeline.views == TUTORIAL_VIEWS
-    assert all(view.primary_key for view in pipeline.views)
+    assert all(view.key is not None for view in pipeline.views)
+    assert all(view.output_schema is not None for view in pipeline.views)
+    assert all(
+        view.output_schema is not None
+        and view.key is not None
+        and view.output_schema.validate_key(view.key)
+        for view in pipeline.views
+    )
 
 
 def test_record_count_declares_an_exact_live_compiler_contract() -> None:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from pgviewkit import MaterializedView
+from pgviewkit import MaterializedView, ViewKey
 from pgviewkit.sql import ProgramSql
+
+from .output_contracts import T06_OUTPUT_SCHEMA
 
 VIEW_NAME = "t06_monthly_with_averages"
 
@@ -24,7 +26,8 @@ JOIN "t05_rolling_averages" AS "averages"
 VIEW = MaterializedView(
     name=VIEW_NAME,
     query=SQL,
-    primary_key=("location", "report_year", "report_month"),
+    key=ViewKey(("location", "report_year", "report_month")),
+    output_schema=T06_OUTPUT_SCHEMA,
     description="Monthly totals and rolling averages joined on their common key.",
 )
 

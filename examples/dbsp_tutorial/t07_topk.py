@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from pgviewkit import MaterializedView
+from pgviewkit import MaterializedView, ViewKey
 from pgviewkit.sql import ProgramSql
+
+from .output_contracts import T07_OUTPUT_SCHEMA
 
 VIEW_NAME = "t07_top_three_months"
 
@@ -43,7 +45,8 @@ WHERE "top_rank" <= 3
 VIEW = MaterializedView(
     name=VIEW_NAME,
     query=SQL,
-    primary_key=("location", "report_year", "report_month"),
+    key=ViewKey(("location", "report_year", "report_month")),
+    output_schema=T07_OUTPUT_SCHEMA,
     description=(
         "Top three monthly totals per location with latest year/month as deterministic ties."
     ),

@@ -30,6 +30,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from pgviewkit import (
+    AsyncExecutionPool,
     AsyncPostgresAdvisoryLock,
     AsyncPostgresDeploymentLedger,
     AsyncPostgresDeploymentLedgerReader,
@@ -37,13 +38,19 @@ from pgviewkit import (
     ControllerCompatibilityError,
     DeploymentDisposition,
     FelderaBackend,
+    FelderaField,
+    FelderaSqlType,
+    FelderaType,
     MaterializedView,
     NativePostgresPipeline,
     NativePostgresSourceBinding,
+    OutputSchema,
     PipelineState,
     PostgresCDCConfig,
     RuntimeIdentity,
+    StreamingWorkerOwnership,
     SubscriptionMessageKind,
+    ViewKey,
     create_router,
     generate_postgres_setup,
     generate_postgres_state_store_setup,
@@ -109,6 +116,255 @@ EXPECTED_SOURCE_COUNTS = {
     "invoice_line": 30,
     "playlist": 6,
     "playlist_track": 72,
+}
+
+
+def _output_field(
+    name: str,
+    kind: FelderaSqlType,
+    *,
+    nullable: bool,
+    precision: int | None = None,
+    scale: int | None = None,
+) -> FelderaField:
+    return FelderaField(
+        name=name,
+        case_sensitive=False,
+        data_type=FelderaType.scalar(
+            kind,
+            nullable=nullable,
+            precision=precision,
+            scale=scale,
+        ),
+    )
+
+
+CHINOOK_OUTPUT_SCHEMAS = {
+    "customer_sales": OutputSchema(
+        columns=(
+            _output_field("customer_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("first_name", FelderaSqlType.VARCHAR, nullable=False, precision=40),
+            _output_field("last_name", FelderaSqlType.VARCHAR, nullable=False, precision=20),
+            _output_field("line_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("unit_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field(
+                "revenue",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+        )
+    ),
+    "invoice_totals": OutputSchema(
+        columns=(
+            _output_field("invoice_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("customer_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field(
+                "declared_total",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+            _output_field("line_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field(
+                "computed_total",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+        )
+    ),
+    "track_catalog": OutputSchema(
+        columns=(
+            _output_field("track_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("track_name", FelderaSqlType.VARCHAR, nullable=False, precision=200),
+            _output_field("album_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("album_title", FelderaSqlType.VARCHAR, nullable=False, precision=160),
+            _output_field("artist_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("artist_name", FelderaSqlType.VARCHAR, nullable=True, precision=120),
+            _output_field("genre_id", FelderaSqlType.INTEGER, nullable=True),
+            _output_field("genre_name", FelderaSqlType.VARCHAR, nullable=True, precision=120),
+            _output_field("media_type_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("media_type_name", FelderaSqlType.VARCHAR, nullable=True, precision=120),
+            _output_field("composer", FelderaSqlType.VARCHAR, nullable=True, precision=-1),
+            _output_field("milliseconds", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("bytes", FelderaSqlType.BIGINT, nullable=True),
+            _output_field(
+                "unit_price",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+        )
+    ),
+    "country_revenue": OutputSchema(
+        columns=(
+            _output_field("country", FelderaSqlType.VARCHAR, nullable=False, precision=40),
+            _output_field("invoice_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("line_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field(
+                "revenue",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+        )
+    ),
+    "genre_sales": OutputSchema(
+        columns=(
+            _output_field("genre_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("genre_name", FelderaSqlType.VARCHAR, nullable=True, precision=120),
+            _output_field("track_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("line_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("unit_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field(
+                "revenue",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+            _output_field(
+                "min_track_price",
+                FelderaSqlType.DECIMAL,
+                nullable=True,
+                precision=18,
+                scale=2,
+            ),
+            _output_field(
+                "max_track_price",
+                FelderaSqlType.DECIMAL,
+                nullable=True,
+                precision=18,
+                scale=2,
+            ),
+            _output_field(
+                "avg_track_price",
+                FelderaSqlType.DECIMAL,
+                nullable=True,
+                precision=18,
+                scale=4,
+            ),
+        )
+    ),
+    "playlist_tracks": OutputSchema(
+        columns=(
+            _output_field("playlist_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("track_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("playlist_name", FelderaSqlType.VARCHAR, nullable=True, precision=120),
+            _output_field("track_name", FelderaSqlType.VARCHAR, nullable=False, precision=200),
+            _output_field("composer", FelderaSqlType.VARCHAR, nullable=True, precision=-1),
+            _output_field(
+                "unit_price",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+        )
+    ),
+    "customer_support": OutputSchema(
+        columns=(
+            _output_field("customer_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("first_name", FelderaSqlType.VARCHAR, nullable=False, precision=40),
+            _output_field("last_name", FelderaSqlType.VARCHAR, nullable=False, precision=20),
+            _output_field("company", FelderaSqlType.VARCHAR, nullable=True, precision=80),
+            _output_field("state", FelderaSqlType.VARCHAR, nullable=True, precision=40),
+            _output_field("country", FelderaSqlType.VARCHAR, nullable=True, precision=40),
+            _output_field("support_rep_id", FelderaSqlType.INTEGER, nullable=True),
+            _output_field(
+                "support_first_name",
+                FelderaSqlType.VARCHAR,
+                nullable=True,
+                precision=20,
+            ),
+            _output_field(
+                "support_last_name",
+                FelderaSqlType.VARCHAR,
+                nullable=True,
+                precision=20,
+            ),
+            _output_field("reports_to", FelderaSqlType.INTEGER, nullable=True),
+            _output_field(
+                "support_hire_date",
+                FelderaSqlType.TIMESTAMP,
+                nullable=True,
+                precision=6,
+            ),
+            _output_field("invoice_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field(
+                "declared_revenue",
+                FelderaSqlType.DECIMAL,
+                nullable=False,
+                precision=18,
+                scale=2,
+            ),
+        )
+    ),
+    "sales_statistics": OutputSchema(
+        columns=(
+            _output_field("metric_id", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("line_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("invoice_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("distinct_track_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("unit_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field(
+                "min_unit_price",
+                FelderaSqlType.DECIMAL,
+                nullable=True,
+                precision=18,
+                scale=2,
+            ),
+            _output_field(
+                "max_unit_price",
+                FelderaSqlType.DECIMAL,
+                nullable=True,
+                precision=18,
+                scale=2,
+            ),
+            _output_field(
+                "avg_unit_price",
+                FelderaSqlType.DECIMAL,
+                nullable=True,
+                precision=18,
+                scale=4,
+            ),
+        )
+    ),
+    "employee_directory": OutputSchema(
+        columns=(
+            _output_field("employee_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("first_name", FelderaSqlType.VARCHAR, nullable=False, precision=20),
+            _output_field("last_name", FelderaSqlType.VARCHAR, nullable=False, precision=20),
+            _output_field("title", FelderaSqlType.VARCHAR, nullable=True, precision=30),
+            _output_field("reports_to", FelderaSqlType.INTEGER, nullable=True),
+            _output_field("birth_date", FelderaSqlType.TIMESTAMP, nullable=True, precision=6),
+            _output_field("hire_date", FelderaSqlType.TIMESTAMP, nullable=True, precision=6),
+            _output_field("state", FelderaSqlType.VARCHAR, nullable=True, precision=40),
+            _output_field("country", FelderaSqlType.VARCHAR, nullable=True, precision=40),
+            _output_field("email", FelderaSqlType.VARCHAR, nullable=True, precision=60),
+        )
+    ),
+    "source_cardinality": OutputSchema(
+        columns=(
+            _output_field("source_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("source_name", FelderaSqlType.VARCHAR, nullable=False, precision=-1),
+            _output_field("row_count", FelderaSqlType.BIGINT, nullable=False),
+        )
+    ),
+    "album_track_summary": OutputSchema(
+        columns=(
+            _output_field("album_id", FelderaSqlType.INTEGER, nullable=False),
+            _output_field("album_title", FelderaSqlType.VARCHAR, nullable=False, precision=160),
+            _output_field("track_count", FelderaSqlType.BIGINT, nullable=False),
+            _output_field("total_milliseconds", FelderaSqlType.BIGINT, nullable=False),
+        )
+    ),
 }
 
 CUSTOMER_SALES_SQL = """
@@ -290,37 +546,40 @@ FROM "employee" AS e
 """.strip()
 
 SOURCE_CARDINALITY_SQL = """
-SELECT 1 AS "source_id", 'genre' AS "source_name", COUNT(*) AS "row_count"
+SELECT 1 AS "source_id", CAST('genre' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "genre"
 UNION ALL
-SELECT 2 AS "source_id", 'media_type' AS "source_name", COUNT(*) AS "row_count"
+SELECT 2 AS "source_id", CAST('media_type' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "media_type"
 UNION ALL
-SELECT 3 AS "source_id", 'artist' AS "source_name", COUNT(*) AS "row_count"
+SELECT 3 AS "source_id", CAST('artist' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "artist"
 UNION ALL
-SELECT 4 AS "source_id", 'album' AS "source_name", COUNT(*) AS "row_count"
+SELECT 4 AS "source_id", CAST('album' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "album"
 UNION ALL
-SELECT 5 AS "source_id", 'track' AS "source_name", COUNT(*) AS "row_count"
+SELECT 5 AS "source_id", CAST('track' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "track"
 UNION ALL
-SELECT 6 AS "source_id", 'employee' AS "source_name", COUNT(*) AS "row_count"
+SELECT 6 AS "source_id", CAST('employee' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "employee"
 UNION ALL
-SELECT 7 AS "source_id", 'customer' AS "source_name", COUNT(*) AS "row_count"
+SELECT 7 AS "source_id", CAST('customer' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "customer"
 UNION ALL
-SELECT 8 AS "source_id", 'invoice' AS "source_name", COUNT(*) AS "row_count"
+SELECT 8 AS "source_id", CAST('invoice' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "invoice"
 UNION ALL
-SELECT 9 AS "source_id", 'invoice_line' AS "source_name", COUNT(*) AS "row_count"
+SELECT 9 AS "source_id", CAST('invoice_line' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "invoice_line"
 UNION ALL
-SELECT 10 AS "source_id", 'playlist' AS "source_name", COUNT(*) AS "row_count"
+SELECT 10 AS "source_id", CAST('playlist' AS VARCHAR) AS "source_name", COUNT(*) AS "row_count"
 FROM "playlist"
 UNION ALL
-SELECT 11 AS "source_id", 'playlist_track' AS "source_name", COUNT(*) AS "row_count"
+SELECT
+    11 AS "source_id",
+    CAST('playlist_track' AS VARCHAR) AS "source_name",
+    COUNT(*) AS "row_count"
 FROM "playlist_track"
 """.strip()
 
@@ -915,52 +1174,62 @@ def _pipeline(
         MaterializedView(
             name="customer_sales",
             query=CUSTOMER_SALES_SQL,
-            primary_key=("customer_id",),
+            key=ViewKey(("customer_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["customer_sales"],
         ),
         MaterializedView(
             name="invoice_totals",
             query=INVOICE_TOTALS_SQL,
-            primary_key=("invoice_id",),
+            key=ViewKey(("invoice_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["invoice_totals"],
         ),
         MaterializedView(
             name="track_catalog",
             query=TRACK_CATALOG_SQL,
-            primary_key=("track_id",),
+            key=ViewKey(("track_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["track_catalog"],
         ),
         MaterializedView(
             name="country_revenue",
             query=COUNTRY_REVENUE_SQL,
-            primary_key=("country",),
+            key=ViewKey(("country",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["country_revenue"],
         ),
         MaterializedView(
             name="genre_sales",
             query=GENRE_SALES_SQL,
-            primary_key=("genre_id",),
+            key=ViewKey(("genre_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["genre_sales"],
         ),
         MaterializedView(
             name="playlist_tracks",
             query=PLAYLIST_TRACKS_SQL,
-            primary_key=("playlist_id", "track_id"),
+            key=ViewKey(("playlist_id", "track_id")),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["playlist_tracks"],
         ),
         MaterializedView(
             name="customer_support",
             query=CUSTOMER_SUPPORT_SQL,
-            primary_key=("customer_id",),
+            key=ViewKey(("customer_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["customer_support"],
         ),
         MaterializedView(
             name="sales_statistics",
             query=SALES_STATISTICS_SQL,
-            primary_key=("metric_id",),
+            key=ViewKey(("metric_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["sales_statistics"],
         ),
         MaterializedView(
             name="employee_directory",
             query=EMPLOYEE_DIRECTORY_SQL,
-            primary_key=("employee_id",),
+            key=ViewKey(("employee_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["employee_directory"],
         ),
         MaterializedView(
             name="source_cardinality",
             query=SOURCE_CARDINALITY_SQL,
-            primary_key=("source_id",),
+            key=ViewKey(("source_id",)),
+            output_schema=CHINOOK_OUTPUT_SCHEMAS["source_cardinality"],
         ),
     )
     if include_upgrade_view:
@@ -968,7 +1237,8 @@ def _pipeline(
             MaterializedView(
                 name="album_track_summary",
                 query=ALBUM_TRACK_SUMMARY_SQL,
-                primary_key=("album_id",),
+                key=ViewKey(("album_id",)),
+                output_schema=CHINOOK_OUTPUT_SCHEMAS["album_track_summary"],
             ),
         )
     return NativePostgresPipeline(
@@ -1392,6 +1662,12 @@ async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
 
     engine = create_engine(live_config.postgres_url, pool_pre_ping=True)
     async_engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    execution_pool = AsyncExecutionPool(
+        max_mutation_concurrency=4,
+        max_observation_concurrency=4,
+    )
+    prepared = None
+    generation_two = None
     owns_pipeline_name = False
     try:
         _require_pipeline_name_unused(backend)
@@ -1427,6 +1703,7 @@ async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             sdk_version=SDK_VERSION,
             alpha_accepted=True,
             postgres_connection_resolver=resolve_source,
+            execution_pool=execution_pool,
         )
         assert async_plan.report.ready is True
         assert len(async_plan.report.sources) == 11
@@ -1445,6 +1722,10 @@ async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             readable_ledger=AsyncPostgresDeploymentLedgerReader(async_engine),
             cursor_signing_key=E2E_CURSOR_SIGNING_KEY,
             deployment_identity_key=E2E_DEPLOYMENT_IDENTITY_KEY,
+            execution_pool=execution_pool,
+            streaming_worker_ownership=StreamingWorkerOwnership.dedicated_process(
+                "chinook-e2e-stream-worker"
+            ),
         )
         assert prepared.report.ready is True
         assert len(prepared.report.sources) == 11
@@ -1630,6 +1911,7 @@ async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             create_router(
                 prepared.service,
                 async_inspection_provider=prepared.inspect,
+                allow_unauthenticated=True,
             )
         )
         async with httpx.AsyncClient(
@@ -1742,6 +2024,10 @@ async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             readable_ledger=AsyncPostgresDeploymentLedgerReader(async_engine),
             cursor_signing_key=E2E_CURSOR_SIGNING_KEY,
             deployment_identity_key=E2E_DEPLOYMENT_IDENTITY_KEY,
+            execution_pool=execution_pool,
+            streaming_worker_ownership=StreamingWorkerOwnership.dedicated_process(
+                "chinook-e2e-stream-worker"
+            ),
         )
         transition_token = await generation_two.reset_for_resnapshot(
             prior=prepared,
@@ -1791,6 +2077,7 @@ async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
             create_router(
                 generation_two.service,
                 async_inspection_provider=generation_two.inspect,
+                allow_unauthenticated=True,
             )
         )
         async with httpx.AsyncClient(
@@ -1839,10 +2126,19 @@ async def test_chinook_postgres_cdc_reaches_quiescent_batch_equality(
         assert ownership_count == 0
     finally:
         try:
-            if owns_pipeline_name:
-                _delete_pipeline(backend)
+            if generation_two is not None:
+                await generation_two.aclose()
+            if prepared is not None:
+                await prepared.aclose()
         finally:
             try:
-                await async_engine.dispose()
+                await execution_pool.aclose()
             finally:
-                engine.dispose()
+                try:
+                    if owns_pipeline_name:
+                        _delete_pipeline(backend)
+                finally:
+                    try:
+                        await async_engine.dispose()
+                    finally:
+                        engine.dispose()

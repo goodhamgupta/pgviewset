@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -25,7 +26,11 @@ from pgviewkit.controller import (
     ControllerCompatibilityError,
     ControllerDriftError,
     DeploymentAdmission,
+    DeploymentCheckpoint,
     DeploymentManifest,
+    DeploymentOperationKind,
+    DeploymentPhase,
+    DeploymentTransition,
     PostgresDeploymentLedger,
     PostgresPreflightEvidence,
 )
@@ -69,6 +74,13 @@ from pgviewkit.postgres import (
     postgres_cdc_pipeline_id,
     validate_logical_replication,
 )
+from pgviewkit.schema import (
+    FelderaField,
+    FelderaSqlType,
+    FelderaType,
+    OutputSchema,
+    ViewKey,
+)
 from pgviewkit.sqlalchemy import SQLAlchemyTableRegistration, register_table
 
 _SECRET = "never-serialize-this-password"
@@ -89,6 +101,26 @@ _IDENTITY = RuntimeIdentity(
     platform="linux/arm64",
     image_digest=f"sha256:{'a' * 64}",
 )
+_ORDER_TOTALS_OUTPUT_SCHEMA = OutputSchema(
+    columns=(
+        FelderaField(
+            name="id",
+            data_type=FelderaType.scalar(FelderaSqlType.BIGINT, nullable=False),
+        ),
+        FelderaField(
+            name="amount",
+            data_type=FelderaType.scalar(FelderaSqlType.INTEGER, nullable=False),
+        ),
+    )
+)
+_ID_OUTPUT_SCHEMA = OutputSchema(
+    columns=(
+        FelderaField(
+            name="id",
+            data_type=FelderaType.scalar(FelderaSqlType.INTEGER, nullable=False),
+        ),
+    )
+)
 
 
 def _healthy_preflight_row(**overrides: object) -> dict[str, object]:
@@ -101,7 +133,45 @@ def _healthy_preflight_row(**overrides: object) -> dict[str, object]:
         "timeline_id": 1,
         "database_oid": 16_384,
         "source_table_oid": 16_385,
+        "source_relfilenode": 24_576,
+        "source_reltablespace": 0,
+        "source_relpersistence": "p",
         "publication_oid": 16_386,
+        "publication_membership_oid": 16_387,
+        "truncate_guard_source_owner_oid": 10_001,
+        "truncate_guard_trigger_oid": 16_388,
+        "truncate_guard_trigger_relid": 16_385,
+        "truncate_guard_trigger_name": "pgviewkit_no_truncate_86a1f739f809",
+        "truncate_guard_trigger_function_oid": 16_389,
+        "truncate_guard_trigger_type": 34,
+        "truncate_guard_trigger_enabled": "A",
+        "truncate_guard_trigger_is_internal": False,
+        "truncate_guard_trigger_argument_count": 0,
+        "truncate_guard_trigger_qualifier": None,
+        "truncate_guard_trigger_definition": "CREATE TRIGGER exact_guard",
+        "truncate_guard_trigger_exact_shape": True,
+        "truncate_guard_trigger_function_dependency_count": 1,
+        "truncate_guard_function_oid": 16_389,
+        "truncate_guard_function_namespace_oid": 2_200,
+        "truncate_guard_function_owner_oid": 10_001,
+        "truncate_guard_function_namespace": "public",
+        "truncate_guard_function_name": "pgviewkit_forbid_truncate_86a1f739f809",
+        "truncate_guard_function_identity_arguments": "",
+        "truncate_guard_function_result_type": "trigger",
+        "truncate_guard_function_language": "plpgsql",
+        "truncate_guard_function_security_definer": False,
+        "truncate_guard_function_config": ["search_path=pg_catalog"],
+        "truncate_guard_function_body": (
+            "BEGIN\n"
+            "    RAISE EXCEPTION 'TRUNCATE is forbidden for a pgviewkit CDC source'\n"
+            "        USING ERRCODE = 'object_not_in_prerequisite_state';\n"
+            "END"
+        ),
+        "truncate_guard_function_definition": "CREATE OR REPLACE FUNCTION exact_guard",
+        "truncate_guard_function_exact_shape": True,
+        "truncate_guard_function_dependent_trigger_count": 1,
+        "truncate_guard_function_same_name_count": 1,
+        "truncate_guard_function_extension_dependency_count": 0,
         "server_version_num": 170005,
         "wal_level": "logical",
         "max_replication_slots": 10,
@@ -127,8 +197,16 @@ def _healthy_preflight_row(**overrides: object) -> dict[str, object]:
         "publishes_insert": True,
         "publishes_update": True,
         "publishes_delete": True,
+        "publishes_truncate": False,
     }
     row.update(overrides)
+    if "source_table_oid" in overrides and "truncate_guard_trigger_relid" not in overrides:
+        row["truncate_guard_trigger_relid"] = overrides["source_table_oid"]
+    if (
+        "truncate_guard_function_oid" in overrides
+        and "truncate_guard_trigger_function_oid" not in overrides
+    ):
+        row["truncate_guard_trigger_function_oid"] = overrides["truncate_guard_function_oid"]
     return row
 
 
@@ -206,6 +284,102 @@ class _WriteLedger:
     backend_identities: dict[str, BackendPipelineIdentity] = field(default_factory=dict)
     admissions: list[tuple[str, int, str]] = field(default_factory=list)
     verifications: list[tuple[str, int, str]] = field(default_factory=list)
+    transitions: dict[str, DeploymentTransition] = field(default_factory=dict)
+
+    def inspect_transition(self, pipeline_name: str) -> DeploymentTransition | None:
+        assert self.lock.active
+        return self.transitions.get(pipeline_name)
+
+    def begin_transition(
+        self,
+        pipeline_name: str,
+        phase: DeploymentPhase,
+        target_generation: int,
+        target_manifest_hash: str,
+        *,
+        source_generation: int | None = None,
+        source_manifest_hash: str | None = None,
+        source_postgres_pipeline_ids: tuple[int, ...] = (),
+        target_postgres_pipeline_ids: tuple[int, ...] = (),
+        operation_kind: DeploymentOperationKind | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
+    ) -> DeploymentTransition:
+        assert self.lock.active
+        operation_id = resume_operation_id or str(uuid4())
+        prior = self.transitions.get(pipeline_name)
+        owner_epoch = 1 if prior is None else (prior.owner_epoch or 0) + 1
+        if expected_owner_epoch is not None:
+            assert prior is not None
+            assert prior.operation_id == operation_id
+            assert prior.owner_epoch == expected_owner_epoch
+            assert prior.state_epoch == expected_state_epoch
+        transition = DeploymentTransition(
+            operation_kind=operation_kind,
+            phase=phase,
+            checkpoint=DeploymentCheckpoint.INTENT_RECORDED,
+            operation_id=operation_id,
+            owner_epoch=owner_epoch,
+            state_epoch=1 if prior is None else (prior.state_epoch or 0) + 1,
+            source_generation=source_generation,
+            source_manifest_hash=source_manifest_hash,
+            source_postgres_pipeline_ids=tuple(sorted(source_postgres_pipeline_ids)),
+            target_generation=target_generation,
+            target_manifest_hash=target_manifest_hash,
+            target_postgres_pipeline_ids=tuple(sorted(target_postgres_pipeline_ids)),
+            source_backend_identity=self.backend_identities.get(pipeline_name),
+        )
+        self.transitions[pipeline_name] = transition
+        return transition
+
+    def advance_transition(
+        self,
+        pipeline_name: str,
+        operation_id: str,
+        checkpoint: DeploymentCheckpoint,
+        *,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+        phase: DeploymentPhase | None = None,
+    ) -> DeploymentTransition:
+        assert self.lock.active
+        prior = self.transitions[pipeline_name]
+        assert prior.operation_id == operation_id
+        assert prior.owner_epoch == expected_owner_epoch
+        assert prior.state_epoch == expected_state_epoch
+        transition = DeploymentTransition(
+            operation_kind=prior.operation_kind,
+            phase=prior.phase if phase is None else phase,
+            checkpoint=checkpoint,
+            operation_id=prior.operation_id,
+            owner_epoch=prior.owner_epoch,
+            state_epoch=(prior.state_epoch or 0) + 1,
+            source_generation=prior.source_generation,
+            source_manifest_hash=prior.source_manifest_hash,
+            source_postgres_pipeline_ids=prior.source_postgres_pipeline_ids,
+            target_generation=prior.target_generation,
+            target_manifest_hash=prior.target_manifest_hash,
+            target_postgres_pipeline_ids=prior.target_postgres_pipeline_ids,
+            source_backend_identity=prior.source_backend_identity,
+            target_backend_identity=prior.target_backend_identity,
+        )
+        self.transitions[pipeline_name] = transition
+        return transition
+
+    def poison_transition(
+        self,
+        pipeline_name: str,
+        operation_id: str,
+        *,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+    ) -> None:
+        assert self.lock.active
+        prior = self.transitions[pipeline_name]
+        assert prior.operation_id == operation_id
+        assert prior.owner_epoch == expected_owner_epoch
+        assert prior.state_epoch == expected_state_epoch
 
     @contextmanager
     def admit(
@@ -225,6 +399,10 @@ class _WriteLedger:
             current_manifest_hash=None if previous is None else previous[1],
             current_postgres_pipeline_ids=() if previous is None else previous[2],
             current_backend_identity=self.backend_identities.get(pipeline_name),
+            operation_id=self.transitions[pipeline_name].operation_id,
+            operation_kind=self.transitions[pipeline_name].operation_kind,
+            owner_epoch=self.transitions[pipeline_name].owner_epoch,
+            state_epoch=self.transitions[pipeline_name].state_epoch,
         )
         yield admission
         if admission.apply_required:
@@ -540,7 +718,8 @@ def _pipeline(
             MaterializedView(
                 name="order_totals",
                 query="SELECT id, amount FROM orders_input",
-                primary_key=("id",),
+                key=ViewKey(("id",)),
+                output_schema=_ORDER_TOTALS_OUTPUT_SCHEMA,
             ),
         ),
         description="Native PostgreSQL order totals",
@@ -566,7 +745,8 @@ def _manifest(
                 MaterializedView(
                     name="order_totals",
                     query="SELECT id, amount FROM orders_input",
-                    primary_key=("id",),
+                    key=ViewKey(("id",)),
+                    output_schema=_ORDER_TOTALS_OUTPUT_SCHEMA,
                 ),
             ),
             description="Native PostgreSQL order totals",
@@ -880,7 +1060,10 @@ def test_prepare_wires_the_exact_primitive_manifest_without_mutation(
     assert prepared._manifest == expected
     assert not hasattr(prepared.report, "program_hash")
     assert prepared.service is not None
-    assert prepared.controller is not None
+    assert not hasattr(prepared, "controller")
+    assert prepared.service._deployment_executor is None
+    assert prepared.service._async_deployment_executor is None
+    assert prepared.service._deployment_verifier is not None
     assert lock.acquisitions == []
     assert ledger.admissions == []
     assert readable.reads == []
@@ -1049,7 +1232,7 @@ def test_prepared_fastapi_fails_closed_on_backend_drift_and_missing_deployment(
     )
     prepared.apply()
     app = FastAPI()
-    app.include_router(create_router(prepared.service))
+    app.include_router(create_router(prepared.service, allow_unauthenticated=True))
     client = TestClient(app)
 
     backend.deployed_hash = "f" * 64
@@ -1455,6 +1638,8 @@ def test_inspection_fail_closed_blocker_matrix(
         ("database_oid", 26_384),
         ("source_table_oid", 26_385),
         ("publication_oid", 26_386),
+        ("truncate_guard_trigger_oid", 26_388),
+        ("truncate_guard_function_oid", 26_389),
     ],
 )
 def test_inspection_reports_preflight_drift_for_changed_physical_postgres_identity(
@@ -1751,6 +1936,48 @@ def test_prepared_lifecycle_facade_delegates_and_observes_normalized_results(
     )
 
 
+def test_prepared_facade_exposes_read_only_transition_recovery_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pipeline_module, "reflect_table", _ReflectionSpy(_registration()))
+    backend = _Backend(status_error=_not_found())
+    lock = _Lock()
+    ledger = _WriteLedger(lock)
+    prepared = _pipeline().prepare(
+        backend,  # type: ignore[arg-type]
+        lock,
+        ledger,
+        generation=1,
+        runtime_identity=_IDENTITY,
+        sdk_version="0.324.0",
+        alpha_accepted=True,
+        postgres_connection_resolver=_Resolver(),
+        readable_ledger=_ReadableLedger(_ledger_absent()),
+        cursor_signing_key=_CURSOR_SIGNING_KEY,
+        deployment_identity_key=_DEPLOYMENT_IDENTITY_KEY,
+    )
+    authority = DeploymentTransition(
+        operation_kind=DeploymentOperationKind.APPLY,
+        phase=DeploymentPhase.APPLYING,
+        checkpoint=DeploymentCheckpoint.INTENT_RECORDED,
+        operation_id="00000000-0000-0000-0000-000000000001",
+        owner_epoch=4,
+        state_epoch=7,
+        source_generation=None,
+        source_manifest_hash=None,
+        source_postgres_pipeline_ids=(),
+        target_generation=1,
+        target_manifest_hash="a" * 64,
+        target_postgres_pipeline_ids=(),
+        source_backend_identity=None,
+    )
+    ledger.transitions["orders_pipeline"] = authority
+
+    assert prepared.inspect_transition() == authority
+    assert ledger.transitions["orders_pipeline"] == authority
+    assert lock.shared_acquisitions == ["orders_pipeline"]
+
+
 def test_observer_failure_never_changes_plan_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1845,7 +2072,7 @@ def test_source_binding_requires_explicit_unique_native_source_names() -> None:
     assert reflected.connector_name == "orders_postgres_cdc"
     assert _SECRET not in repr(reflected)
 
-    with pytest.raises(ValueError, match="views require primary keys"):
+    with pytest.raises(ValueError, match="require an OutputSchema and ViewKey"):
         NativePostgresPipeline(
             name="unkeyed_pipeline",
             sources=(reflected,),
@@ -1864,7 +2091,8 @@ def test_source_binding_requires_explicit_unique_native_source_names() -> None:
                 MaterializedView(
                     name="output",
                     query="SELECT 1 AS id",
-                    primary_key=("id",),
+                    key=ViewKey(("id",)),
+                    output_schema=_ID_OUTPUT_SCHEMA,
                 ),
             ),
         )
@@ -1881,7 +2109,8 @@ def test_source_binding_requires_explicit_unique_native_source_names() -> None:
                 MaterializedView(
                     name="output",
                     query="SELECT 1 AS id",
-                    primary_key=("id",),
+                    key=ViewKey(("id",)),
+                    output_schema=_ID_OUTPUT_SCHEMA,
                 ),
             ),
         )
@@ -1909,3 +2138,41 @@ def test_source_binding_requires_explicit_unique_native_source_names() -> None:
             source_name="",
             connector_name="orders_cdc",
         )
+
+
+def test_native_pipeline_requires_a_complete_compiler_authenticated_view_contract() -> None:
+    source = NativePostgresSourceBinding.reflected(_CONFIG)
+    incomplete = (
+        MaterializedView(
+            name="key_only",
+            query="SELECT 1 AS id",
+            key=ViewKey(("id",)),
+        ),
+        MaterializedView(
+            name="schema_only",
+            query="SELECT 1 AS id",
+            output_schema=_ID_OUTPUT_SCHEMA,
+        ),
+    )
+
+    with pytest.raises(ValueError, match=r"OutputSchema and ViewKey.*key_only, schema_only"):
+        NativePostgresPipeline(
+            name="incomplete_contracts",
+            sources=(source,),
+            views=incomplete,
+        )
+
+    accepted = NativePostgresPipeline(
+        name="complete_contract",
+        sources=(source,),
+        views=(
+            MaterializedView(
+                name="output",
+                query="SELECT 1 AS id",
+                key=ViewKey(("id",)),
+                output_schema=_ID_OUTPUT_SCHEMA,
+            ),
+        ),
+    )
+    assert accepted.views[0].key == ViewKey(("id",))
+    assert accepted.views[0].output_schema == _ID_OUTPUT_SCHEMA
