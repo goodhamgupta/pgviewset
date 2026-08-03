@@ -497,9 +497,10 @@ def test_safe_evidence_outputs_reject_symlinks(
         )
 
 
-def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence() -> None:
+def test_diagnostic_workflow_keeps_identity_public_and_uploads_complete_evidence() -> None:
     workflow = (REPOSITORY_ROOT / ".github/workflows/verified-positive.yml").read_text()
 
+    assert workflow.startswith("name: Diagnostic Feldera CDC overlay (non-release)\n")
     assert "permissions:\n  contents: read" in workflow
     assert "actions: read" in workflow
     assert "packages: read" in workflow

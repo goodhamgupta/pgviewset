@@ -933,7 +933,9 @@ def runtime_expectation() -> RuntimeExpectation:
 def backend(
     feldera_url: str,
     runtime_expectation: RuntimeExpectation,
+    diagnostic_overlay_qualification: None,
 ) -> FelderaBackend:
+    del diagnostic_overlay_qualification
     return FelderaBackend(
         feldera_url,
         timeout=300,

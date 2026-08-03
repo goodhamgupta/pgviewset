@@ -1,4 +1,4 @@
-name: Verified positive CDC gate
+name: Diagnostic Feldera CDC overlay (non-release)
 
 on:
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
           printf 'image=%s\n' "${OVERLAY_IMAGE}" >> "${GITHUB_OUTPUT}"
 
   verified_positive_shard:
-    name: Verify ${{ matrix.shard }}
+    name: Diagnose ${{ matrix.shard }}
     needs: resolve-overlay
     # The locked overlay and stock identity are Linux/ARM64. Native execution
     # avoids silently testing a different platform under emulation.
@@ -101,7 +101,7 @@ jobs:
       - name: Start Podman API service
         run: bash scripts/ci_podman_service.sh start
 
-      - name: Run verified positive CDC gate
+      - name: Run immutable overlay diagnostic
         env:
           PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}
           PGVIEWKIT_ENABLE_TEST_OVERLAY: "1"
@@ -142,7 +142,7 @@ jobs:
         run: bash scripts/ci_podman_service.sh stop
 
   verified-positive:
-    name: Assemble complete verified evidence
+    name: Assemble complete diagnostic evidence
     needs:
       - resolve-overlay
       - verified_positive_shard
@@ -182,7 +182,7 @@ jobs:
         shell: bash
         run: test "${SHARD_RESULT}" = "success"
 
-      - name: Upload complete verified evidence
+      - name: Upload complete diagnostic evidence
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

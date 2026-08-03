@@ -1,4 +1,4 @@
-"""Exact pytest target manifest for the verified-positive overlay gate.
+"""Exact pytest target manifest for the diagnostic Feldera overlay evidence set.
 
 This module is intentionally pure standard library so the shell runner, the
 evidence verifier, and focused contract tests can share one fail-closed source
@@ -45,9 +45,11 @@ EXPECTED_NODE_IDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-STOCK_NEGATIVE_NODE_IDS = (
+STOCK_PROFILE_NODE_IDS = (
     "tests/e2e/test_chinook_cdc.py::"
     "test_stock_runtime_rejects_native_postgres_cdc_without_pipeline_mutation",
+    "tests/e2e/test_dbsp_tutorial.py::"
+    "test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows",
 )
 
 

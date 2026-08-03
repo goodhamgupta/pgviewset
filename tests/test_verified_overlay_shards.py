@@ -41,6 +41,12 @@ def test_recursive_parameter_targets_have_stable_explicit_ids() -> None:
     assert manifest.targets_for_shard("dbsp-t11") == (
         "tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorials_10_and_11_recursive_path_deltas[t11]",
     )
+    assert manifest.STOCK_PROFILE_NODE_IDS == (
+        "tests/e2e/test_chinook_cdc.py::"
+        "test_stock_runtime_rejects_native_postgres_cdc_without_pipeline_mutation",
+        "tests/e2e/test_dbsp_tutorial.py::"
+        "test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows",
+    )
 
 
 def test_junit_identities_are_derived_from_exact_pytest_nodes() -> None:
@@ -71,7 +77,7 @@ def test_cli_emits_one_exact_node_per_line_and_rejects_unknowns(
     assert "invalid choice: 'dbsp-tutorial'" in capsys.readouterr().err
 
 
-def test_every_collected_e2e_case_is_explicitly_gated() -> None:
+def test_every_collected_e2e_case_is_explicitly_allocated() -> None:
     result = subprocess.run(
         [
             "uv",
@@ -88,7 +94,7 @@ def test_every_collected_e2e_case_is_explicitly_gated() -> None:
         text=True,
     )
     collected = tuple(line for line in result.stdout.splitlines() if "::" in line)
-    expected = (*manifest.STOCK_NEGATIVE_NODE_IDS, *manifest.ALL_EXPECTED_NODE_IDS)
+    expected = (*manifest.STOCK_PROFILE_NODE_IDS, *manifest.ALL_EXPECTED_NODE_IDS)
 
     assert len(collected) == len(set(collected))
     assert set(collected) == set(expected)

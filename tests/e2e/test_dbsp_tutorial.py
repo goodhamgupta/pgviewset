@@ -62,6 +62,7 @@ from pgviewkit import (
     PipelineState,
     PostgresCDCConfig,
     RuntimeIdentity,
+    SourceTable,
     StreamingWorkerOwnership,
     SubscriptionBatch,
     SubscriptionMessageKind,
@@ -101,6 +102,14 @@ _PIPELINE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 _CURSOR_KEY = b"pgviewkit-dbsp-tutorial-e2e-cursor-key-v1"
 _DEPLOYMENT_KEY = b"pgviewkit-dbsp-tutorial-e2e-deploy-key-v1"
 _TUTORIAL_09_PHASE_TIMEOUT_SECONDS = 300.0
+_EXPERIMENTAL_CONVERGENCE_TIMEOUT_SECONDS = 120.0
+_EXPERIMENTAL_POLL_INTERVAL_SECONDS = 0.25
+_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS = 10.0
+_STOCK_FELDERA_IMAGE_DIGEST = (
+    "sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48"
+)
+_STOCK_FELDERA_BUILD_ID = "feldera-official-0.324.0-arm64"
+_STOCK_FELDERA_PLATFORM = "linux/arm64"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +122,7 @@ class LiveConfig:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeExpectation:
+    profile: str
     version: str
     revision: str
     image_digest: str
@@ -153,7 +163,7 @@ class SafeSources:
 
 
 class TutorialE2EBackend(FelderaBackend):
-    """Expose a test-only listener-created handshake without bypassing the facade."""
+    """Expose test-only diagnostic hooks without changing the shipped backend."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -192,8 +202,13 @@ class TutorialE2EBackend(FelderaBackend):
 
 
 def _required_environment() -> tuple[LiveConfig, RuntimeExpectation]:
-    if os.environ.get(PROFILE_ENV, "stock-negative") != "verified-positive":
+    profile = os.environ.get(PROFILE_ENV, "stock-negative")
+    if profile == "stock-negative":
         pytest.skip("DBSP tutorial E2E requires the verified-positive overlay profile")
+    if profile != "verified-positive":
+        pytest.fail(
+            f"{PROFILE_ENV} must be 'stock-negative' or 'verified-positive', got {profile!r}"
+        )
 
     names = (
         POSTGRES_URL_ENV,
@@ -232,6 +247,7 @@ def _required_environment() -> tuple[LiveConfig, RuntimeExpectation]:
             database_sentinel=sentinel,
         ),
         RuntimeExpectation(
+            profile=profile,
             version=os.environ[EXPECTED_VERSION_ENV],
             revision=os.environ[EXPECTED_REVISION_ENV],
             image_digest=os.environ[EXPECTED_IMAGE_DIGEST_ENV],
@@ -252,12 +268,33 @@ def runtime_expectation() -> RuntimeExpectation:
 
 
 @pytest.fixture(scope="module")
-def backend(runtime_expectation: RuntimeExpectation) -> TutorialE2EBackend:
+def backend(
+    runtime_expectation: RuntimeExpectation,
+    diagnostic_overlay_qualification: None,
+) -> TutorialE2EBackend:
+    del diagnostic_overlay_qualification
     return TutorialE2EBackend(
         os.environ[FELDERA_URL_ENV],
         timeout=300,
         connection_timeout=10,
         compilation_timeout=900,
+        image_digest=runtime_expectation.image_digest,
+        build_id=runtime_expectation.build_id,
+        platform=runtime_expectation.platform,
+    )
+
+
+@pytest.fixture(scope="module")
+def recursive_observation_backend(
+    runtime_expectation: RuntimeExpectation,
+) -> FelderaBackend:
+    """Use short transport reads so a recursive convergence poll cannot hang cleanup."""
+
+    return FelderaBackend(
+        os.environ[FELDERA_URL_ENV],
+        timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
+        connection_timeout=5,
+        compilation_timeout=30,
         image_digest=runtime_expectation.image_digest,
         build_id=runtime_expectation.build_id,
         platform=runtime_expectation.platform,
@@ -1095,24 +1132,46 @@ async def _experimental_snapshot(
     deployment_identity: str,
     view_name: str,
     keys: Sequence[str],
+    *,
+    deadline: float,
 ) -> list[dict[str, Any]]:
-    before = await runner.run(
+    async def observe(
+        function: Any,
+        *args: Any,
+        operation: str,
+        **kwargs: Any,
+    ) -> Any:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("recursive snapshot deadline expired before SDK dispatch")
+        return await runner.run_observation(
+            function,
+            *args,
+            timeout_s=remaining,
+            operation=operation,
+            **kwargs,
+        )
+
+    before = await observe(
         backend.deployed_program_observation,
         program.name,
         program,
+        operation=f"observe {view_name} deployment before query",
         deployment_identity=deployment_identity,
     )
     assert before is not None
     ordering = ", ".join(f'"{key}"' for key in keys)
-    result = await runner.run(
+    result = await observe(
         backend.query,
         program.name,
         f'SELECT * FROM "{view_name}" ORDER BY {ordering} LIMIT 10001',
+        operation=f"query {view_name}",
     )
-    after = await runner.run(
+    after = await observe(
         backend.deployed_program_observation,
         program.name,
         program,
+        operation=f"observe {view_name} deployment after query",
         deployment_identity=deployment_identity,
     )
     assert after == before
@@ -1127,35 +1186,76 @@ async def _await_experimental_rows(
     view_name: str,
     keys: Sequence[str],
     expected: set[tuple[Any, ...]],
+    *,
+    timeout_s: float = _EXPERIMENTAL_CONVERGENCE_TIMEOUT_SECONDS,
+    poll_interval_s: float = _EXPERIMENTAL_POLL_INTERVAL_SECONDS,
 ) -> None:
+    if timeout_s <= 0:
+        raise ValueError("timeout_s must be positive")
+    if poll_interval_s < 0:
+        raise ValueError("poll_interval_s must not be negative")
     expected_rows = _normalize_rows(
         (dict(zip(keys, row, strict=True)) for row in expected),
         keys=keys,
     )
-    deadline = time.monotonic() + 120
+    started = time.monotonic()
+    deadline = started + timeout_s
     stable = 0
-    last_error: BaseException | None = None
+    attempts = 0
+    last: list[dict[str, Any]] = []
+    last_error: Exception | None = None
     while time.monotonic() < deadline:
+        attempts += 1
         try:
-            actual = await _experimental_snapshot(
+            last = await _experimental_snapshot(
                 runner,
                 backend,
                 program,
                 deployment_identity,
                 view_name,
                 keys,
+                deadline=deadline,
             )
-            stable = stable + 1 if actual == expected_rows else 0
+            stable = stable + 1 if last == expected_rows else 0
             last_error = None
             if stable >= 2:
                 return
-        except BaseException as error:
+        except Exception as error:
             last_error = error
             stable = 0
-        await anyio.sleep(0.25)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            await anyio.sleep(min(poll_interval_s, remaining))
+
+    def rows_sha256(rows: list[dict[str, Any]]) -> str:
+        payload = json.dumps(
+            rows,
+            default=str,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode()
+        return hashlib.sha256(payload).hexdigest()
+
+    diagnostics = {
+        "attempts": attempts,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "expected_count": len(expected_rows),
+        "expected_sample": expected_rows[:3],
+        "expected_sha256": rows_sha256(expected_rows),
+        "last_error_type": None if last_error is None else type(last_error).__name__,
+        "observed_count": len(last),
+        "observed_sample": last[:3],
+        "observed_sha256": rows_sha256(last),
+        "stable_observations": stable,
+    }
+    error = AssertionError(
+        f"{view_name} did not converge: "
+        f"{json.dumps(diagnostics, default=str, ensure_ascii=False, sort_keys=True)}"
+    )
     if last_error is not None:
-        raise AssertionError(f"{view_name} did not converge") from last_error
-    raise AssertionError(f"{view_name} did not converge to {len(expected_rows)} rows")
+        raise error from last_error
+    raise error
 
 
 async def _deploy_experimental(
@@ -1268,6 +1368,172 @@ _EDGE_COLUMNS = (
 )
 
 
+def _tutorial11_direct_input_spec(pipeline_name: str) -> PipelineSpec:
+    placeholder_cdc = PostgresCDCConfig(
+        uri="postgresql://unused:unused@invalid.invalid:5432/unused",
+        publication="unused_tutorial11_direct_input",
+        source_table="public.unused_tutorial11_direct_input",
+    )
+    cdc_spec = tutorial11.build_pipeline_spec(placeholder_cdc)
+    cdc_source = cdc_spec.sources[0]
+    direct_source = SourceTable(
+        name=cdc_source.name,
+        columns=cdc_source.columns,
+        primary_key=cdc_source.primary_key,
+        materialized=cdc_source.materialized,
+        description="Direct Feldera input for the stock tutorial 11 conformance case.",
+    )
+    return PipelineSpec(
+        name=pipeline_name,
+        sources=(direct_source,),
+        views=cdc_spec.views,
+        prelude_sql=cdc_spec.prelude_sql,
+        epilogue_sql=cdc_spec.epilogue_sql,
+        description=cdc_spec.description,
+        compilation_profile=cdc_spec.compilation_profile,
+        runtime_config=cdc_spec.runtime_config,
+        udf_rust=cdc_spec.udf_rust,
+        udf_toml=cdc_spec.udf_toml,
+    )
+
+
+def _push_tutorial11_direct_step(
+    backend: FelderaBackend,
+    pipeline_name: str,
+    step: Sequence[Sequence[int]],
+) -> None:
+    rows: list[dict[str, int]] = []
+    for from_node, to_node, edge_weight, z_weight in step:
+        if z_weight != 1:
+            raise AssertionError("the maintained direct-input case contains only insertions")
+        rows.append(
+            {
+                "from_node": from_node,
+                "to_node": to_node,
+                "edge_weight": edge_weight,
+            }
+        )
+    pipeline = backend._pipeline(pipeline_name)
+    pipeline.input_json("tutorial11_edges", rows, wait=True)
+
+
+async def _cleanup_direct_input_pipeline(
+    runner: BoundedSyncRunner,
+    backend: FelderaBackend,
+    program: Any | None,
+) -> None:
+    if program is None:
+        return
+    with anyio.CancelScope(shield=True):
+        status = await runner.run(backend.status, program.name)
+        if status.state not in {PipelineState.STOPPED, PipelineState.NOT_FOUND}:
+            await runner.run(
+                backend.shutdown,
+                program.name,
+                force=True,
+                wait=True,
+                timeout_s=180,
+            )
+        if (await runner.run(backend.status, program.name)).state is not PipelineState.NOT_FOUND:
+            await runner.run(
+                backend.delete,
+                program.name,
+                clear_storage=True,
+                missing_ok=False,
+            )
+
+
+@pytest.mark.e2e
+async def test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows() -> None:
+    """Keep the stock direct-input recursion observation reproducible in CI."""
+
+    profile = os.environ.get(PROFILE_ENV, "stock-negative")
+    if profile == "verified-positive":
+        pytest.skip("stock direct-input conformance belongs to the stock-negative profile")
+    if profile != "stock-negative":
+        pytest.fail(
+            f"{PROFILE_ENV} must be 'stock-negative' or 'verified-positive', got {profile!r}"
+        )
+
+    feldera_url = os.environ.get(FELDERA_URL_ENV, "http://127.0.0.1:58080")
+    backend = FelderaBackend(
+        feldera_url,
+        timeout=300,
+        connection_timeout=10,
+        compilation_timeout=900,
+        image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
+        build_id=_STOCK_FELDERA_BUILD_ID,
+        platform=_STOCK_FELDERA_PLATFORM,
+    )
+    observation_backend = FelderaBackend(
+        feldera_url,
+        timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
+        connection_timeout=5,
+        compilation_timeout=30,
+        image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
+        build_id=_STOCK_FELDERA_BUILD_ID,
+        platform=_STOCK_FELDERA_PLATFORM,
+    )
+    runner = BoundedSyncRunner(1)
+    pipeline_name = f"pgviewkit_dbsp_t11_direct_{os.getpid()}_{time.time_ns()}"
+    program = None
+    try:
+        spec = _tutorial11_direct_input_spec(pipeline_name)
+        program = compile_pipeline(spec)
+        assert (await runner.run(backend.status, program.name)).state is PipelineState.NOT_FOUND
+        deployment_identity = hashlib.sha256(
+            f"stock-direct-input\0{program.name}\0{program.program_hash}".encode()
+        ).hexdigest()
+
+        with anyio.fail_after(1_200):
+            await runner.run(
+                backend.deploy,
+                program,
+                deployment_identity=deployment_identity,
+                replace=False,
+                wait=True,
+            )
+            started = await runner.run(
+                backend.start,
+                program.name,
+                wait=True,
+                timeout_s=180,
+            )
+            assert started.state is PipelineState.RUNNING
+
+            expected: set[tuple[Any, ...]] = set()
+            expected_counts = (10, 25)
+            keys = ("start_node", "end_node", "cumulative_weight", "hop_count")
+            for step, delta, expected_count in zip(
+                tutorial11.EDGE_STEPS,
+                tutorial11.EXPECTED_PATH_DELTAS,
+                expected_counts,
+                strict=True,
+            ):
+                await runner.run(
+                    _push_tutorial11_direct_step,
+                    backend,
+                    program.name,
+                    step,
+                )
+                _apply_expected_delta(expected, delta)
+                assert len(expected) == expected_count
+                await _await_experimental_rows(
+                    runner,
+                    observation_backend,
+                    program,
+                    deployment_identity,
+                    "tutorial11_shortest_paths",
+                    keys,
+                    expected,
+                )
+    finally:
+        try:
+            await _cleanup_direct_input_pipeline(runner, backend, program)
+        finally:
+            await runner.aclose(timeout_s=30)
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize(
     ("scenario", "module", "view_name"),
@@ -1283,6 +1549,7 @@ async def test_dbsp_tutorials_10_and_11_recursive_path_deltas(
     view_name: str,
     live_config: LiveConfig,
     backend: FelderaBackend,
+    recursive_observation_backend: FelderaBackend,
     runtime_expectation: RuntimeExpectation,
 ) -> None:
     resources = _resources(live_config, scenario)
@@ -1331,7 +1598,7 @@ async def test_dbsp_tutorials_10_and_11_recursive_path_deltas(
                 _apply_expected_delta(expected, delta)
                 await _await_experimental_rows(
                     runner,
-                    backend,
+                    recursive_observation_backend,
                     program,
                     deployment_identity,
                     view_name,
@@ -1377,6 +1644,7 @@ _T12_COLUMNS: dict[str, tuple[tuple[str, sa.types.TypeEngine[Any]], ...]] = {
 async def test_dbsp_tutorial_12_mutually_recursive_output_deltas(
     live_config: LiveConfig,
     backend: FelderaBackend,
+    recursive_observation_backend: FelderaBackend,
     runtime_expectation: RuntimeExpectation,
 ) -> None:
     resources = _resources(live_config, "t12")
@@ -1438,7 +1706,7 @@ async def test_dbsp_tutorial_12_mutually_recursive_output_deltas(
                 _apply_expected_delta(expected_calls, output_delta.call_graph)
                 await _await_experimental_rows(
                     runner,
-                    backend,
+                    recursive_observation_backend,
                     program,
                     deployment_identity,
                     "tutorial12_var_points_to",
@@ -1447,7 +1715,7 @@ async def test_dbsp_tutorial_12_mutually_recursive_output_deltas(
                 )
                 await _await_experimental_rows(
                     runner,
-                    backend,
+                    recursive_observation_backend,
                     program,
                     deployment_identity,
                     "tutorial12_call_graph",
