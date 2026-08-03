@@ -50,7 +50,43 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
         "timeline_id": 1,
         "database_oid": 16_384,
         "source_table_oid": 16_385,
+        "source_relfilenode": 24_576,
+        "source_reltablespace": 0,
+        "source_relpersistence": "p",
         "publication_oid": 16_386,
+        "publication_membership_oid": 16_387,
+        "truncate_guard_trigger_oid": 16_388,
+        "truncate_guard_trigger_relid": 16_385,
+        "truncate_guard_trigger_name": "pgviewkit_no_truncate_c297dbe584e2",
+        "truncate_guard_trigger_function_oid": 16_389,
+        "truncate_guard_trigger_type": 34,
+        "truncate_guard_trigger_enabled": "A",
+        "truncate_guard_trigger_is_internal": False,
+        "truncate_guard_trigger_argument_count": 0,
+        "truncate_guard_trigger_qualifier": None,
+        "truncate_guard_trigger_definition": "CREATE TRIGGER exact_guard",
+        "truncate_guard_trigger_exact_shape": True,
+        "truncate_guard_trigger_function_dependency_count": 1,
+        "truncate_guard_function_oid": 16_389,
+        "truncate_guard_function_namespace_oid": 2_200,
+        "truncate_guard_function_namespace": "public",
+        "truncate_guard_function_name": "pgviewkit_forbid_truncate_c297dbe584e2",
+        "truncate_guard_function_identity_arguments": "",
+        "truncate_guard_function_result_type": "trigger",
+        "truncate_guard_function_language": "plpgsql",
+        "truncate_guard_function_security_definer": False,
+        "truncate_guard_function_config": ["search_path=pg_catalog"],
+        "truncate_guard_function_body": (
+            "BEGIN\n"
+            "    RAISE EXCEPTION 'TRUNCATE is forbidden for a pgviewkit CDC source'\n"
+            "        USING ERRCODE = 'object_not_in_prerequisite_state';\n"
+            "END"
+        ),
+        "truncate_guard_function_definition": "CREATE OR REPLACE FUNCTION exact_guard",
+        "truncate_guard_function_exact_shape": True,
+        "truncate_guard_function_dependent_trigger_count": 1,
+        "truncate_guard_function_same_name_count": 1,
+        "truncate_guard_function_extension_dependency_count": 0,
         "server_version_num": 170005,
         "wal_level": "logical",
         "max_replication_slots": 10,
@@ -76,8 +112,16 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
         "publishes_insert": True,
         "publishes_update": True,
         "publishes_delete": True,
+        "publishes_truncate": False,
     }
     values.update(overrides)
+    if "source_table_oid" in overrides and "truncate_guard_trigger_relid" not in overrides:
+        values["truncate_guard_trigger_relid"] = overrides["source_table_oid"]
+    if (
+        "truncate_guard_function_oid" in overrides
+        and "truncate_guard_trigger_function_oid" not in overrides
+    ):
+        values["truncate_guard_trigger_function_oid"] = overrides["truncate_guard_function_oid"]
     return values
 
 
@@ -338,14 +382,39 @@ def test_preflight_runs_read_only_catalog_queries_and_returns_secret_free_report
     assert report.source_table == 'public."Invoice"'
     assert report.publication == "chinook_publication"
     assert report.observed_identity is not None
-    assert report.observed_identity.as_dict() == {
+    observed = report.observed_identity.as_dict()
+    membership_fingerprint = observed.pop("publication_membership_fingerprint")
+    guard_fingerprint = observed.pop("truncate_guard_fingerprint")
+    assert observed == {
         "system_identifier": 7_203_817_239_100_000_001,
         "timeline_id": 1,
         "database_oid": 16_384,
         "table_oid": 16_385,
+        "table_relfilenode": 24_576,
+        "table_reltablespace": 0,
+        "table_relpersistence": "p",
         "publication_oid": 16_386,
+        "publication_membership_oid": 16_387,
+        "publication_publishes_truncate": False,
+        "truncate_guard_trigger_oid": 16_388,
+        "truncate_guard_function_oid": 16_389,
     }
-    assert tuple(check.code for check in report.checks[-8:]) == (
+    assert membership_fingerprint == report.observed_identity.publication_membership_fingerprint
+    assert len(str(membership_fingerprint)) == 64
+    assert guard_fingerprint == report.observed_identity.truncate_guard_fingerprint
+    assert len(str(guard_fingerprint)) == 64
+    assert URI not in repr(report.observed_identity.as_dict())
+    rebound_report = validate_logical_replication(
+        _Connection(_healthy_row(publication_membership_oid=26_387)),
+        config,
+        raise_on_error=True,
+    )
+    assert rebound_report.observed_identity is not None
+    assert (
+        rebound_report.observed_identity.publication_membership_fingerprint
+        != membership_fingerprint
+    )
+    assert tuple(check.code for check in report.checks[-10:]) == (
         "publication_exists",
         "publication_has_table",
         "publication_no_row_filter",
@@ -354,6 +423,8 @@ def test_preflight_runs_read_only_catalog_queries_and_returns_secret_free_report
         "publication_insert",
         "publication_update",
         "publication_delete",
+        "publication_truncate_disabled",
+        "truncate_guard_exact",
     )
     assert len(connection.statements) == 2
     sql = "\n".join(connection.statements)
@@ -361,6 +432,17 @@ def test_preflight_runs_read_only_catalog_queries_and_returns_secret_free_report
     assert "pg_catalog.pg_control_system()" in sql
     assert "pg_catalog.pg_control_checkpoint()" in sql
     assert "pg_catalog.pg_publication_namespace" in sql
+    assert "c.relfilenode" in sql
+    assert "c.reltablespace" in sql
+    assert "c.relpersistence::text" in sql
+    assert "pr.oid AS membership_oid" in sql
+    assert "p.pubtruncate" in sql
+    assert "pg_catalog.pg_trigger" in sql
+    assert "pg_catalog.pg_proc" in sql
+    assert "pg_catalog.pg_get_functiondef" in sql
+    assert "pg_catalog.pg_get_triggerdef" in sql
+    assert "function.prosecdef" not in sql
+    assert "guard_proc.prosecdef" in sql
     assert "pg_catalog.pg_depend" in sql
     assert "state_store_ddl_ready" in sql
     assert "pg_has_role" in sql
@@ -427,7 +509,12 @@ def test_preflight_distinguishes_hard_failures_from_capacity_warnings() -> None:
         ),
         ({"database_oid": None}, "database_oid_identity"),
         ({"source_table_oid": None}, "source_table_oid_identity"),
+        ({"source_relfilenode": None}, "source_relfilenode_identity"),
+        ({"source_reltablespace": None}, "source_reltablespace_identity"),
+        ({"source_relpersistence": None}, "source_persistence_identity"),
         ({"publication_oid": None}, "publication_oid_identity"),
+        ({"publication_membership_oid": None}, "publication_membership_identity"),
+        ({"publishes_truncate": None}, "publication_truncate_disabled"),
     ],
 )
 def test_preflight_fails_closed_when_physical_identity_is_not_observable(
@@ -462,6 +549,7 @@ def test_preflight_fails_when_connector_state_store_cannot_be_created_or_migrate
     ("row_override", "expected_code"),
     [
         ({"source_is_table": False}, "source_is_table"),
+        ({"source_relpersistence": "u"}, "source_persistence_identity"),
         (
             {"publication_has_no_row_filter": False},
             "publication_no_row_filter",
@@ -509,6 +597,89 @@ def test_preflight_fails_for_wrong_session_identity_or_shared_publication() -> N
     }
 
 
+def test_preflight_rejects_publications_that_emit_ignored_truncates() -> None:
+    report = validate_logical_replication(
+        _Connection(_healthy_row(publishes_truncate=True)),
+        _config(),
+    )
+
+    assert report.ok is False
+    assert {check.code for check in report.errors} == {"publication_truncate_disabled"}
+    check = report.errors[0]
+    assert "ignored by the pinned adapter" in check.message
+    assert "insert, update, delete" in str(check.hint)
+    assert URI not in repr(check)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("truncate_guard_trigger_relid", 99_001),
+        ("truncate_guard_trigger_name", "renamed_guard"),
+        ("truncate_guard_trigger_function_oid", 99_002),
+        ("truncate_guard_trigger_type", 32),
+        ("truncate_guard_trigger_enabled", "D"),
+        ("truncate_guard_trigger_is_internal", True),
+        ("truncate_guard_trigger_argument_count", 1),
+        ("truncate_guard_trigger_qualifier", "true"),
+        ("truncate_guard_trigger_exact_shape", False),
+        ("truncate_guard_trigger_function_dependency_count", 2),
+        ("truncate_guard_function_namespace", "other"),
+        ("truncate_guard_function_name", "renamed_guard_function"),
+        ("truncate_guard_function_identity_arguments", "ignored integer"),
+        ("truncate_guard_function_result_type", "boolean"),
+        ("truncate_guard_function_language", "internal"),
+        ("truncate_guard_function_security_definer", True),
+        ("truncate_guard_function_config", ["search_path=public"]),
+        ("truncate_guard_function_body", "BEGIN RETURN NULL; END"),
+        ("truncate_guard_function_exact_shape", False),
+        ("truncate_guard_function_dependent_trigger_count", 2),
+        ("truncate_guard_function_same_name_count", 2),
+        ("truncate_guard_function_extension_dependency_count", 1),
+    ],
+)
+def test_preflight_rejects_every_truncate_guard_shape_or_dependency_change(
+    field: str,
+    value: object,
+) -> None:
+    baseline = validate_logical_replication(
+        _Connection(_healthy_row()),
+        _config(),
+        raise_on_error=True,
+    )
+    changed = validate_logical_replication(
+        _Connection(_healthy_row(**{field: value})),
+        _config(),
+    )
+
+    assert baseline.observed_identity is not None
+    assert changed.observed_identity is not None
+    assert {check.code for check in changed.errors} == {"truncate_guard_exact"}
+    assert (
+        changed.observed_identity.truncate_guard_fingerprint
+        != baseline.observed_identity.truncate_guard_fingerprint
+    )
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "truncate_guard_trigger_oid",
+        "truncate_guard_trigger_definition",
+        "truncate_guard_function_oid",
+        "truncate_guard_function_definition",
+    ],
+)
+def test_preflight_fails_closed_when_guard_evidence_is_missing(missing_field: str) -> None:
+    report = validate_logical_replication(
+        _Connection(_healthy_row(**{missing_field: None})),
+        _config(),
+    )
+
+    assert report.observed_identity is None
+    assert {check.code for check in report.errors} == {"truncate_guard_exact"}
+
+
 def test_preflight_redacts_driver_failures_and_can_raise_automatically() -> None:
     connection = _Connection(error=RuntimeError(f"could not connect with {URI}"))
     with pytest.raises(ReplicationValidationError, match="details redacted") as raised:
@@ -547,18 +718,29 @@ async def test_async_preflight_has_the_same_contract() -> None:
     assert all(URI not in statement for statement in connection.statements)
     assert "c.relreplident::text AS relreplident" in connection.statements[1]
 
+    changed = await validate_logical_replication_async(
+        _AsyncConnection(_healthy_row(truncate_guard_function_security_definer=True)),
+        _config(),
+    )
+    assert changed.ok is False
+    assert {check.code for check in changed.errors} == {"truncate_guard_exact"}
+
 
 def test_setup_generation_is_reviewable_idempotent_sql_and_never_contains_credentials() -> None:
     plan = generate_postgres_setup(_config())
 
     assert plan.publication == "chinook_publication"
     assert plan.source_table == 'public."Invoice"'
-    assert len(plan.statements) == 3
+    assert len(plan.statements) == 4
     assert "source_kind <> 'r'" in plan.statements[0]
     assert "ordinary non-partitioned source table" in plan.statements[0]
     assert 'ALTER TABLE ONLY "public"."Invoice" REPLICA IDENTITY FULL;' in plan.sql
     assert 'CREATE PUBLICATION "chinook_publication" FOR TABLE "public"."Invoice"' in plan.sql
     assert 'ALTER PUBLICATION "chinook_publication" ADD TABLE "public"."Invoice"' in plan.sql
+    assert "publish = ''insert, update, delete''" in plan.sql
+    assert "one dedicated publication per CDC source table" in plan.sql
+    assert "p.puballtables" in plan.sql
+    assert "ENABLE ALWAYS TRIGGER" in plan.sql
     assert "IF NOT EXISTS" in plan.sql
     assert URI not in plan.sql
     assert "supersëcret" not in repr(plan)
@@ -591,22 +773,32 @@ def test_state_store_setup_is_race_safe_fail_closed_and_public() -> None:
     assert pgviewkit.PostgresStateStoreSetupPlan is postgres_module.PostgresStateStoreSetupPlan
 
 
-def test_optional_truncate_guard_uses_a_table_trigger_and_is_secret_free() -> None:
+def test_default_truncate_guard_is_exact_table_trigger_and_can_be_explicitly_omitted() -> None:
     config = _config()
     guard = generate_postgres_truncate_guard(config)
-    guarded_plan = generate_postgres_setup(config, include_truncate_guard=True)
+    guarded_plan = generate_postgres_setup(config)
+    unguarded_plan = generate_postgres_setup(config, include_truncate_guard=False)
 
     assert "RETURNS trigger" in guard
+    assert guard.startswith("DO ")
+    assert guard.count("CREATE OR REPLACE FUNCTION") == 1
     assert "BEFORE TRUNCATE ON" in guard
     assert "CREATE EVENT TRIGGER" not in guard
     assert "pg_catalog.pg_trigger" in guard
     assert "existing_tgfoid" in guard
     assert "existing_tgtype <> 34" in guard
-    assert "existing_tgenabled NOT IN ('O', 'A')" in guard
-    assert "::pg_catalog.regprocedure" in guard
+    assert "SECURITY INVOKER" in guard
+    assert "SET search_path = pg_catalog" in guard
+    assert "existing_tgnargs <> 0" in guard
+    assert "NOT existing_tgqual_is_null" in guard
+    assert "unexpected trigger dependencies" in guard
+    assert "ENABLE ALWAYS TRIGGER" in guard
+    assert "pg_catalog.to_regprocedure" in guard
     assert "does not enforce the expected contract" in guard
     assert guard in guarded_plan.statements
     assert len(guarded_plan.statements) == 4
+    assert guard not in unguarded_plan.statements
+    assert len(unguarded_plan.statements) == 3
     assert URI not in guard
 
 

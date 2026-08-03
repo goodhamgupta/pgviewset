@@ -254,6 +254,24 @@ def normalize_postgres_relation(
     return parts[0], parts[1]
 
 
+_TRUNCATE_GUARD_FUNCTION_BODY = """BEGIN
+    RAISE EXCEPTION 'TRUNCATE is forbidden for a pgviewkit CDC source'
+        USING ERRCODE = 'object_not_in_prerequisite_state';
+END"""
+_TRUNCATE_GUARD_FUNCTION_CONFIG = ("search_path=pg_catalog",)
+
+
+def _postgres_truncate_guard_names(config: PostgresCDCConfig) -> tuple[str, str]:
+    """Return the deterministic function and trigger names for one source."""
+
+    schema, table = normalize_postgres_relation(config.source_table)
+    digest = hashlib.sha256(f"{schema}\0{table}".encode()).hexdigest()[:12]
+    return (
+        f"pgviewkit_forbid_truncate_{digest}",
+        f"pgviewkit_no_truncate_{digest}",
+    )
+
+
 def format_postgres_relation(relation: str) -> str:
     """Return a canonical schema-qualified name for connector configuration."""
 
@@ -658,7 +676,15 @@ class PostgresCDCObservedIdentity:
     timeline_id: int
     database_oid: int
     table_oid: int
+    table_relfilenode: int
+    table_reltablespace: int
+    table_relpersistence: str
     publication_oid: int
+    publication_membership_oid: int
+    publication_publishes_truncate: bool
+    truncate_guard_trigger_oid: int
+    truncate_guard_function_oid: int
+    truncate_guard_fingerprint: str
 
     def __post_init__(self) -> None:
         limits = {
@@ -666,15 +692,58 @@ class PostgresCDCObservedIdentity:
             "timeline_id": (self.timeline_id, 1 << 32),
             "database_oid": (self.database_oid, 1 << 32),
             "table_oid": (self.table_oid, 1 << 32),
+            "table_relfilenode": (self.table_relfilenode, 1 << 32),
             "publication_oid": (self.publication_oid, 1 << 32),
+            "publication_membership_oid": (self.publication_membership_oid, 1 << 32),
+            "truncate_guard_trigger_oid": (self.truncate_guard_trigger_oid, 1 << 32),
+            "truncate_guard_function_oid": (self.truncate_guard_function_oid, 1 << 32),
         }
         for name, (value, upper_bound) in limits.items():
             if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < upper_bound:
                 raise PostgresConfigurationError(
                     f"observed PostgreSQL {name} must be a positive integer"
                 )
+        if (
+            isinstance(self.table_reltablespace, bool)
+            or not isinstance(self.table_reltablespace, int)
+            or not 0 <= self.table_reltablespace < (1 << 32)
+        ):
+            raise PostgresConfigurationError(
+                "observed PostgreSQL table_reltablespace must be a non-negative integer"
+            )
+        if self.table_relpersistence not in {"p", "u", "t"}:
+            raise PostgresConfigurationError(
+                "observed PostgreSQL table_relpersistence must be p, u, or t"
+            )
+        if not isinstance(self.publication_publishes_truncate, bool):
+            raise PostgresConfigurationError(
+                "observed PostgreSQL publication_publishes_truncate must be boolean"
+            )
+        if not isinstance(self.truncate_guard_fingerprint, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", self.truncate_guard_fingerprint
+        ):
+            raise PostgresConfigurationError(
+                "observed PostgreSQL truncate_guard_fingerprint must be a SHA-256 digest"
+            )
 
-    def as_dict(self) -> dict[str, int]:
+    @property
+    def publication_membership_fingerprint(self) -> str:
+        """Return a secret-free digest of the exact publication-table binding."""
+
+        payload = json.dumps(
+            {
+                "publication_membership_oid": self.publication_membership_oid,
+                "publication_oid": self.publication_oid,
+                "table_oid": self.table_oid,
+            },
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def as_dict(self) -> dict[str, int | str | bool]:
         """Return the canonical JSON-compatible physical identity payload."""
 
         return {
@@ -682,7 +751,16 @@ class PostgresCDCObservedIdentity:
             "timeline_id": self.timeline_id,
             "database_oid": self.database_oid,
             "table_oid": self.table_oid,
+            "table_relfilenode": self.table_relfilenode,
+            "table_reltablespace": self.table_reltablespace,
+            "table_relpersistence": self.table_relpersistence,
             "publication_oid": self.publication_oid,
+            "publication_membership_oid": self.publication_membership_oid,
+            "publication_membership_fingerprint": self.publication_membership_fingerprint,
+            "publication_publishes_truncate": self.publication_publishes_truncate,
+            "truncate_guard_trigger_oid": self.truncate_guard_trigger_oid,
+            "truncate_guard_function_oid": self.truncate_guard_function_oid,
+            "truncate_guard_fingerprint": self.truncate_guard_fingerprint,
         }
 
 
@@ -1788,6 +1866,10 @@ def _validation_query(
     schema_literal = _quote_postgres_literal(schema)
     table_literal = _quote_postgres_literal(table)
     publication_literal = _quote_postgres_literal(config.publication)
+    guard_function_name, guard_trigger_name = _postgres_truncate_guard_names(config)
+    guard_function_literal = _quote_postgres_literal(guard_function_name)
+    guard_trigger_literal = _quote_postgres_literal(guard_trigger_name)
+    guard_function_body_literal = _quote_postgres_literal(_TRUNCATE_GUARD_FUNCTION_BODY)
     expected_user_literal = _quote_postgres_literal(config.expected_user)
     expected_database_literal = _quote_postgres_literal(config.expected_database)
     control_system_access_sql = "TRUE" if can_read_control_system else "FALSE"
@@ -1808,6 +1890,9 @@ WITH source_relation AS (
         c.oid,
         c.relowner,
         c.relkind,
+        c.relfilenode,
+        c.reltablespace,
+        c.relpersistence::text AS relpersistence,
         c.relreplident::text AS relreplident,
         c.relrowsecurity,
         c.relforcerowsecurity,
@@ -1841,18 +1926,131 @@ publication_info AS (
         p.puballtables,
         p.pubinsert,
         p.pubupdate,
-        p.pubdelete
+        p.pubdelete,
+        p.pubtruncate
     FROM pg_catalog.pg_publication p
     WHERE p.pubname = {publication_literal}
 ),
 publication_relation AS (
     SELECT
+        pr.oid AS membership_oid,
         (pg_catalog.to_jsonb(pr) ->> 'prqual') IS NOT NULL AS has_row_filter,
         (pg_catalog.to_jsonb(pr) ->> 'prattrs') IS NOT NULL AS has_column_list
     FROM pg_catalog.pg_publication_rel pr
     JOIN pg_catalog.pg_publication p ON p.oid = pr.prpubid
     JOIN source_relation s ON s.oid = pr.prrelid
     WHERE p.pubname = {publication_literal}
+),
+truncate_guard_function AS (
+    SELECT
+        guard_proc.oid,
+        guard_proc.pronamespace,
+        namespace.nspname AS namespace_name,
+        guard_proc.proname,
+        pg_catalog.pg_get_function_identity_arguments(guard_proc.oid)
+            AS identity_arguments,
+        pg_catalog.pg_get_function_result(guard_proc.oid) AS result_type,
+        language.lanname AS language_name,
+        guard_proc.prosecdef,
+        guard_proc.proconfig,
+        guard_proc.prosrc,
+        pg_catalog.pg_get_functiondef(guard_proc.oid) AS function_definition,
+        (
+            guard_proc.pronargs = 0
+            AND guard_proc.pronargdefaults = 0
+            AND guard_proc.provariadic = 0
+            AND guard_proc.procost = 100
+            AND guard_proc.prorows = 0
+            AND guard_proc.proargtypes::text = ''
+            AND guard_proc.proallargtypes IS NULL
+            AND guard_proc.proargmodes IS NULL
+            AND guard_proc.proargnames IS NULL
+            AND guard_proc.proargdefaults IS NULL
+            AND guard_proc.probin IS NULL
+            AND NOT guard_proc.proretset
+            AND NOT guard_proc.prosecdef
+            AND NOT guard_proc.proleakproof
+            AND NOT guard_proc.proisstrict
+            AND guard_proc.provolatile = 'v'
+            AND guard_proc.proparallel = 'u'
+            AND guard_proc.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
+            AND language.lanname = 'plpgsql'
+            AND guard_proc.proconfig = ARRAY['search_path=pg_catalog']::text[]
+            AND guard_proc.prosrc = {guard_function_body_literal}
+        ) AS exact_shape,
+        (
+            SELECT count(*)::integer
+            FROM pg_catalog.pg_trigger dependent_trigger
+            WHERE dependent_trigger.tgfoid = guard_proc.oid
+        ) AS dependent_trigger_count,
+        (
+            SELECT count(*)::integer
+            FROM pg_catalog.pg_proc same_name
+            WHERE same_name.pronamespace = guard_proc.pronamespace
+              AND same_name.proname = guard_proc.proname
+        ) AS same_name_count,
+        (
+            SELECT count(*)::integer
+            FROM pg_catalog.pg_depend extension_dependency
+            WHERE extension_dependency.classid =
+                    'pg_catalog.pg_proc'::pg_catalog.regclass
+              AND extension_dependency.objid = guard_proc.oid
+              AND extension_dependency.refclassid =
+                    'pg_catalog.pg_extension'::pg_catalog.regclass
+              AND extension_dependency.deptype = 'e'
+        ) AS extension_dependency_count
+    FROM pg_catalog.pg_proc guard_proc
+    JOIN pg_catalog.pg_namespace namespace
+      ON namespace.oid = guard_proc.pronamespace
+    JOIN pg_catalog.pg_language language
+      ON language.oid = guard_proc.prolang
+    WHERE namespace.nspname = {schema_literal}
+      AND guard_proc.proname = {guard_function_literal}
+      AND pg_catalog.pg_get_function_identity_arguments(guard_proc.oid) = ''
+),
+truncate_guard_trigger AS (
+    SELECT
+        guard_trigger.oid,
+        guard_trigger.tgrelid,
+        guard_trigger.tgname,
+        guard_trigger.tgfoid,
+        guard_trigger.tgtype,
+        guard_trigger.tgenabled::text AS tgenabled,
+        guard_trigger.tgisinternal,
+        guard_trigger.tgnargs,
+        pg_catalog.pg_get_expr(guard_trigger.tgqual, guard_trigger.tgrelid) AS qualifier,
+        pg_catalog.pg_get_triggerdef(guard_trigger.oid, FALSE) AS trigger_definition,
+        (
+            guard_trigger.tgrelid = source.oid
+            AND guard_trigger.tgfoid = guard_proc.oid
+            AND guard_trigger.tgtype = 34
+            AND guard_trigger.tgenabled = 'A'
+            AND NOT guard_trigger.tgisinternal
+            AND guard_trigger.tgnargs = 0
+            AND guard_trigger.tgattr::text = ''
+            AND guard_trigger.tgqual IS NULL
+            AND guard_trigger.tgargs = ''::bytea
+            AND guard_trigger.tgconstraint = 0
+            AND guard_trigger.tgconstrrelid = 0
+            AND guard_trigger.tgconstrindid = 0
+            AND NOT guard_trigger.tgdeferrable
+            AND NOT guard_trigger.tginitdeferred
+            AND guard_trigger.tgoldtable IS NULL
+            AND guard_trigger.tgnewtable IS NULL
+        ) AS exact_shape,
+        (
+            SELECT count(*)::integer
+            FROM pg_catalog.pg_depend function_dependency
+            WHERE function_dependency.classid =
+                    'pg_catalog.pg_trigger'::pg_catalog.regclass
+              AND function_dependency.objid = guard_trigger.oid
+              AND function_dependency.refclassid =
+                    'pg_catalog.pg_proc'::pg_catalog.regclass
+        ) AS function_dependency_count
+    FROM pg_catalog.pg_trigger guard_trigger
+    JOIN source_relation source ON source.oid = guard_trigger.tgrelid
+    LEFT JOIN truncate_guard_function guard_proc ON TRUE
+    WHERE guard_trigger.tgname = {guard_trigger_literal}
 )
 SELECT
     current_user = {expected_user_literal} AS session_user_matches,
@@ -1867,7 +2065,54 @@ SELECT
         WHERE d.datname = current_database()
     ) AS database_oid,
     (SELECT oid FROM source_relation) AS source_table_oid,
+    (SELECT relfilenode FROM source_relation) AS source_relfilenode,
+    (SELECT reltablespace FROM source_relation) AS source_reltablespace,
+    (SELECT relpersistence FROM source_relation) AS source_relpersistence,
     (SELECT oid FROM publication_info) AS publication_oid,
+    (SELECT membership_oid FROM publication_relation) AS publication_membership_oid,
+    (SELECT oid FROM truncate_guard_trigger) AS truncate_guard_trigger_oid,
+    (SELECT tgrelid FROM truncate_guard_trigger) AS truncate_guard_trigger_relid,
+    (SELECT tgname FROM truncate_guard_trigger) AS truncate_guard_trigger_name,
+    (SELECT tgfoid FROM truncate_guard_trigger) AS truncate_guard_trigger_function_oid,
+    (SELECT tgtype FROM truncate_guard_trigger) AS truncate_guard_trigger_type,
+    (SELECT tgenabled FROM truncate_guard_trigger) AS truncate_guard_trigger_enabled,
+    (SELECT tgisinternal FROM truncate_guard_trigger)
+        AS truncate_guard_trigger_is_internal,
+    (SELECT tgnargs FROM truncate_guard_trigger)
+        AS truncate_guard_trigger_argument_count,
+    (SELECT qualifier FROM truncate_guard_trigger) AS truncate_guard_trigger_qualifier,
+    (SELECT trigger_definition FROM truncate_guard_trigger)
+        AS truncate_guard_trigger_definition,
+    (SELECT exact_shape FROM truncate_guard_trigger)
+        AS truncate_guard_trigger_exact_shape,
+    (SELECT function_dependency_count FROM truncate_guard_trigger)
+        AS truncate_guard_trigger_function_dependency_count,
+    (SELECT oid FROM truncate_guard_function) AS truncate_guard_function_oid,
+    (SELECT pronamespace FROM truncate_guard_function)
+        AS truncate_guard_function_namespace_oid,
+    (SELECT namespace_name FROM truncate_guard_function)
+        AS truncate_guard_function_namespace,
+    (SELECT proname FROM truncate_guard_function) AS truncate_guard_function_name,
+    (SELECT identity_arguments FROM truncate_guard_function)
+        AS truncate_guard_function_identity_arguments,
+    (SELECT result_type FROM truncate_guard_function)
+        AS truncate_guard_function_result_type,
+    (SELECT language_name FROM truncate_guard_function)
+        AS truncate_guard_function_language,
+    (SELECT prosecdef FROM truncate_guard_function)
+        AS truncate_guard_function_security_definer,
+    (SELECT proconfig FROM truncate_guard_function) AS truncate_guard_function_config,
+    (SELECT prosrc FROM truncate_guard_function) AS truncate_guard_function_body,
+    (SELECT function_definition FROM truncate_guard_function)
+        AS truncate_guard_function_definition,
+    (SELECT exact_shape FROM truncate_guard_function)
+        AS truncate_guard_function_exact_shape,
+    (SELECT dependent_trigger_count FROM truncate_guard_function)
+        AS truncate_guard_function_dependent_trigger_count,
+    (SELECT same_name_count FROM truncate_guard_function)
+        AS truncate_guard_function_same_name_count,
+    (SELECT extension_dependency_count FROM truncate_guard_function)
+        AS truncate_guard_function_extension_dependency_count,
     current_setting('server_version_num')::integer AS server_version_num,
     current_setting('wal_level') AS wal_level,
     current_setting('max_replication_slots')::integer AS max_replication_slots,
@@ -2000,7 +2245,8 @@ SELECT
     ) AS publication_schema_count,
     COALESCE((SELECT pubinsert FROM publication_info), FALSE) AS publishes_insert,
     COALESCE((SELECT pubupdate FROM publication_info), FALSE) AS publishes_update,
-    COALESCE((SELECT pubdelete FROM publication_info), FALSE) AS publishes_delete
+    COALESCE((SELECT pubdelete FROM publication_info), FALSE) AS publishes_delete,
+    COALESCE((SELECT pubtruncate FROM publication_info), FALSE) AS publishes_truncate
 """.strip()
 
 
@@ -2164,6 +2410,43 @@ def _positive_int(
     return normalized
 
 
+def _nonnegative_int(
+    row: Mapping[str, Any],
+    key: str,
+    *,
+    upper_bound: int,
+) -> int | None:
+    value = row.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 <= normalized < upper_bound:
+        return None
+    return normalized
+
+
+def _strict_bool(row: Mapping[str, Any], key: str) -> bool | None:
+    value = row.get(key)
+    return value if isinstance(value, bool) else None
+
+
+def _strict_text(row: Mapping[str, Any], key: str, *, allow_empty: bool = False) -> str | None:
+    value = row.get(key)
+    if not isinstance(value, str) or (not allow_empty and not value):
+        return None
+    return value
+
+
+def _strict_text_tuple(row: Mapping[str, Any], key: str) -> tuple[str, ...] | None:
+    value = row.get(key)
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+        return None
+    return tuple(value)
+
+
 def _report_from_row(
     config: PostgresCDCConfig,
     row: Mapping[str, Any],
@@ -2198,7 +2481,172 @@ def _report_from_row(
     timeline_id = _positive_int(row, "timeline_id", upper_bound=1 << 32)
     database_oid = _positive_int(row, "database_oid", upper_bound=1 << 32)
     table_oid = _positive_int(row, "source_table_oid", upper_bound=1 << 32)
+    table_relfilenode = _positive_int(row, "source_relfilenode", upper_bound=1 << 32)
+    table_reltablespace = _nonnegative_int(
+        row,
+        "source_reltablespace",
+        upper_bound=1 << 32,
+    )
+    raw_table_relpersistence = row.get("source_relpersistence")
+    table_relpersistence = (
+        raw_table_relpersistence
+        if isinstance(raw_table_relpersistence, str) and raw_table_relpersistence in {"p", "u", "t"}
+        else None
+    )
     publication_oid = _positive_int(row, "publication_oid", upper_bound=1 << 32)
+    publication_membership_oid = _positive_int(
+        row,
+        "publication_membership_oid",
+        upper_bound=1 << 32,
+    )
+    publication_publishes_truncate = _strict_bool(row, "publishes_truncate")
+    guard_function_name, guard_trigger_name = _postgres_truncate_guard_names(config)
+    guard_schema, _ = normalize_postgres_relation(config.source_table)
+    truncate_guard_trigger_oid = _positive_int(
+        row, "truncate_guard_trigger_oid", upper_bound=1 << 32
+    )
+    truncate_guard_trigger_relid = _positive_int(
+        row, "truncate_guard_trigger_relid", upper_bound=1 << 32
+    )
+    truncate_guard_trigger_name = _strict_text(row, "truncate_guard_trigger_name")
+    truncate_guard_trigger_function_oid = _positive_int(
+        row, "truncate_guard_trigger_function_oid", upper_bound=1 << 32
+    )
+    truncate_guard_trigger_type = _nonnegative_int(
+        row, "truncate_guard_trigger_type", upper_bound=1 << 16
+    )
+    truncate_guard_trigger_enabled = _strict_text(row, "truncate_guard_trigger_enabled")
+    truncate_guard_trigger_is_internal = _strict_bool(row, "truncate_guard_trigger_is_internal")
+    truncate_guard_trigger_argument_count = _nonnegative_int(
+        row, "truncate_guard_trigger_argument_count", upper_bound=1 << 16
+    )
+    raw_trigger_qualifier = row.get("truncate_guard_trigger_qualifier")
+    truncate_guard_trigger_qualifier_observable = raw_trigger_qualifier is None or isinstance(
+        raw_trigger_qualifier, str
+    )
+    truncate_guard_trigger_qualifier = (
+        raw_trigger_qualifier if isinstance(raw_trigger_qualifier, str) else None
+    )
+    truncate_guard_trigger_definition = _strict_text(row, "truncate_guard_trigger_definition")
+    truncate_guard_trigger_exact_shape = _strict_bool(row, "truncate_guard_trigger_exact_shape")
+    truncate_guard_trigger_function_dependency_count = _nonnegative_int(
+        row,
+        "truncate_guard_trigger_function_dependency_count",
+        upper_bound=1 << 31,
+    )
+    truncate_guard_function_oid = _positive_int(
+        row, "truncate_guard_function_oid", upper_bound=1 << 32
+    )
+    truncate_guard_function_namespace_oid = _positive_int(
+        row, "truncate_guard_function_namespace_oid", upper_bound=1 << 32
+    )
+    truncate_guard_function_namespace = _strict_text(row, "truncate_guard_function_namespace")
+    truncate_guard_function_name = _strict_text(row, "truncate_guard_function_name")
+    truncate_guard_function_identity_arguments = _strict_text(
+        row,
+        "truncate_guard_function_identity_arguments",
+        allow_empty=True,
+    )
+    truncate_guard_function_result_type = _strict_text(row, "truncate_guard_function_result_type")
+    truncate_guard_function_language = _strict_text(row, "truncate_guard_function_language")
+    truncate_guard_function_security_definer = _strict_bool(
+        row, "truncate_guard_function_security_definer"
+    )
+    truncate_guard_function_config = _strict_text_tuple(row, "truncate_guard_function_config")
+    truncate_guard_function_body = _strict_text(
+        row, "truncate_guard_function_body", allow_empty=True
+    )
+    truncate_guard_function_definition = _strict_text(row, "truncate_guard_function_definition")
+    truncate_guard_function_exact_shape = _strict_bool(row, "truncate_guard_function_exact_shape")
+    truncate_guard_function_dependent_trigger_count = _nonnegative_int(
+        row,
+        "truncate_guard_function_dependent_trigger_count",
+        upper_bound=1 << 31,
+    )
+    truncate_guard_function_same_name_count = _nonnegative_int(
+        row, "truncate_guard_function_same_name_count", upper_bound=1 << 31
+    )
+    truncate_guard_function_extension_dependency_count = _nonnegative_int(
+        row,
+        "truncate_guard_function_extension_dependency_count",
+        upper_bound=1 << 31,
+    )
+    truncate_guard_evidence_observable = (
+        truncate_guard_trigger_oid is not None
+        and truncate_guard_trigger_relid is not None
+        and truncate_guard_trigger_name is not None
+        and truncate_guard_trigger_function_oid is not None
+        and truncate_guard_trigger_type is not None
+        and truncate_guard_trigger_enabled is not None
+        and truncate_guard_trigger_is_internal is not None
+        and truncate_guard_trigger_argument_count is not None
+        and truncate_guard_trigger_qualifier_observable
+        and truncate_guard_trigger_definition is not None
+        and truncate_guard_trigger_exact_shape is not None
+        and truncate_guard_trigger_function_dependency_count is not None
+        and truncate_guard_function_oid is not None
+        and truncate_guard_function_namespace_oid is not None
+        and truncate_guard_function_namespace is not None
+        and truncate_guard_function_name is not None
+        and truncate_guard_function_identity_arguments is not None
+        and truncate_guard_function_result_type is not None
+        and truncate_guard_function_language is not None
+        and truncate_guard_function_security_definer is not None
+        and truncate_guard_function_config is not None
+        and truncate_guard_function_body is not None
+        and truncate_guard_function_definition is not None
+        and truncate_guard_function_exact_shape is not None
+        and truncate_guard_function_dependent_trigger_count is not None
+        and truncate_guard_function_same_name_count is not None
+        and truncate_guard_function_extension_dependency_count is not None
+    )
+    truncate_guard_fingerprint = (
+        hashlib.sha256(
+            json.dumps(
+                {
+                    "trigger_oid": truncate_guard_trigger_oid,
+                    "trigger_relid": truncate_guard_trigger_relid,
+                    "trigger_name": truncate_guard_trigger_name,
+                    "trigger_function_oid": truncate_guard_trigger_function_oid,
+                    "trigger_type": truncate_guard_trigger_type,
+                    "trigger_enabled": truncate_guard_trigger_enabled,
+                    "trigger_is_internal": truncate_guard_trigger_is_internal,
+                    "trigger_argument_count": truncate_guard_trigger_argument_count,
+                    "trigger_qualifier": truncate_guard_trigger_qualifier,
+                    "trigger_definition": truncate_guard_trigger_definition,
+                    "trigger_exact_shape": truncate_guard_trigger_exact_shape,
+                    "trigger_function_dependency_count": (
+                        truncate_guard_trigger_function_dependency_count
+                    ),
+                    "function_oid": truncate_guard_function_oid,
+                    "function_namespace_oid": truncate_guard_function_namespace_oid,
+                    "function_namespace": truncate_guard_function_namespace,
+                    "function_name": truncate_guard_function_name,
+                    "function_identity_arguments": (truncate_guard_function_identity_arguments),
+                    "function_result_type": truncate_guard_function_result_type,
+                    "function_language": truncate_guard_function_language,
+                    "function_security_definer": (truncate_guard_function_security_definer),
+                    "function_config": truncate_guard_function_config,
+                    "function_body": truncate_guard_function_body,
+                    "function_definition": truncate_guard_function_definition,
+                    "function_exact_shape": truncate_guard_function_exact_shape,
+                    "function_dependent_trigger_count": (
+                        truncate_guard_function_dependent_trigger_count
+                    ),
+                    "function_same_name_count": truncate_guard_function_same_name_count,
+                    "function_extension_dependency_count": (
+                        truncate_guard_function_extension_dependency_count
+                    ),
+                },
+                allow_nan=False,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        if truncate_guard_evidence_observable
+        else None
+    )
     add(
         "session_user_matches_uri",
         _bool(row, "session_user_matches"),
@@ -2242,10 +2690,37 @@ def _report_from_row(
         hint="Create the source table or correct source_table.",
     )
     add(
+        "source_relfilenode_identity",
+        table_relfilenode is not None,
+        "CDC source storage-file identity is observable",
+        hint=(
+            "Use a stored ordinary table and resnapshot after any operation that "
+            "rewrites its physical storage."
+        ),
+    )
+    add(
+        "source_reltablespace_identity",
+        table_reltablespace is not None,
+        "CDC source tablespace identity is observable",
+        hint="Ensure the source table catalog row exposes a valid tablespace OID.",
+    )
+    add(
+        "source_persistence_identity",
+        table_relpersistence == "p",
+        "CDC source is a permanent table with an observable persistence identity",
+        hint="Use a permanent PostgreSQL table; temporary and unlogged tables are unsafe.",
+    )
+    add(
         "publication_oid_identity",
         publication_oid is not None,
         "Configured publication OID is observable",
         hint="Review and run SQL from generate_postgres_setup().",
+    )
+    add(
+        "publication_membership_identity",
+        publication_membership_oid is not None,
+        "Exact publication-to-table membership identity is observable",
+        hint="Add this exact source table directly to its dedicated publication.",
     )
     add(
         "postgres_version",
@@ -2423,20 +2898,85 @@ def _report_from_row(
         "Publication emits DELETE operations",
         hint="Include delete in the publication publish option.",
     )
+    add(
+        "publication_truncate_disabled",
+        publication_publishes_truncate is False,
+        "Publication does not emit TRUNCATE operations ignored by the pinned adapter",
+        hint=(
+            "Set the publication publish option to insert, update, delete and apply "
+            "PgViewKit's table-level TRUNCATE guard."
+        ),
+    )
+    truncate_guard_exact = (
+        truncate_guard_trigger_oid is not None
+        and truncate_guard_trigger_relid == table_oid
+        and truncate_guard_trigger_name == guard_trigger_name
+        and truncate_guard_trigger_function_oid is not None
+        and truncate_guard_trigger_function_oid == truncate_guard_function_oid
+        and truncate_guard_trigger_type == 34
+        and truncate_guard_trigger_enabled == "A"
+        and truncate_guard_trigger_is_internal is False
+        and truncate_guard_trigger_argument_count == 0
+        and truncate_guard_trigger_qualifier_observable
+        and truncate_guard_trigger_qualifier is None
+        and truncate_guard_trigger_definition is not None
+        and truncate_guard_trigger_exact_shape is True
+        and truncate_guard_trigger_function_dependency_count == 1
+        and truncate_guard_function_oid is not None
+        and truncate_guard_function_namespace_oid is not None
+        and truncate_guard_function_namespace == guard_schema
+        and truncate_guard_function_name == guard_function_name
+        and truncate_guard_function_identity_arguments == ""
+        and truncate_guard_function_result_type == "trigger"
+        and truncate_guard_function_language == "plpgsql"
+        and truncate_guard_function_security_definer is False
+        and truncate_guard_function_config == _TRUNCATE_GUARD_FUNCTION_CONFIG
+        and truncate_guard_function_body == _TRUNCATE_GUARD_FUNCTION_BODY
+        and truncate_guard_function_definition is not None
+        and truncate_guard_function_exact_shape is True
+        and truncate_guard_function_dependent_trigger_count == 1
+        and truncate_guard_function_same_name_count == 1
+        and truncate_guard_function_extension_dependency_count == 0
+    )
+    add(
+        "truncate_guard_exact",
+        truncate_guard_exact,
+        "Source table has the exact PgViewKit ENABLE ALWAYS no-TRUNCATE guard",
+        hint=(
+            "Review and execute generate_postgres_truncate_guard() again. Remove any "
+            "same-name overload or extra trigger dependency before admission."
+        ),
+    )
     observed_identity = (
         PostgresCDCObservedIdentity(
             system_identifier=system_identifier,
             timeline_id=timeline_id,
             database_oid=database_oid,
             table_oid=table_oid,
+            table_relfilenode=table_relfilenode,
+            table_reltablespace=table_reltablespace,
+            table_relpersistence=table_relpersistence,
             publication_oid=publication_oid,
+            publication_membership_oid=publication_membership_oid,
+            publication_publishes_truncate=publication_publishes_truncate,
+            truncate_guard_trigger_oid=truncate_guard_trigger_oid,
+            truncate_guard_function_oid=truncate_guard_function_oid,
+            truncate_guard_fingerprint=truncate_guard_fingerprint,
         )
         if (
             system_identifier is not None
             and timeline_id is not None
             and database_oid is not None
             and table_oid is not None
+            and table_relfilenode is not None
+            and table_reltablespace is not None
+            and table_relpersistence is not None
             and publication_oid is not None
+            and publication_membership_oid is not None
+            and publication_publishes_truncate is not None
+            and truncate_guard_trigger_oid is not None
+            and truncate_guard_function_oid is not None
+            and truncate_guard_fingerprint is not None
         )
         else None
     )
@@ -2683,10 +3223,14 @@ def _publication_setup_statement(config: PostgresCDCConfig) -> str:
     schema_literal = _quote_postgres_literal(schema)
     table_literal = _quote_postgres_literal(table)
     create_sql_literal = _quote_postgres_literal(
-        f"CREATE PUBLICATION {publication_identifier} FOR TABLE {qualified_table}"
+        f"CREATE PUBLICATION {publication_identifier} FOR TABLE {qualified_table} "
+        "WITH (publish = 'insert, update, delete')"
     )
     add_sql_literal = _quote_postgres_literal(
         f"ALTER PUBLICATION {publication_identifier} ADD TABLE {qualified_table}"
+    )
+    set_publish_sql_literal = _quote_postgres_literal(
+        f"ALTER PUBLICATION {publication_identifier} SET (publish = 'insert, update, delete')"
     )
     body = f"""BEGIN
     IF NOT EXISTS (
@@ -2699,6 +3243,37 @@ def _publication_setup_statement(config: PostgresCDCConfig) -> str:
         EXCEPTION WHEN duplicate_object THEN
             NULL;
         END;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_publication p
+        WHERE p.pubname = {publication_literal}
+          AND p.puballtables
+    ) OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_publication_tables pt
+        WHERE pt.pubname = {publication_literal}
+          AND (
+              pt.schemaname <> {schema_literal}
+              OR pt.tablename <> {table_literal}
+          )
+    ) OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_depend dependency
+        JOIN pg_catalog.pg_publication p ON p.oid = dependency.refobjid
+        WHERE p.pubname = {publication_literal}
+          AND dependency.classid = COALESCE(
+              pg_catalog.to_regclass('pg_catalog.pg_publication_namespace')::oid,
+              0::oid
+          )
+          AND dependency.refclassid =
+              'pg_catalog.pg_publication'::pg_catalog.regclass
+          AND dependency.deptype = 'a'
+    ) THEN
+        RAISE EXCEPTION
+            'pgviewkit requires one dedicated publication per CDC source table'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
 
     IF NOT EXISTS (
@@ -2714,6 +3289,8 @@ def _publication_setup_statement(config: PostgresCDCConfig) -> str:
             NULL;
         END;
     END IF;
+
+    EXECUTE {set_publish_sql_literal};
 END"""
     counter = 0
     tag = "$pgviewkit$"
@@ -2728,83 +3305,127 @@ def generate_postgres_truncate_guard(config: PostgresCDCConfig) -> str:
 
     Feldera 0.324's native CDC adapter ignores PostgreSQL TRUNCATE events.
     A regular ``BEFORE TRUNCATE`` trigger (not an event trigger) is therefore
-    the correct optional database-side enforcement mechanism.
+    the database-side enforcement mechanism.  The trigger is enabled in
+    ``ALWAYS`` mode so replication-role sessions cannot silently bypass it.
     """
 
     schema, table = normalize_postgres_relation(config.source_table)
     qualified_table = f"{quote_postgres_identifier(schema)}.{quote_postgres_identifier(table)}"
-    digest = hashlib.sha256(f"{schema}\0{table}".encode()).hexdigest()[:12]
-    function_name = f"pgviewkit_forbid_truncate_{digest}"
-    trigger_name = f"pgviewkit_no_truncate_{digest}"
+    function_name, trigger_name = _postgres_truncate_guard_names(config)
     qualified_function = (
         f"{quote_postgres_identifier(schema)}.{quote_postgres_identifier(function_name)}"
     )
     trigger_identifier = quote_postgres_identifier(trigger_name)
-    function_sql = f"""CREATE OR REPLACE FUNCTION {qualified_function}()
+    replace_function = f"""CREATE OR REPLACE FUNCTION {qualified_function}()
 RETURNS trigger
 LANGUAGE plpgsql
-AS $pgviewkit$
-BEGIN
-    RAISE EXCEPTION 'TRUNCATE is forbidden for a pgviewkit CDC source'
-        USING ERRCODE = 'object_not_in_prerequisite_state';
-END
-$pgviewkit$;"""
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $pgviewkit_function${_TRUNCATE_GUARD_FUNCTION_BODY}$pgviewkit_function$"""
+    replace_function_literal = _quote_postgres_literal(replace_function)
     create_trigger = (
         f"CREATE TRIGGER {trigger_identifier} BEFORE TRUNCATE ON {qualified_table} "
         f"FOR EACH STATEMENT EXECUTE FUNCTION {qualified_function}()"
     )
     create_trigger_literal = _quote_postgres_literal(create_trigger)
+    enable_trigger_literal = _quote_postgres_literal(
+        f"ALTER TABLE ONLY {qualified_table} ENABLE ALWAYS TRIGGER {trigger_identifier}"
+    )
     trigger_literal = _quote_postgres_literal(trigger_name)
     relation_literal = _quote_postgres_literal(qualified_table)
     function_regprocedure_literal = _quote_postgres_literal(f"{qualified_function}()")
-    trigger_sql = f"""DO $pgviewkit$
-DECLARE
+    body = f"""DECLARE
+    expected_function_oid oid;
+    existing_trigger_found boolean := FALSE;
     existing_tgisinternal boolean;
     existing_tgfoid oid;
     existing_tgtype smallint;
+    existing_tgnargs smallint;
+    existing_tgqual_is_null boolean;
     existing_tgenabled "char";
 BEGIN
-    SELECT t.tgisinternal, t.tgfoid, t.tgtype, t.tgenabled
+    SELECT
+        t.tgisinternal,
+        t.tgfoid,
+        t.tgtype,
+        t.tgnargs,
+        t.tgqual IS NULL,
+        t.tgenabled
     INTO
         existing_tgisinternal,
         existing_tgfoid,
         existing_tgtype,
+        existing_tgnargs,
+        existing_tgqual_is_null,
         existing_tgenabled
     FROM pg_catalog.pg_trigger t
     WHERE t.tgrelid = {relation_literal}::regclass
       AND t.tgname = {trigger_literal};
 
-    IF FOUND THEN
+    existing_trigger_found := FOUND;
+    expected_function_oid := pg_catalog.to_regprocedure(
+        {function_regprocedure_literal}
+    )::oid;
+
+    IF expected_function_oid IS NOT NULL AND EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_trigger dependent_trigger
+        WHERE dependent_trigger.tgfoid = expected_function_oid
+          AND NOT (
+              dependent_trigger.tgrelid = {relation_literal}::regclass
+              AND dependent_trigger.tgname = {trigger_literal}
+          )
+    ) THEN
+        RAISE EXCEPTION
+            'existing pgviewkit truncate function has unexpected trigger dependencies'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+
+    IF existing_trigger_found THEN
         IF existing_tgisinternal
-            OR existing_tgfoid
-                <> {function_regprocedure_literal}::pg_catalog.regprocedure
+            OR expected_function_oid IS NULL
+            OR existing_tgfoid <> expected_function_oid
             OR existing_tgtype <> 34
-            OR existing_tgenabled NOT IN ('O', 'A')
+            OR existing_tgnargs <> 0
+            OR NOT existing_tgqual_is_null
+            OR existing_tgenabled <> 'A'
         THEN
             RAISE EXCEPTION
                 'existing pgviewkit truncate trigger does not enforce the expected contract'
                 USING ERRCODE = 'object_not_in_prerequisite_state';
         END IF;
-    ELSE
+    END IF;
+
+    EXECUTE {replace_function_literal};
+
+    IF NOT existing_trigger_found THEN
         EXECUTE {create_trigger_literal};
     END IF;
-END
-$pgviewkit$;"""
-    return f"{function_sql}\n\n{trigger_sql}"
+
+    EXECUTE {enable_trigger_literal};
+END"""
+    counter = 0
+    tag = "$pgviewkit$"
+    while tag in body:
+        counter += 1
+        tag = f"$pgviewkit_{counter}$"
+    return f"DO {tag}\n{body}\n{tag};"
 
 
 def generate_postgres_setup(
     config: PostgresCDCConfig,
     *,
     include_replica_identity: bool = True,
-    include_truncate_guard: bool = False,
+    include_truncate_guard: bool = True,
 ) -> PostgresSetupPlan:
-    """Generate idempotent publication membership and replica-identity SQL.
+    """Generate strict idempotent PostgreSQL CDC setup SQL.
 
     The plan contains no connection URI or credentials.  It is not executed.
-    Publication creation is scoped to exactly one source table; an existing
-    publication is preserved and only missing membership is added.  The
-    ``REPLICA IDENTITY FULL`` statement is itself idempotent.
+    Publication creation is scoped to exactly one source table and excludes
+    TRUNCATE events, which the pinned Feldera adapter ignores.  An existing
+    publication must be dedicated to the source before its membership and
+    publish options are normalized.  The ``REPLICA IDENTITY FULL`` statement
+    and the default table-level TRUNCATE guard are idempotent.
     """
 
     schema, table = normalize_postgres_relation(config.source_table)
@@ -2815,6 +3436,13 @@ def generate_postgres_setup(
     statements.append(_publication_setup_statement(config))
     if include_truncate_guard:
         statements.append(generate_postgres_truncate_guard(config))
+    truncate_note = (
+        "Source tables MUST NOT be truncated after the initial snapshot. "
+        "This plan installs an ENABLE ALWAYS table-level guard; use DELETE."
+        if include_truncate_guard
+        else "WARNING: the TRUNCATE guard was explicitly omitted. Do not admit this "
+        "source for stable service until equivalent enforcement is independently verified."
+    )
     return PostgresSetupPlan(
         publication=config.publication,
         source_table=config.normalized_source_table,
@@ -2824,8 +3452,7 @@ def generate_postgres_setup(
             "PgViewKit alpha accepts only ordinary, non-partitioned source tables.",
             "Grant the connector login CONNECT, schema USAGE, table SELECT, "
             "and REPLICATION separately.",
-            "Source tables MUST NOT be truncated after the initial snapshot. "
-            "Use DELETE or enable the optional table-level truncate guard.",
+            truncate_note,
             "Run validate_logical_replication() after applying the reviewed SQL.",
         ),
     )
