@@ -41,6 +41,7 @@ from pgviewkit.models import (
     ProgramState,
     SubscriptionMessageKind,
 )
+from pgviewkit.schema import FelderaField, FelderaSqlType, FelderaType, OutputSchema, ViewKey
 
 _TEST_BUILD_ID = "feldera-test-build"
 _TEST_PLATFORM = "linux/arm64"
@@ -155,6 +156,10 @@ class _Pipeline:
     udf_toml: str = ""
     program_config: dict[str, Any] = field(default_factory=dict)
     runtime_config: dict[str, Any] = field(default_factory=dict)
+    program_info_data: dict[str, Any] = field(
+        default_factory=lambda: {"schema": {"outputs": []}}
+    )
+    program_info_calls: int = 0
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     @classmethod
@@ -177,6 +182,10 @@ class _Pipeline:
 
     def tags(self) -> list[str]:
         return list(self.pipeline_tags)
+
+    def program_info(self) -> dict[str, Any]:
+        self.program_info_calls += 1
+        return self.program_info_data
 
     def start(self, *, wait: bool, timeout_s: float | None = None) -> None:
         self.calls.append(("start", {"wait": wait, "timeout_s": timeout_s}))
@@ -233,6 +242,9 @@ class _Client:
     compilation_waits: list[tuple[str, int, float | None]] = field(default_factory=list)
     stream_iteration_error: Exception | None = None
     stream_close_error: Exception | None = None
+    program_info_data: dict[str, Any] = field(
+        default_factory=lambda: {"schema": {"outputs": []}}
+    )
 
     def get_config(self) -> object:
         self.get_config_calls += 1
@@ -368,6 +380,7 @@ class _Builder:
                 "use_platform_compiler": False,
             },
             runtime_config=runtime_payload,
+            program_info_data=self.client.program_info_data,
         )
 
     def create_or_replace(self, *, wait: bool) -> _Pipeline:
@@ -409,16 +422,59 @@ def _fake_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adapter, "_load_sdk_bindings", _bindings)
 
 
-def _program(*, runtime_config: dict[str, object] | None = None):
+def _program(
+    *,
+    runtime_config: dict[str, object] | None = None,
+    output_contract: bool = False,
+):
+    schema = OutputSchema(
+        columns=(
+            FelderaField(
+                name="total",
+                data_type=FelderaType.scalar(FelderaSqlType.BIGINT, nullable=False),
+            ),
+        )
+    )
     return compile_pipeline(
         PipelineSpec(
             name="orders",
-            views=(MaterializedView(name="totals", query="SELECT 1 AS total"),),
+            views=(
+                MaterializedView(
+                    name="totals",
+                    query="SELECT CAST(1 AS BIGINT) AS total",
+                    key=ViewKey(("total",)) if output_contract else None,
+                    output_schema=schema if output_contract else None,
+                ),
+            ),
             description="order totals",
             compilation_profile=CompilationProfile.OPTIMIZED,
             runtime_config=runtime_config or {},
         )
     )
+
+
+def _matching_program_info(*, nullable: bool = False) -> dict[str, Any]:
+    return {
+        "schema": {
+            "outputs": [
+                {
+                    "name": "totals",
+                    "case_sensitive": False,
+                    "materialized": True,
+                    "fields": [
+                        {
+                            "name": "total",
+                            "case_sensitive": False,
+                            "columntype": {
+                                "type": "BIGINT",
+                                "nullable": nullable,
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+    }
 
 
 def test_status_normalizes_pipeline_program_and_failure_diagnostics() -> None:
@@ -632,6 +688,32 @@ def test_deploy_passes_typed_configuration_and_reports_create_or_replace() -> No
     client.pipelines["orders"].program_code = "CREATE MATERIALIZED VIEW totals AS SELECT 2"
     assert backend.deployed_program_identity("orders") == deployment_identity
     assert backend.deployed_program_matches("orders", program) is False
+
+
+def test_deploy_verifies_declared_output_contract_against_causal_compiler_info() -> None:
+    client = _Client(program_info_data=_matching_program_info())
+    backend = _backend(client=client)
+    program = _program(output_contract=True)
+
+    backend.deploy(program, deployment_identity="d" * 64, wait=True)
+
+    assert client.pipelines["orders"].program_info_calls == 1
+
+
+def test_deploy_rejects_unverified_or_mismatched_output_contract() -> None:
+    client = _Client(program_info_data=_matching_program_info(nullable=True))
+    backend = _backend(client=client)
+    program = _program(output_contract=True)
+
+    with pytest.raises(CompilationError, match="schema/key contract"):
+        backend.deploy(program, deployment_identity="d" * 64, wait=True)
+
+    untouched = _Client(program_info_data=_matching_program_info())
+    backend = _backend(client=untouched)
+    with pytest.raises(CompilationError, match=r"require deploy\(wait=True\)"):
+        backend.deploy(program, deployment_identity="d" * 64, wait=False)
+    assert untouched.pipelines == {}
+    assert untouched.put_calls == []
 
 
 def test_causal_put_retains_explicit_runtime_nulls_dropped_by_sdk(
@@ -901,6 +983,41 @@ def test_lifecycle_delete_and_missing_pipeline_contract() -> None:
     assert backend.delete("missing", missing_ok=True).existed is False
     with pytest.raises(PipelineNotFoundError):
         backend.start("missing")
+
+
+def test_exact_delete_fences_physical_identity_and_stopped_state() -> None:
+    pipeline = _Pipeline(state="STOPPED")
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+    exact = BackendPipelineIdentity(
+        pipeline_id=pipeline.id,
+        pipeline_version=pipeline.version,
+    )
+
+    deleted = backend.delete_exact(
+        "orders",
+        expected_backend_identity=exact,
+        clear_storage=False,
+    )
+
+    assert deleted.existed is True
+    assert deleted.storage_cleared is False
+    assert pipeline.calls == [("delete", {"clear_storage": False})]
+
+    pipeline.calls.clear()
+    with pytest.raises(BackendAuthenticationError, match="physical identity changed"):
+        backend.delete_exact(
+            "orders",
+            expected_backend_identity=BackendPipelineIdentity(
+                pipeline_id="22222222-2222-4222-8222-222222222222",
+                pipeline_version=1,
+            ),
+        )
+    assert pipeline.calls == []
+
+    pipeline.state = "RUNNING"
+    with pytest.raises(InvalidPipelineStateError, match="requires a stopped pipeline"):
+        backend.delete_exact("orders", expected_backend_identity=exact)
+    assert pipeline.calls == []
 
 
 @pytest.mark.parametrize(
@@ -1905,4 +2022,5 @@ def test_installed_0324_sdk_exposes_the_adapter_contract(
     assert callable(bindings.client_type)
     assert callable(bindings.builder_type)
     assert callable(bindings.pipeline_type.get)
+    assert callable(bindings.pipeline_type.program_info)
     assert callable(bindings.pipeline_type.query_arrow_dicts)

@@ -205,6 +205,17 @@ class Backend(Protocol):
 
         ...
 
+    def delete_exact(
+        self,
+        pipeline_name: str,
+        *,
+        expected_backend_identity: BackendPipelineIdentity,
+        clear_storage: bool = True,
+    ) -> DeletionResult:
+        """Delete only the locally serialized exact physical/version object."""
+
+        ...
+
     def query(self, pipeline_name: str, sql: str) -> QueryResult:
         """Execute one bounded, ordered ``SELECT *`` against a materialized relation.
 

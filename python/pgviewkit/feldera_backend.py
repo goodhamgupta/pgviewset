@@ -69,6 +69,8 @@ from .models import (
     thaw_json,
 )
 from .postgres import redact_connector_secrets
+from .schema import OutputSchema, ViewKey, verify_output_contracts
+from .sql import AdHocSql
 
 _DEPLOYMENT_IDENTITY_TAG_PREFIXES = ("pgviewkit.di1.", "pgviewkit.di2.")
 _DEPLOYMENT_IDENTITY_TAG_PART_LENGTH = 32
@@ -547,6 +549,7 @@ def _load_sdk_bindings() -> _SDKBindings:
         "pause",
         "stop",
         "delete",
+        "program_info",
     )
     missing = [
         name
@@ -850,7 +853,7 @@ def _read_query_tokens(sql: str) -> tuple[tuple[str, str, int], ...]:
     return tuple(tokens)
 
 
-def _validate_bounded_select(sql: str) -> str:
+def _validate_bounded_select(sql: str) -> AdHocSql:
     """Accept one bounded, ordered SELECT and reject every mutation surface."""
 
     normalized = sql.strip()
@@ -917,7 +920,7 @@ def _validate_bounded_select(sql: str) -> str:
     limit = int(limit_text)
     if not 1 <= limit <= _MAX_QUERY_ROWS:
         raise ValueError(f"query LIMIT must be between 1 and {_MAX_QUERY_ROWS}")
-    return normalized
+    return AdHocSql(normalized)
 
 
 class FelderaBackend(Backend):
@@ -1480,6 +1483,55 @@ class FelderaBackend(Backend):
             )
         return response
 
+    @staticmethod
+    def _declared_output_contracts(
+        program: CompiledProgram,
+    ) -> dict[str, tuple[OutputSchema, ViewKey]]:
+        """Return compiler-verifiable contracts for explicitly managed outputs."""
+
+        contracts: dict[str, tuple[OutputSchema, ViewKey]] = {}
+        for view in program.views:
+            if view.output_schema is None:
+                continue
+            if view.key is None:
+                raise CompilationError(
+                    f"view {view.name!r} declares output_schema without a stable key",
+                    pipeline_name=program.name,
+                )
+            contracts[view.name] = (view.output_schema, view.key)
+        return contracts
+
+    def _verify_compiled_output_contracts(
+        self,
+        pipeline: Any,
+        program: CompiledProgram,
+        contracts: Mapping[str, tuple[OutputSchema, ViewKey]],
+    ) -> None:
+        """Authenticate served relation shape against causal compiler output."""
+
+        if not contracts:
+            return
+        program_info = getattr(pipeline, "program_info", None)
+        if not callable(program_info):
+            raise UnsupportedSDKVersionError(
+                f"Unsupported Feldera SDK {self._sdk.version}: "
+                "Pipeline.program_info is required for output contracts.",
+                operation="deploy",
+            )
+        try:
+            raw_program_info = program_info()
+            if not isinstance(raw_program_info, Mapping):
+                raise ValueError("program_info is not an object")
+            verify_output_contracts(raw_program_info, contracts)
+        except (TypeError, ValueError) as exc:
+            public_error = CompilationError(
+                "compiled output does not satisfy the declared schema/key contract "
+                "(details redacted)",
+                pipeline_name=program.name,
+            )
+            del exc
+            _raise_detached(public_error)
+
     def deploy(
         self,
         program: CompiledProgram,
@@ -1489,6 +1541,12 @@ class FelderaBackend(Backend):
         wait: bool = True,
     ) -> DeploymentResult:
         self._validate_deployment_identity(deployment_identity)
+        output_contracts = self._declared_output_contracts(program)
+        if output_contracts and not wait:
+            raise CompilationError(
+                "declared output contracts require deploy(wait=True)",
+                pipeline_name=program.name,
+            )
         previous = self.status(program.name)
         existed = previous.state is not PipelineState.NOT_FOUND
         builder = self._builder(program, deployment_identity)
@@ -1560,10 +1618,15 @@ class FelderaBackend(Backend):
                             "causal compilation waiting is unavailable.",
                             operation="deploy",
                         )
-                    wait_for_compilation(
+                    compiled_pipeline = wait_for_compilation(
                         program.name,
                         expected_program_version=program_version,
                         timeout_s=self._compilation_timeout,
+                    )
+                    self._verify_compiled_output_contracts(
+                        compiled_pipeline,
+                        program,
+                        output_contracts,
                     )
                 current = self.status(program.name)
         except UnsupportedSDKVersionError:
@@ -2015,6 +2078,73 @@ class FelderaBackend(Backend):
                 method(clear_storage=clear_storage)
         except Exception as exc:
             self._raise_translated(exc, operation="delete", pipeline_name=pipeline_name)
+        return DeletionResult(
+            pipeline_name=pipeline_name,
+            existed=True,
+            storage_cleared=clear_storage,
+        )
+
+    def delete_exact(
+        self,
+        pipeline_name: str,
+        *,
+        expected_backend_identity: BackendPipelineIdentity,
+        clear_storage: bool = True,
+    ) -> DeletionResult:
+        """Fence observation and deletion against all local SDK callers.
+
+        Feldera 0.324 has no conditional-delete endpoint.  PgViewKit therefore
+        serializes the physical/version observation and the SDK delete call in
+        one process-wide SDK critical section; the PostgreSQL controller lease
+        supplies the cross-process half of the fence.
+        """
+
+        if not isinstance(expected_backend_identity, BackendPipelineIdentity):
+            raise TypeError("expected_backend_identity must be BackendPipelineIdentity")
+        try:
+            with self._sdk_call_lock:
+                pipeline = self._sdk.pipeline_type.get(pipeline_name, self._client)
+                live = getattr(pipeline, "_inner", pipeline)
+                pipeline_id = getattr(live, "id", None)
+                pipeline_version = getattr(live, "version", None)
+                if (
+                    isinstance(pipeline_id, str)
+                    and isinstance(pipeline_version, int)
+                    and not isinstance(pipeline_version, bool)
+                ):
+                    observed_identity = BackendPipelineIdentity(
+                        pipeline_id=pipeline_id,
+                        pipeline_version=pipeline_version,
+                    )
+                else:
+                    observed_identity = None
+                if observed_identity != expected_backend_identity:
+                    raise BackendAuthenticationError(
+                        "pipeline physical identity changed before exact deletion",
+                        operation="delete_exact",
+                        pipeline_name=pipeline_name,
+                        error_code="PGVK_BACKEND_IDENTITY_DRIFT",
+                    )
+                previous = self.status(pipeline_name)
+                if previous.state is not PipelineState.STOPPED:
+                    raise InvalidPipelineStateError(
+                        "exact deletion requires a stopped pipeline",
+                        operation="delete_exact",
+                        pipeline_name=pipeline_name,
+                        details={"state": previous.state.value},
+                    )
+                method = getattr(pipeline, "delete", None)
+                if not callable(method) or not _accepts_keyword(method, "clear_storage"):
+                    raise UnsupportedSDKVersionError(
+                        f"Unsupported Feldera SDK {self._sdk.version}: "
+                        "Pipeline.delete(clear_storage=...) is required.",
+                        operation="delete_exact",
+                    )
+                method(clear_storage=clear_storage)
+        except PGViewKitError:
+            raise
+        except Exception as exc:
+            self._raise_translated(exc, operation="delete_exact", pipeline_name=pipeline_name)
         return DeletionResult(
             pipeline_name=pipeline_name,
             existed=True,
