@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 
 from pgviewkit import ColumnSpec, MaterializedView, PipelineSpec, PostgresCDCConfig
+from pgviewkit.sql import ProgramSql
 
 from ._shared import (
     CONTROLLER_ADMISSION_WARNING,
@@ -75,7 +76,7 @@ def build_pipeline_spec(cdc: PostgresCDCConfig) -> PipelineSpec:
     )
     shortest_paths = MaterializedView(
         name="tutorial11_shortest_paths",
-        query="""
+        query=ProgramSql("""
             SELECT
                 candidates."start_node" AS "start_node",
                 candidates."end_node" AS "end_node",
@@ -113,7 +114,7 @@ def build_pipeline_spec(cdc: PostgresCDCConfig) -> PipelineSpec:
             GROUP BY
                 candidates."start_node",
                 candidates."end_node"
-        """,
+        """),
         description=(
             "Recursive minimum non-empty path by (cumulative_weight, hop_count). "
             "The audited tutorial domain requires strictly positive edge weights."

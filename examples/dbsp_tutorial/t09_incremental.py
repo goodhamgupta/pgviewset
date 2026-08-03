@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 
 from .constants import BATCH_SIZE
-from .domain import IncrementalStep, TopMonth, Vaccination
+from .domain import IncrementalStep, SignedTopMonth, TopMonth, Vaccination
 from .oracle import batches, signed_top_three_diff, tutorial_9
 from .source import AsyncConnectable, insert_vaccination_rows_async
 from .t07_topk import VIEW_NAME as TOP_THREE_VIEW_NAME
@@ -33,7 +33,7 @@ async def insert_input_batch_async(
 def snapshot_diff(
     previous: Sequence[TopMonth],
     current: Sequence[TopMonth],
-):
+) -> tuple[SignedTopMonth, ...]:
     """Return the signed Z-set delta between two independently read snapshots."""
 
     return signed_top_three_diff(previous, current)

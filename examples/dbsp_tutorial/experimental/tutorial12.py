@@ -14,9 +14,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
-from typing import TypeAlias
+from typing import TypeAlias, cast
 
 from pgviewkit import ColumnSpec, MaterializedView, PipelineSpec, PostgresCDCConfig
+from pgviewkit.sql import ProgramSql
 
 from ._shared import (
     CONTROLLER_ADMISSION_WARNING,
@@ -187,7 +188,7 @@ def build_pipeline_spec(
 
     var_points_to = MaterializedView(
         name="tutorial12_var_points_to",
-        query="""
+        query=ProgramSql("""
             SELECT a."var" AS "var", a."obj" AS "obj"
             FROM "tutorial12_alloc" AS a
             UNION
@@ -204,12 +205,12 @@ def build_pipeline_spec(
               ON calls."meth" = formal."meth"
             JOIN "tutorial12_var_points_to" AS argument_points
               ON actual."arg" = argument_points."var"
-        """,
+        """),
         description="Mutually recursive VarPointsTo relation from tutorial 12.",
     )
     call_graph = MaterializedView(
         name="tutorial12_call_graph",
-        query="""
+        query=ProgramSql("""
             SELECT vc."site" AS "site", dispatch."meth" AS "meth"
             FROM "tutorial12_virtual_call" AS vc
             JOIN "tutorial12_var_points_to" AS receiver_points
@@ -219,7 +220,7 @@ def build_pipeline_spec(
             JOIN "tutorial12_dispatch" AS dispatch
               ON heap."ty" = dispatch."ty"
              AND vc."sig" = dispatch."sig"
-        """,
+        """),
         description="Mutually recursive CallGraph relation from tutorial 12.",
     )
     return PipelineSpec(
@@ -277,13 +278,13 @@ def _apply_source_step(state: SourceState, step: SourceStep) -> None:
 
 
 def _fixed_point(state: SourceState) -> tuple[set[Pair], set[Pair]]:
-    alloc = set(state["alloc"])
-    assign = set(state["assign"])
-    virtual_call = set(state["virtual_call"])
-    heap_type = set(state["heap_type"])
-    dispatch = set(state["dispatch"])
-    actual_arg = set(state["actual_arg"])
-    formal_param = set(state["formal_param"])
+    alloc = set(cast(PairState, state["alloc"]))
+    assign = set(cast(PairState, state["assign"]))
+    virtual_call = set(cast(TripleState, state["virtual_call"]))
+    heap_type = set(cast(PairState, state["heap_type"]))
+    dispatch = set(cast(TripleState, state["dispatch"]))
+    actual_arg = set(cast(PairState, state["actual_arg"]))
+    formal_param = set(cast(PairState, state["formal_param"]))
 
     var_points_to: set[Pair] = set()
     call_graph: set[Pair] = set()

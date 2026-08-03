@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 
 from pgviewkit import ColumnSpec, MaterializedView, PipelineSpec, PostgresCDCConfig
+from pgviewkit.sql import ProgramSql
 
 from ._shared import (
     CONTROLLER_ADMISSION_WARNING,
@@ -75,7 +76,7 @@ def build_pipeline_spec(cdc: PostgresCDCConfig) -> PipelineSpec:
     )
     paths = MaterializedView(
         name="tutorial10_paths",
-        query="""
+        query=ProgramSql("""
             SELECT
                 e."from_node" AS "start_node",
                 e."to_node" AS "end_node",
@@ -91,7 +92,7 @@ def build_pipeline_spec(cdc: PostgresCDCConfig) -> PipelineSpec:
             FROM "tutorial10_paths" AS p
             JOIN "tutorial10_edges" AS e
               ON p."end_node" = e."from_node"
-        """,
+        """),
         description=(
             "Recursive weighted path closure. Do not add the optional tutorial "
             "cycle: this relation would not converge."
