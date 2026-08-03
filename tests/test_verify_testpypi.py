@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 import pytest
 from scripts import verify_testpypi
 
-VERSIONS = ("0.1.0a1", "0.2.0a1", "0.3.0a1")
+VERSIONS = ("0.1.0a1", "0.2.0a1", "0.3.0a1", "0.4.0a1")
 
 
 def _make_dist(tmp_path: Path, versions: tuple[str, ...] = VERSIONS) -> Path:

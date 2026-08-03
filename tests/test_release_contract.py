@@ -18,9 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_source_identity_matches_project() -> None:
     identity = read_identity(ROOT)
 
-    assert identity == ReleaseIdentity(name="pgviewkit", version="0.3.0a1")
-    assert identity.wheel == "pgviewkit-0.3.0a1-py3-none-any.whl"
-    assert identity.sdist == "pgviewkit-0.3.0a1.tar.gz"
+    assert identity == ReleaseIdentity(name="pgviewkit", version="0.4.0a1")
+    assert identity.wheel == "pgviewkit-0.4.0a1-py3-none-any.whl"
+    assert identity.sdist == "pgviewkit-0.4.0a1.tar.gz"
 
 
 def test_stable_release_rejects_prerelease() -> None:
