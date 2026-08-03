@@ -20,6 +20,7 @@ readonly DATABASE_SENTINEL="pgviewkit-local-disposable-database-20260725"
 readonly DESTRUCTIVE_DATABASE_ACK="RESET_EXPLICIT_SENTINEL_DATABASE"
 readonly BUILD_OBSERVATIONS_PATH="/home/ubuntu/feldera/pgviewkit-test-overlay/build-observations.json"
 readonly ATTEST_TOOL="${ROOT_DIR}/tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py"
+readonly TEST_SHARD="${PGVIEWKIT_E2E_TEST_SHARD:-all}"
 
 fail() {
   printf 'verified overlay E2E refused: %s\n' "$*" >&2
@@ -54,6 +55,30 @@ if [[ "${PGVIEWKIT_ENABLE_TEST_OVERLAY:-}" != "1" ]]; then
 fi
 command -v podman >/dev/null || fail "podman is required"
 command -v uv >/dev/null || fail "uv is required"
+
+# GitHub runs the two state-independent halves on separate native ARM64
+# runners.  Keep an explicit, fail-closed manifest here so a misspelled or new
+# shard cannot silently reduce the positive gate.  The default remains the
+# complete local suite.
+case "${TEST_SHARD}" in
+  all)
+    TEST_TARGETS=(
+      tests/e2e/test_chinook_cdc.py
+      tests/e2e/test_dbsp_tutorial.py
+    )
+    ;;
+  chinook)
+    TEST_TARGETS=(
+      tests/e2e/test_chinook_cdc.py::test_chinook_postgres_cdc_reaches_quiescent_batch_equality
+    )
+    ;;
+  dbsp-tutorial)
+    TEST_TARGETS=(tests/e2e/test_dbsp_tutorial.py)
+    ;;
+  *)
+    fail "PGVIEWKIT_E2E_TEST_SHARD must be 'all', 'chinook', or 'dbsp-tutorial'"
+    ;;
+esac
 
 # Runtime identity is public evidence, never a secret. CI may source these
 # assertions from public repository variables, but they may not weaken the
@@ -210,7 +235,10 @@ PGVIEWKIT_E2E_PIPELINE_NAME="${PIPELINE_NAME}" \
 PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_RUNTIME="${DESTRUCTIVE_ACK}" \
 PGVIEWKIT_E2E_DATABASE_SENTINEL="${DATABASE_SENTINEL}" \
 PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_DATABASE="${DESTRUCTIVE_DATABASE_ACK}" \
-  uv run pytest -m e2e -vv -o junit_family=legacy --junitxml="${JUNIT_XML}"
+  uv run pytest "${TEST_TARGETS[@]}" -m e2e -vv \
+    --durations=20 \
+    -o junit_family=legacy \
+    --junitxml="${JUNIT_XML}"
 
 uv_python "${ATTEST_TOOL}" validate-junit \
   --test-report "${JUNIT_XML}" \
@@ -226,7 +254,7 @@ uv_python "${ATTEST_TOOL}" generate \
   --engine podman \
   --image "${IMAGE_REF}" \
   --test-result passed \
-  --test-command "PGVIEWKIT_ENABLE_TEST_OVERLAY=1 ./scripts/run_verified_overlay_e2e.sh" \
+  --test-command "PGVIEWKIT_ENABLE_TEST_OVERLAY=1 PGVIEWKIT_E2E_TEST_SHARD=${TEST_SHARD} ./scripts/run_verified_overlay_e2e.sh" \
   --test-report "${JUNIT_XML}" \
   --sbom "${SBOM_JSON}" \
   --output "${ATTESTATION_JSON}" \

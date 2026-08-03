@@ -15,6 +15,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  packages: read
 
 # The tested pipeline and database are local to the runner. The workflow pulls
 # one prebuilt test-only image by immutable digest and never rebuilds it.
@@ -23,11 +25,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verified-positive:
+  verified_positive_shard:
+    name: Verify ${{ matrix.shard }}
     # The locked overlay and stock identity are Linux/ARM64. Native execution
     # avoids silently testing a different platform under emulation.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard:
+          - chinook
+          - dbsp-tutorial
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -50,6 +60,16 @@ jobs:
       - name: Install locked Python environment
         run: uv sync --locked --all-extras --dev
 
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          podman login ghcr.io \
+            --username "${GITHUB_ACTOR}" \
+            --password-stdin <<<"${GHCR_TOKEN}"
+
       - name: Pull locked test-only Feldera overlay
         env:
           OVERLAY_IMAGE: ${{ inputs.overlay-image || vars.PGVIEWKIT_TEST_OVERLAY_IMAGE }}
@@ -65,10 +85,11 @@ jobs:
 
       - name: Run verified positive CDC gate
         env:
+          PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}
           PGVIEWKIT_ENABLE_TEST_OVERLAY: "1"
-          PGVIEWKIT_E2E_JUNIT_XML: evidence/verified-positive-e2e.xml
-          PGVIEWKIT_E2E_SBOM_JSON: evidence/pgviewkit-feldera-overlay.cdx.json
-          PGVIEWKIT_E2E_ATTESTATION_JSON: evidence/pgviewkit-feldera-overlay.attestation.json
+          PGVIEWKIT_E2E_JUNIT_XML: evidence/verified-positive-${{ matrix.shard }}.xml
+          PGVIEWKIT_E2E_SBOM_JSON: evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.cdx.json
+          PGVIEWKIT_E2E_ATTESTATION_JSON: evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.attestation.json
           # Runtime identity is public evidence. Repository variables can make
           # it explicit in an environment without treating identity as secret;
           # the runner rejects values that differ from the source lock.
@@ -78,17 +99,54 @@ jobs:
           PGVIEWKIT_E2E_EXPECTED_PLATFORM: ${{ vars.PGVIEWKIT_E2E_EXPECTED_PLATFORM || 'linux/arm64' }}
         run: ./scripts/run_verified_overlay_e2e.sh
 
-      - name: Upload verified evidence
+      - name: Upload shard evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pgviewkit-verified-positive-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pgviewkit-verified-positive-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            evidence/verified-positive-e2e.xml
-            evidence/pgviewkit-feldera-overlay.cdx.json
-            evidence/pgviewkit-feldera-overlay.attestation.json
+            evidence/verified-positive-${{ matrix.shard }}.xml
+            evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.cdx.json
+            evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.attestation.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
       - name: Stop Podman API service
         if: always()
         run: bash scripts/ci_podman_service.sh stop
+
+  verified-positive:
+    name: Assemble complete verified evidence
+    needs: verified_positive_shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download both successful shards
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgviewkit-verified-positive-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence
+          merge-multiple: true
+
+      - name: Require the complete evidence set
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for shard in chinook dbsp-tutorial; do
+            test -s "evidence/verified-positive-${shard}.xml"
+            test -s "evidence/pgviewkit-feldera-overlay-${shard}.cdx.json"
+            test -s "evidence/pgviewkit-feldera-overlay-${shard}.attestation.json"
+          done
+
+      - name: Upload complete verified evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgviewkit-verified-positive-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            evidence/verified-positive-chinook.xml
+            evidence/verified-positive-dbsp-tutorial.xml
+            evidence/pgviewkit-feldera-overlay-chinook.cdx.json
+            evidence/pgviewkit-feldera-overlay-dbsp-tutorial.cdx.json
+            evidence/pgviewkit-feldera-overlay-chinook.attestation.json
+            evidence/pgviewkit-feldera-overlay-dbsp-tutorial.attestation.json
+          if-no-files-found: error
+          retention-days: 14

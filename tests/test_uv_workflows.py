@@ -220,8 +220,13 @@ def test_verified_positive_pulls_prebuilt_test_only_overlay() -> None:
     )
 
     assert "PGVIEWKIT_TEST_OVERLAY_IMAGE" in workflow
+    assert "packages: read" in workflow
+    assert "podman login ghcr.io" in workflow
     assert "podman pull --platform linux/arm64" in workflow
     assert "podman build" not in workflow
+    assert "max-parallel: 2" in workflow
+    assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
+    assert "needs: verified_positive_shard" in workflow
     assert "packages: write" in builder
     assert "ghcr.io/${{ github.repository_owner }}/pgviewkit-feldera-test" in builder
     assert "podman build" in builder

@@ -499,6 +499,8 @@ def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence()
     workflow = (REPOSITORY_ROOT / ".github/workflows/verified-positive.yml").read_text()
 
     assert "permissions:\n  contents: read" in workflow
+    assert "actions: read" in workflow
+    assert "packages: read" in workflow
     assert "runs-on: ubuntu-24.04-arm" in workflow
     assert "secrets." not in workflow
     assert workflow.count("actions/checkout@") == workflow.count("persist-credentials: false")
@@ -511,9 +513,19 @@ def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence()
         "run: ./scripts/run_verified_overlay_e2e.sh"
     )
     assert "if: always()\n        run: bash scripts/ci_podman_service.sh stop" in workflow
-    assert "evidence/verified-positive-e2e.xml" in workflow
-    assert "evidence/pgviewkit-feldera-overlay.cdx.json" in workflow
-    assert "evidence/pgviewkit-feldera-overlay.attestation.json" in workflow
+    assert "matrix:\n        shard:\n          - chinook\n          - dbsp-tutorial" in workflow
+    assert "max-parallel: 2" in workflow
+    assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
+    assert "evidence/verified-positive-${{ matrix.shard }}.xml" in workflow
+    assert "evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.cdx.json" in workflow
+    assert (
+        "evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.attestation.json"
+        in workflow
+    )
+    assert "needs: verified_positive_shard" in workflow
+    assert "merge-multiple: true" in workflow
+    assert "evidence/verified-positive-chinook.xml" in workflow
+    assert "evidence/verified-positive-dbsp-tutorial.xml" in workflow
     assert workflow.count("run: ./scripts/run_verified_overlay_e2e.sh") == 1
     assert "attest-overlay.py" not in workflow
 
@@ -543,3 +555,27 @@ def test_verified_runner_preserves_properties_and_validates_new_junit() -> None:
     assert "PGVIEWKIT_E2E_ATTESTATION_JSON" in runner
     assert "resolve-output" in runner
     assert "--require-passed" in runner
+    assert 'readonly TEST_SHARD="${PGVIEWKIT_E2E_TEST_SHARD:-all}"' in runner
+    assert (
+        "tests/e2e/test_chinook_cdc.py::"
+        "test_chinook_postgres_cdc_reaches_quiescent_batch_equality"
+    ) in runner
+    assert "TEST_TARGETS=(tests/e2e/test_dbsp_tutorial.py)" in runner
+    assert 'pytest "${TEST_TARGETS[@]}" -m e2e' in runner
+    assert "--durations=20" in runner
+    assert "PGVIEWKIT_E2E_TEST_SHARD=${TEST_SHARD}" in runner
+
+
+def test_verified_shards_cover_every_positive_e2e_module() -> None:
+    runner = (REPOSITORY_ROOT / "scripts/run_verified_overlay_e2e.sh").read_text()
+    e2e_modules = {
+        path.relative_to(REPOSITORY_ROOT).as_posix()
+        for path in (REPOSITORY_ROOT / "tests" / "e2e").glob("test_*.py")
+        if "@pytest.mark.e2e" in path.read_text(encoding="utf-8")
+    }
+
+    assert e2e_modules == {
+        "tests/e2e/test_chinook_cdc.py",
+        "tests/e2e/test_dbsp_tutorial.py",
+    }
+    assert all(module in runner for module in e2e_modules)
