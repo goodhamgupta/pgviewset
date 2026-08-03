@@ -10,13 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 __all__ = [
     "FelderaField",
-    "FelderaOutputRelation",
     "FelderaSqlType",
     "FelderaType",
     "OutputSchema",
     "ViewKey",
-    "parse_program_info_outputs",
-    "verify_output_contracts",
 ]
 
 

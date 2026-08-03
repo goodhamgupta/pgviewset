@@ -2,11 +2,9 @@
 
 from .async_controller import (
     AsyncControllerLock,
-    AsyncDeploymentController,
     AsyncDeploymentLedger,
 )
 from .async_inspection import (
-    AsyncDeploymentInspector,
     AsyncPostgresDeploymentLedgerReader,
     AsyncReadableDeploymentLedger,
 )
@@ -43,11 +41,13 @@ from .controller import (
     ControllerLock,
     ControllerOwnershipError,
     DeploymentAdmission,
+    DeploymentCompletionReceipt,
     DeploymentController,
     DeploymentGenerationConflictError,
     DeploymentLedger,
     DeploymentLedgerError,
     DeploymentManifest,
+    DeploymentTransition,
     PostgresAdvisoryLock,
     PostgresDeploymentLedger,
     PostgresPreflightEvidence,
@@ -73,6 +73,12 @@ from .errors import (
     SubscriptionOverflowError,
     UnsupportedRuntimeCapabilityError,
     UnsupportedSDKVersionError,
+)
+from .execution import (
+    AsyncExecutionClosedError,
+    AsyncExecutionPool,
+    AsyncExecutionState,
+    AsyncExecutionTimeoutError,
 )
 from .fastapi import HealthResponse, ViewsResponse, create_lifespan, create_router
 from .feldera_backend import FelderaBackend
@@ -176,6 +182,13 @@ from .postgres import (
     validate_logical_replication,
     validate_logical_replication_async,
 )
+from .schema import (
+    FelderaField,
+    FelderaSqlType,
+    FelderaType,
+    OutputSchema,
+    ViewKey,
+)
 from .service import PGViewService, PGViewServiceState, StreamingWorkerOwnership
 from .source_contract import (
     CompiledSourceContract,
@@ -188,6 +201,7 @@ from .source_contract import (
     diff_source_contracts,
     source_contract_fingerprint,
 )
+from .sql import AdHocSql, ProgramSql
 from .sqlalchemy import (
     FelderaColumn,
     SchemaDiagnostic,
@@ -209,10 +223,13 @@ from .sqlalchemy import (
 __version__ = "0.3.0a1"
 
 __all__ = [
+    "AdHocSql",
     "AsyncControllerLock",
-    "AsyncDeploymentController",
-    "AsyncDeploymentInspector",
     "AsyncDeploymentLedger",
+    "AsyncExecutionClosedError",
+    "AsyncExecutionPool",
+    "AsyncExecutionState",
+    "AsyncExecutionTimeoutError",
     "AsyncPostgresAdvisoryLock",
     "AsyncPostgresConnectable",
     "AsyncPostgresConnectionResolver",
@@ -247,6 +264,7 @@ __all__ = [
     "ControllerOwnershipError",
     "DeletionResult",
     "DeploymentAdmission",
+    "DeploymentCompletionReceipt",
     "DeploymentController",
     "DeploymentDisposition",
     "DeploymentGenerationConflictError",
@@ -258,8 +276,12 @@ __all__ = [
     "DeploymentLedgerRecord",
     "DeploymentManifest",
     "DeploymentResult",
+    "DeploymentTransition",
     "FelderaBackend",
     "FelderaColumn",
+    "FelderaField",
+    "FelderaSqlType",
+    "FelderaType",
     "FrozenJSONMap",
     "FrozenModel",
     "HealthResponse",
@@ -283,6 +305,7 @@ __all__ = [
     "OperationObserver",
     "OperationOutcome",
     "OperationSpan",
+    "OutputSchema",
     "PGViewKitError",
     "PGViewService",
     "PGViewServiceState",
@@ -312,6 +335,7 @@ __all__ = [
     "PreparationBlocker",
     "PreparationPreflightSummary",
     "PreparedNativePostgresPipeline",
+    "ProgramSql",
     "ProgramState",
     "QueryExecutionError",
     "QueryResult",
@@ -345,6 +369,7 @@ __all__ = [
     "UnsupportedPostgresTypeError",
     "UnsupportedRuntimeCapabilityError",
     "UnsupportedSDKVersionError",
+    "ViewKey",
     "ViewsResponse",
     "__version__",
     "build_postgres_cdc_connector",

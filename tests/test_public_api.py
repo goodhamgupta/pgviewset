@@ -9,6 +9,12 @@ import pytest
 import pgviewkit
 
 PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
+    "pgviewkit.execution": (
+        "AsyncExecutionClosedError",
+        "AsyncExecutionPool",
+        "AsyncExecutionState",
+        "AsyncExecutionTimeoutError",
+    ),
     "pgviewkit.async_controller": (
         "AsyncControllerLock",
         "AsyncDeploymentController",
@@ -72,11 +78,16 @@ PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "ControllerLock",
         "ControllerOwnershipError",
         "DeploymentAdmission",
+        "DeploymentCheckpoint",
+        "DeploymentCompletionReceipt",
         "DeploymentController",
         "DeploymentGenerationConflictError",
         "DeploymentLedger",
         "DeploymentLedgerError",
         "DeploymentManifest",
+        "DeploymentOperationKind",
+        "DeploymentPhase",
+        "DeploymentTransition",
         "PostgresAdvisoryLock",
         "PostgresDeploymentLedger",
         "PostgresPreflightEvidence",
@@ -196,6 +207,14 @@ PUBLIC_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "PGViewServiceState",
         "StreamingWorkerOwnership",
     ),
+    "pgviewkit.schema": (
+        "FelderaField",
+        "FelderaSqlType",
+        "FelderaType",
+        "OutputSchema",
+        "ViewKey",
+    ),
+    "pgviewkit.sql": ("AdHocSql", "ProgramSql"),
     "pgviewkit.source_contract": (
         "CompiledSourceContract",
         "ContractColumn",
@@ -231,6 +250,8 @@ def test_package_root_exports_are_unique_and_resolve() -> None:
     assert len(pgviewkit.__all__) == len(set(pgviewkit.__all__))
     assert all(not name.startswith("_") or name == "__version__" for name in pgviewkit.__all__)
     assert all(getattr(pgviewkit, name) is not None for name in pgviewkit.__all__)
+    assert "AsyncDeploymentController" not in pgviewkit.__all__
+    assert "AsyncDeploymentInspector" not in pgviewkit.__all__
 
 
 @pytest.mark.parametrize(
