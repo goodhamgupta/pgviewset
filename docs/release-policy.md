@@ -27,6 +27,27 @@ Each stable release records:
 The release job builds one artifact set. TestPyPI and PyPI receive those exact
 files. The job does not rebuild between registries.
 
+## Current alpha qualification
+
+The next TestPyPI artifact set is not dispatched while the verified-positive
+gate is incomplete. That gate runs the exact `chinook`, `dbsp-safe`,
+`dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and `dbsp-t12` testcase allocations in six
+fresh Podman stacks and assembles exactly 18 authenticated evidence files.
+Every shard result and source-controlled JUnit testcase identity is mandatory;
+parallel or isolated execution does not waive a tutorial 09 or tutorial 11
+failure.
+
+The current blocking observation is tutorial 09's missing Feldera CDC/view
+acknowledgement after its fifth committed 500-row batch: the count remained
+2,000 rather than 2,500 for 278.566 seconds over 748 observations. Tutorial 11
+also failed to converge in that combined run. Isolation is being used to test
+whether earlier workload state contributed, so the documentation does not
+claim a proven connector or scheduler root cause. Historical TestPyPI releases
+remain historical; publishing the next complete set requires a clean assembled
+gate. Production-native-CDC publication remains a separate closed gate until an
+official, unmodified Feldera release contains the classifier correction and
+passes the full liveness, recovery, identity, and differential suite.
+
 ## Publication
 
 GitHub Actions publishes through PyPI Trusted Publishing. The publish job uses a

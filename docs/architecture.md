@@ -607,14 +607,15 @@ That finding changes the release posture:
   durability and shutdown changes—is excluded from the overlay;
 - at provenance-lock time that PR is open, unmerged, and has red CI, so it is
   change provenance rather than upstream approval;
-- the official-image negative test plus overlay-positive Chinook differential
-  and 12-program DBSP-tutorial shards are mandatory alpha conformance gates;
+- the official-image negative test plus six isolated overlay-positive workload
+  shards covering the Chinook differential and all 12 DBSP tutorial programs
+  are mandatory alpha conformance gates;
   recursive tutorials remain outside managed-controller support;
 - the overlay is never a production candidate, default runtime, upstream
   support claim, or artifact bundled in the Python distribution;
 - a historical pre-0.4 local positive run completed on 2026-07-25 with complete
   JUnit, CycloneDX, and in-toto evidence accepted by `verify --require-passed`;
-  it does not qualify the 0.4 two-shard GHCR gate;
+  it does not qualify the 0.4 six-shard, 18-file GHCR gate;
 - production readiness remains unclaimed because that pass is test-only
   evidence for the patched diagnostic build.
 
@@ -790,12 +791,37 @@ main-only builder publishes the verified test-only ARM64 artifact as
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test` and emits its immutable manifest
 digest. The verified-positive workflow accepts only an exact
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test@sha256:<64 lowercase hex>`
-reference, resolves it once, and supplies it to two native-ARM64 Podman shards:
-`chinook` and `dbsp-tutorial`. Each shard emits its own JUnit, CycloneDX, and
-in-toto evidence. A final non-container job checks the exact six-file inventory,
-both shard commands/results/hashes, and identical manifest/platform/label/image
-observations before publishing the combined gate artifact. GHCR reuse removes
-the prior per-run overlay rebuild without weakening digest identity.
+reference, resolves it once, and supplies it to six native-ARM64 Podman shards:
+`chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and `dbsp-t12`.
+The matrix may run all six in parallel, but every job creates a fresh
+self-contained PostgreSQL/Feldera Compose stack and fresh volumes. Consequently
+a prior tutorial cannot leave connector, catalog, pipeline, or DBSP state for a
+later tutorial, and no two jobs share the fixed destructive database objects.
+
+The source-controlled shard manifest assigns seven exact pytest node IDs to
+those six shards (`dbsp-safe` owns two cases). The runner supplies only those
+node IDs, and its verifier requires the JUnit `(file, classname, name)` set to
+equal the manifest exactly. A missing, unexpected, duplicate, failed, errored,
+or skipped testcase rejects the shard. Each shard emits exactly one JUnit XML,
+one deterministic CycloneDX 1.6 SBOM, and one in-toto attestation. The final
+non-container job therefore requires exactly 18 non-empty regular files—three
+for every named shard, with no extras—and verifies each shard command, testcase
+identity/result and hashes, attestation subject, and the identical immutable
+manifest, platform, labels, config, runtime-binary, and image observations.
+Missing or inconsistent evidence and any failed matrix job reject the complete
+gate. GHCR reuse removes the prior per-run overlay rebuild without weakening
+digest identity.
+
+This split is a performance and diagnosis boundary, not a conformance waiver.
+Tutorial 09 and tutorial 11 remain mandatory. In the first pre-split hosted
+attempt, tutorial 09 committed its fifth 500-row batch but `t02_record_count`
+remained at 2,000 rather than 2,500 for 278.566 seconds (748 observations); the
+expected CDC/view acknowledgement never arrived. That is a measured Feldera
+runtime liveness symptom, not a proven root cause: the evidence does not yet
+distinguish connector acknowledgement, scheduling, or leaked prior workload
+state. Tutorial 11 also failed to converge in that attempt. Isolating both
+cases in fresh stacks determines whether prior-state interference contributed;
+it does not convert either failure into a pass or justify publication.
 
 ## Consistency contract
 
@@ -840,7 +866,7 @@ Current reference tuple:
 | Python | 3.11–3.13 | unit/type checks pass |
 | `feldera` Python SDK | 0.324.0 | adapter contract passes |
 | Official negative lane | `0.324.0`; revision `79b56b76…69214`; build ID `feldera-official-0.324.0-arm64`; platform `linux/arm64`; index `sha256:7eb67e48…50ea48`; platform manifest `sha256:6832945b…e7ae5` | capability `UNSUPPORTED`, no mutation |
-| Historical one-patch local lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; manifest `sha256:129d28cd…bd6d3` | 2026-07-25 pre-0.4 local micro-Chinook evidence only; historical and non-qualifying for the 0.4 two-shard GHCR gate |
+| Historical one-patch local lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; manifest `sha256:129d28cd…bd6d3` | 2026-07-25 pre-0.4 local micro-Chinook evidence only; historical and non-qualifying for the 0.4 six-shard, 18-file GHCR gate |
 | PostgreSQL | 17.5, image-index digest `sha256:aadf2c06…9b302`; separately acknowledged disposable target with matching pre-existing guard row | preflight/integration and batch-oracle pass; positive runs serialized |
 | Quint | 0.32.0 | parse/typecheck/model tests and simulation pass |
 
@@ -1096,9 +1122,10 @@ the positive capability, preflight, differential, modeled-safety, identity, and
 provenance gates. It must have its version, revision, build ID, platform, and
 immutable image identity recorded.
 
-The Chinook and DBSP-tutorial shards improve application-level evidence but do
-not remove any production blocker. Recursive tutorial cases remain isolated
-from managed admission. In particular, production still needs
+The six isolated Chinook/DBSP shards improve application-level evidence but do
+not remove any production blocker, and their separation does not waive a
+failure in tutorial 09 or 11. Recursive tutorial cases remain isolated from
+managed admission. In particular, production still needs
 an unmodified supported runtime, an upstream-supported native PostgreSQL CDC
 path, a documented recovery/checkpoint contract, successful checkpointed
 stop/restart, trustworthy cursor/lag/snapshot observability or a precisely

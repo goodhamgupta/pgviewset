@@ -20,6 +20,33 @@ The stable compatibility table will name exact Feldera SDK/server tuples. A
 successful compiler call does not qualify connector startup, recovery, or data
 correctness.
 
+## Current qualification block
+
+The verified-positive lane is six exact, fresh-stack Podman shards:
+`chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and `dbsp-t12`.
+All six are mandatory. The assembler accepts exactly three authenticated files
+per shard (JUnit, CycloneDX, and in-toto), requires their exact
+source-controlled testcase identities and commands, and rejects any missing,
+extra, duplicate, skipped, failed, or image-mismatched evidence. Parallelism
+reduces elapsed time and fresh stacks separate prior state; neither property
+changes the acceptance criteria.
+
+The previous combined run measured a tutorial 09 liveness failure after the
+fifth committed 500-row batch: `t02_record_count` stayed at 2,000 rather than
+2,500 for 278.566 seconds across 748 observations. The expected Feldera
+CDC/view acknowledgement did not arrive. Tutorial 11 also failed to converge.
+This evidence is sufficient to keep both tests failed, but not to assign a root
+cause among the native connector, runtime scheduling, or retained prior-test
+state. The fresh `dbsp-t09` and `dbsp-t11` shards are diagnostic isolation, not
+a waiver.
+
+Publication of the next package artifact set remains blocked until the complete
+18-file gate passes. Independently, production native PostgreSQL CDC remains
+closed until an official, unmodified Feldera runtime contains a supportable
+classifier fix and passes the same liveness, recursion, recovery, identity, and
+differential tests. Passing the private diagnostic overlay cannot satisfy that
+production requirement.
+
 ## Stable API scope
 
 The planned stable surface covers:

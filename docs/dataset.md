@@ -208,13 +208,42 @@ from remote secrets. A separate main-only native-ARM64 workflow builds and
 publishes the test-only image once to
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, recording its immutable manifest
 digest. The gate accepts only that repository with `@sha256:`, pulls it with
-Podman, and runs self-contained `chinook` and `dbsp-tutorial` Compose shards in
-parallel. Each uses its locally provisioned sentinel and fixed exact
-acknowledgements only for the destructive step. After pytest succeeds, each
-runner generates and verifies complete JUnit XML, a deterministic CycloneDX
-1.6 SBOM, and an in-toto attestation. Aggregation requires both shards to bind
-the same digest, platform, labels, SBOM, and image observation before CI uploads
-the complete evidence set.
+Podman, and may run six self-contained Compose shards in parallel. Every shard
+starts a fresh PostgreSQL/Feldera stack with fresh volumes, uses its locally
+provisioned sentinel and fixed exact acknowledgements only for the destructive
+step, and tears that stack down after the test. The shard-to-test mapping is
+source-controlled and exact:
+
+| Shard | Required pytest node IDs |
+| --- | --- |
+| `chinook` | `tests/e2e/test_chinook_cdc.py::test_chinook_postgres_cdc_reaches_quiescent_batch_equality` |
+| `dbsp-safe` | `tests/e2e/test_dbsp_tutorial.py::test_live_feldera_snapshot_rejects_duplicate_declared_view_keys`; `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorials_01_through_08_match_independent_oracles` |
+| `dbsp-t09` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs` |
+| `dbsp-t10` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorials_10_and_11_recursive_path_deltas[t10]` |
+| `dbsp-t11` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorials_10_and_11_recursive_path_deltas[t11]` |
+| `dbsp-t12` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorial_12_mutually_recursive_output_deltas` |
+
+After pytest succeeds, each runner generates and verifies
+`verified-positive-<shard>.xml`,
+`pgviewkit-feldera-overlay-<shard>.cdx.json`, and
+`pgviewkit-feldera-overlay-<shard>.attestation.json`. Aggregation accepts only
+that exact 18-file inventory. It rejects non-regular, symlinked, empty, missing,
+or extra entries; any missing, unexpected, duplicate, failed, errored, or
+skipped JUnit identity; a command that names another shard; or a mismatch in
+the digest, platform, labels, SBOM, attestation subject, runtime binary, config,
+or image observation. The assembler also requires every matrix job to succeed
+before CI uploads the complete evidence set.
+
+Fresh-stack sharding shortens the critical path and makes cross-test state
+leakage diagnosable; it does not relax the workload. Tutorial 09 and tutorial
+11 remain required. In the first hosted run before isolation, tutorial 09's
+fifth committed 500-row batch left `t02_record_count` fixed at 2,000 instead of
+2,500 for 278.566 seconds across 748 observations. This records a missing
+Feldera CDC/view acknowledgement, but does not by itself prove whether the
+native connector, runtime scheduling, or state retained from an earlier test
+was responsible. Tutorial 11 also did not converge. Both isolated shard jobs
+must pass with their exact evidence before the gate, or package publication,
+can succeed.
 
 The retained 2026-07-25 local runner completed in `216.38` seconds with one
 passing positive test, one expected profile skip, 685 deselections, and one
@@ -233,7 +262,7 @@ The auxiliary config digest is
 the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
 This is historical pre-0.4 local test-only evidence. It does not qualify the
-0.4 two-shard GHCR gate or production admission.
+0.4 six-shard, 18-file GHCR gate or production admission.
 
 The admitted positive workload expands the former
 three-source/two-view smoke case to the complete source and query catalogue

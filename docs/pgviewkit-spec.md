@@ -47,7 +47,7 @@ missing-`PostgresCdcInput` classifier hunk extracted from unmerged upstream
 [PR #6652](https://github.com/feldera/feldera/pull/6652), commit
 [`19b8d33d8b9fc15049a4b78405e2877dc06cd235`](https://github.com/feldera/feldera/commit/19b8d33d8b9fc15049a4b78405e2877dc06cd235)—and
 MUST pass the complete 11-table, 198-row positive micro-Chinook differential
-suite and all 12 DBSP tutorial programs as separate evidence shards. Recursive
+suite and all 12 DBSP tutorial programs as six isolated evidence shards. Recursive
 tutorial programs remain isolated compiler/runtime conformance and do not enter
 managed-controller support. This diagnostic
 overlay is not an upstream release or a production runtime. The PR-head commit
@@ -616,11 +616,37 @@ the local image before authenticating, publishes only
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and emits the immutable manifest
 reference. The positive gate MUST accept only
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test@sha256:<64 lowercase hex>`, resolve
-it once, pull it with Podman, and supply that exact reference to parallel
-`chinook` and `dbsp-tutorial` shards. Aggregation MUST require the exact six
-evidence files and verify both commands, JUnit results/hashes, SBOM hashes,
-attestation subjects, and identical manifest/platform/label/image observations.
-No positive shard may rebuild or select a mutable tag.
+it once, pull it with Podman, and supply that exact reference to six parallel
+shards: `chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and
+`dbsp-t12`. Each shard MUST run in a fresh self-contained PostgreSQL/Feldera
+Compose stack with fresh volumes. The exact source-controlled pytest allocation
+is one Chinook case; the duplicate-serving-key and tutorials 01–08 cases in
+`dbsp-safe`; tutorial 09; the separately addressed `[t10]` and `[t11]`
+parameter cases; and tutorial 12. No positive shard may rebuild the overlay,
+select a mutable tag, add a testcase, or omit one of those exact cases.
+
+Each shard MUST produce exactly three files named
+`verified-positive-<shard>.xml`,
+`pgviewkit-feldera-overlay-<shard>.cdx.json`, and
+`pgviewkit-feldera-overlay-<shard>.attestation.json`. Aggregation MUST require
+the exact 18 non-empty regular files with no symlinks or additional entries.
+For every shard it MUST verify that the JUnit `(file, classname, name)` set
+exactly equals the source manifest, all required cases passed, the attested
+command names that shard, the JUnit and SBOM hashes match, and the attestation
+subject and manifest/platform/label/config/runtime-binary/image observations
+are identical across all six shards. Any missing, unexpected, duplicate,
+failed, errored, skipped, malformed, or identity-mismatched evidence, or any
+non-successful matrix job, MUST fail the complete gate closed.
+
+Parallel fresh-stack sharding is only a performance and diagnostic change. It
+MUST NOT waive tutorial 09 or tutorial 11 after a failed combined run. In that
+observed run, tutorial 09 committed a fifth 500-row batch, but
+`t02_record_count` remained at 2,000 instead of 2,500 for 278.566 seconds over
+748 observations; the expected Feldera CDC/view acknowledgement did not arrive.
+Tutorial 11 also failed to converge. The observation establishes a liveness
+failure, but not whether its root cause is the connector, runtime scheduling,
+or state retained from a preceding workload. Only a passed isolated shard with
+the exact evidence above can satisfy either obligation.
 
 The overlay build/run MUST emit and retain provenance containing the upstream
 version/revision, base index and resolved platform-manifest digests, broad
@@ -664,10 +690,15 @@ of the following is true:
   terminal forced stop, or safe cleanup fails;
 - the overlay is proposed for production use.
 
-An official, supported release containing the fix retires the overlay and MUST
-be tested as a new, unmodified runtime identity. Failure of the one-patch
-experiment does not authorize a growing private fork; another ingestion path is
-a new architecture decision.
+An official, supported release containing the classifier fix retires the
+overlay and MUST be tested as a new, unmodified runtime identity. It must also
+pass the same transaction-fenced liveness, recursion, recovery, and differential
+gates; the current tutorial 09 symptom is not explained away by classifier
+admission. Until those mandatory isolated shards pass, publication of the next
+package artifact set remains blocked. Production native CDC remains separately
+blocked until an official unmodified runtime satisfies the complete gate.
+Failure of the one-patch experiment does not authorize a growing private fork;
+another ingestion path is a new architecture decision.
 
 `validate_program` is non-mutating with respect to every remote and data-plane
 resource. It MAY probe/read metadata and records:
@@ -2592,13 +2623,15 @@ The database reset safety contract is normative:
 
 The verified Compose database provisions its local sentinel during first
 initialization; external targets require independent provisioning. The
-protected gate uses two self-contained `ubuntu-24.04-arm` Podman shards with a
-non-cancelling concurrency group; it does not consume remote connection,
-sentinel, or acknowledgement secrets. Each shard generates and immediately
-verifies complete JUnit XML, a deterministic CycloneDX 1.6 SBOM, and an in-toto
-attestation whose subject is the pulled Podman OCI manifest digest and whose
-predicate binds and revalidates the JUnit and SBOM hashes. A final job validates
-the complementary evidence and common digest before upload. The supported local
+protected gate uses six self-contained `ubuntu-24.04-arm` Podman shards in a
+non-cancelling matrix with parallelism capped at six; it does not consume remote
+connection, sentinel, or acknowledgement secrets. Every shard starts a fresh
+Compose stack and volumes, then generates and immediately verifies complete
+JUnit XML, a deterministic CycloneDX 1.6 SBOM, and an in-toto attestation whose
+subject is the pulled Podman OCI manifest digest and whose predicate binds and
+revalidates the JUnit and SBOM hashes. A final job validates all 18 exact files,
+the source-controlled testcase identities and commands, every matrix result,
+and the common digest and image observations before upload. The supported local
 reproduction path is Podman-only:
 
 ```sh
@@ -2627,7 +2660,7 @@ and the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
 `verify --require-passed` succeeded and the predicate explicitly records
 `production_eligible=false`. This historical one-shard result does not qualify
-the 0.4 two-shard GHCR gate.
+the 0.4 six-shard, 18-file GHCR gate.
 
 Alpha conformance requires the official negative and overlay positive lanes
 together. Passing them proves that PgViewKit rejects the exact unmodified image
