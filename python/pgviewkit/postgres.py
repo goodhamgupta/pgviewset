@@ -1945,6 +1945,7 @@ truncate_guard_function AS (
     SELECT
         guard_proc.oid,
         guard_proc.pronamespace,
+        guard_proc.proowner,
         namespace.nspname AS namespace_name,
         guard_proc.proname,
         pg_catalog.pg_get_function_identity_arguments(guard_proc.oid)
@@ -1957,6 +1958,7 @@ truncate_guard_function AS (
         pg_catalog.pg_get_functiondef(guard_proc.oid) AS function_definition,
         (
             guard_proc.pronargs = 0
+            AND guard_proc.proowner = (SELECT relowner FROM source_relation)
             AND guard_proc.pronargdefaults = 0
             AND guard_proc.provariadic = 0
             AND guard_proc.procost = 100
@@ -2070,6 +2072,7 @@ SELECT
     (SELECT relpersistence FROM source_relation) AS source_relpersistence,
     (SELECT oid FROM publication_info) AS publication_oid,
     (SELECT membership_oid FROM publication_relation) AS publication_membership_oid,
+    (SELECT relowner FROM source_relation) AS truncate_guard_source_owner_oid,
     (SELECT oid FROM truncate_guard_trigger) AS truncate_guard_trigger_oid,
     (SELECT tgrelid FROM truncate_guard_trigger) AS truncate_guard_trigger_relid,
     (SELECT tgname FROM truncate_guard_trigger) AS truncate_guard_trigger_name,
@@ -2090,6 +2093,7 @@ SELECT
     (SELECT oid FROM truncate_guard_function) AS truncate_guard_function_oid,
     (SELECT pronamespace FROM truncate_guard_function)
         AS truncate_guard_function_namespace_oid,
+    (SELECT proowner FROM truncate_guard_function) AS truncate_guard_function_owner_oid,
     (SELECT namespace_name FROM truncate_guard_function)
         AS truncate_guard_function_namespace,
     (SELECT proname FROM truncate_guard_function) AS truncate_guard_function_name,
@@ -2500,6 +2504,9 @@ def _report_from_row(
         upper_bound=1 << 32,
     )
     publication_publishes_truncate = _strict_bool(row, "publishes_truncate")
+    truncate_guard_source_owner_oid = _positive_int(
+        row, "truncate_guard_source_owner_oid", upper_bound=1 << 32
+    )
     guard_function_name, guard_trigger_name = _postgres_truncate_guard_names(config)
     guard_schema, _ = normalize_postgres_relation(config.source_table)
     truncate_guard_trigger_oid = _positive_int(
@@ -2539,6 +2546,9 @@ def _report_from_row(
     )
     truncate_guard_function_namespace_oid = _positive_int(
         row, "truncate_guard_function_namespace_oid", upper_bound=1 << 32
+    )
+    truncate_guard_function_owner_oid = _positive_int(
+        row, "truncate_guard_function_owner_oid", upper_bound=1 << 32
     )
     truncate_guard_function_namespace = _strict_text(row, "truncate_guard_function_namespace")
     truncate_guard_function_name = _strict_text(row, "truncate_guard_function_name")
@@ -2584,8 +2594,10 @@ def _report_from_row(
         and truncate_guard_trigger_definition is not None
         and truncate_guard_trigger_exact_shape is not None
         and truncate_guard_trigger_function_dependency_count is not None
+        and truncate_guard_source_owner_oid is not None
         and truncate_guard_function_oid is not None
         and truncate_guard_function_namespace_oid is not None
+        and truncate_guard_function_owner_oid is not None
         and truncate_guard_function_namespace is not None
         and truncate_guard_function_name is not None
         and truncate_guard_function_identity_arguments is not None
@@ -2619,7 +2631,9 @@ def _report_from_row(
                         truncate_guard_trigger_function_dependency_count
                     ),
                     "function_oid": truncate_guard_function_oid,
+                    "source_owner_oid": truncate_guard_source_owner_oid,
                     "function_namespace_oid": truncate_guard_function_namespace_oid,
+                    "function_owner_oid": truncate_guard_function_owner_oid,
                     "function_namespace": truncate_guard_function_namespace,
                     "function_name": truncate_guard_function_name,
                     "function_identity_arguments": (truncate_guard_function_identity_arguments),
@@ -2923,7 +2937,9 @@ def _report_from_row(
         and truncate_guard_trigger_exact_shape is True
         and truncate_guard_trigger_function_dependency_count == 1
         and truncate_guard_function_oid is not None
+        and truncate_guard_source_owner_oid is not None
         and truncate_guard_function_namespace_oid is not None
+        and truncate_guard_function_owner_oid == truncate_guard_source_owner_oid
         and truncate_guard_function_namespace == guard_schema
         and truncate_guard_function_name == guard_function_name
         and truncate_guard_function_identity_arguments == ""
@@ -3336,6 +3352,8 @@ AS $pgviewkit_function${_TRUNCATE_GUARD_FUNCTION_BODY}$pgviewkit_function$"""
     function_regprocedure_literal = _quote_postgres_literal(f"{qualified_function}()")
     body = f"""DECLARE
     expected_function_oid oid;
+    expected_function_owner_oid oid;
+    source_owner_oid oid;
     existing_trigger_found boolean := FALSE;
     existing_tgisinternal boolean;
     existing_tgfoid oid;
@@ -3363,9 +3381,35 @@ BEGIN
       AND t.tgname = {trigger_literal};
 
     existing_trigger_found := FOUND;
+    SELECT source_relation.relowner
+    INTO source_owner_oid
+    FROM pg_catalog.pg_class source_relation
+    WHERE source_relation.oid = {relation_literal}::regclass;
+
     expected_function_oid := pg_catalog.to_regprocedure(
         {function_regprocedure_literal}
     )::oid;
+
+    IF expected_function_oid IS NOT NULL THEN
+        SELECT guard_function.proowner
+        INTO expected_function_owner_oid
+        FROM pg_catalog.pg_proc guard_function
+        WHERE guard_function.oid = expected_function_oid;
+
+        IF expected_function_owner_oid <> source_owner_oid THEN
+            RAISE EXCEPTION
+                'existing pgviewkit truncate function owner does not match source table owner'
+                USING ERRCODE = 'object_not_in_prerequisite_state';
+        END IF;
+    ELSIF source_owner_oid <> (
+        SELECT source_role.oid
+        FROM pg_catalog.pg_roles source_role
+        WHERE source_role.rolname = current_user
+    ) THEN
+        RAISE EXCEPTION
+            'pgviewkit truncate function must be created by the source table owner'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
 
     IF expected_function_oid IS NOT NULL AND EXISTS (
         SELECT 1

@@ -55,6 +55,7 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
         "source_relpersistence": "p",
         "publication_oid": 16_386,
         "publication_membership_oid": 16_387,
+        "truncate_guard_source_owner_oid": 10_001,
         "truncate_guard_trigger_oid": 16_388,
         "truncate_guard_trigger_relid": 16_385,
         "truncate_guard_trigger_name": "pgviewkit_no_truncate_c297dbe584e2",
@@ -69,6 +70,7 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
         "truncate_guard_trigger_function_dependency_count": 1,
         "truncate_guard_function_oid": 16_389,
         "truncate_guard_function_namespace_oid": 2_200,
+        "truncate_guard_function_owner_oid": 10_001,
         "truncate_guard_function_namespace": "public",
         "truncate_guard_function_name": "pgviewkit_forbid_truncate_c297dbe584e2",
         "truncate_guard_function_identity_arguments": "",
@@ -443,6 +445,7 @@ def test_preflight_runs_read_only_catalog_queries_and_returns_secret_free_report
     assert "pg_catalog.pg_get_triggerdef" in sql
     assert "function.prosecdef" not in sql
     assert "guard_proc.prosecdef" in sql
+    assert "guard_proc.proowner = (SELECT relowner FROM source_relation)" in sql
     assert "pg_catalog.pg_depend" in sql
     assert "state_store_ddl_ready" in sql
     assert "pg_has_role" in sql
@@ -624,6 +627,8 @@ def test_preflight_rejects_publications_that_emit_ignored_truncates() -> None:
         ("truncate_guard_trigger_qualifier", "true"),
         ("truncate_guard_trigger_exact_shape", False),
         ("truncate_guard_trigger_function_dependency_count", 2),
+        ("truncate_guard_source_owner_oid", 10_002),
+        ("truncate_guard_function_owner_oid", 10_002),
         ("truncate_guard_function_namespace", "other"),
         ("truncate_guard_function_name", "renamed_guard_function"),
         ("truncate_guard_function_identity_arguments", "ignored integer"),
@@ -666,7 +671,9 @@ def test_preflight_rejects_every_truncate_guard_shape_or_dependency_change(
     [
         "truncate_guard_trigger_oid",
         "truncate_guard_trigger_definition",
+        "truncate_guard_source_owner_oid",
         "truncate_guard_function_oid",
+        "truncate_guard_function_owner_oid",
         "truncate_guard_function_definition",
     ],
 )
@@ -678,6 +685,30 @@ def test_preflight_fails_closed_when_guard_evidence_is_missing(missing_field: st
 
     assert report.observed_identity is None
     assert {check.code for check in report.errors} == {"truncate_guard_exact"}
+
+
+def test_guard_fingerprint_binds_a_coordinated_source_and_function_owner_change() -> None:
+    baseline = validate_logical_replication(
+        _Connection(_healthy_row()),
+        _config(),
+        raise_on_error=True,
+    )
+    changed = validate_logical_replication(
+        _Connection(
+            _healthy_row(
+                truncate_guard_source_owner_oid=10_002,
+                truncate_guard_function_owner_oid=10_002,
+            )
+        ),
+        _config(),
+        raise_on_error=True,
+    )
+
+    assert baseline.observed_identity is not None
+    assert changed.observed_identity is not None
+    assert changed.observed_identity.truncate_guard_fingerprint != (
+        baseline.observed_identity.truncate_guard_fingerprint
+    )
 
 
 def test_preflight_redacts_driver_failures_and_can_raise_automatically() -> None:
@@ -792,6 +823,8 @@ def test_default_truncate_guard_is_exact_table_trigger_and_can_be_explicitly_omi
     assert "existing_tgnargs <> 0" in guard
     assert "NOT existing_tgqual_is_null" in guard
     assert "unexpected trigger dependencies" in guard
+    assert "owner does not match source table owner" in guard
+    assert "must be created by the source table owner" in guard
     assert "ENABLE ALWAYS TRIGGER" in guard
     assert "pg_catalog.to_regprocedure" in guard
     assert "does not enforce the expected contract" in guard
