@@ -15,20 +15,29 @@ server.
 
 ## Status
 
-> **`0.4.0a1` is an alpha and is not supported for production use.**
+> **Alpha — no qualified native PostgreSQL CDC runtime.**
+
+`0.4.0a1` is a contract, control, validation, and conformance package; it is not
+supported for production use. Managed native PostgreSQL CDC deployment is
+unavailable on every currently qualified runtime and fails before pipeline,
+ledger, connector, or source-state mutation. A successful connector-generation
+probe is not deployment qualification.
 
 The package pins Feldera SDK `0.324.0`, and the repository's stock test stack
-pins Feldera runtime `0.324.0`. That runtime fails PgViewKit's native
-PostgreSQL CDC capability probe because its connector classifier does not admit
-`PostgresCdcInput`. PgViewKit stops before pipeline or PostgreSQL mutation when
-it sees that result.
+pins Feldera runtime `0.324.0`. Stock fails the connector-generation probe. The
+classifier-only overlay passes that narrow probe but is registered as known
+broken after an unresolved combined-workload run stopped integrating a
+transaction-fenced tutorial 09 batch. A later fresh-stack run passed, but did
+not establish a root cause or the recovery evidence required for qualification.
+Neither artifact is eligible for managed deployment.
 
 The repository's test-only Linux/ARM64 overlay applies only the isolated
-classifier fix used by the positive E2E suite.
+classifier fix used by the diagnostic E2E suite.
 
-Use this release for development and conformance work. Production support
-requires an official Feldera runtime that passes the identity and native CDC
-capability checks. The
+Use this release for PostgreSQL schema contracts, generated setup plans,
+mutation-free inspection, API development, and conformance work. Production
+support requires an official Feldera runtime that passes the identity, live
+probe, liveness, recovery, and exact-data qualification gates. The
 [architecture decision](https://github.com/goodhamgupta/pgviewset/blob/main/docs/architecture.md)
 lists the additional correctness and operations requirements that remain open.
 
@@ -43,7 +52,7 @@ been published to PyPI.
 | SQLAlchemy | Registers declared tables or mapped models, reflects live PostgreSQL tables, and maps supported PostgreSQL types to Feldera SQL. It does not model or compile the Feldera dialect. |
 | PostgreSQL CDC | Builds native `postgres_cdc_input` connector configuration, generates reviewable setup SQL, and runs read-only logical-replication preflight checks. |
 | Program assembly | Renders explicit views into deterministic Feldera program SQL; Feldera is the compiler. PgViewKit does not translate SQLAlchemy query expressions. |
-| Deployment | Checks runtime identity and capability, serializes changes with PostgreSQL advisory locks, and records generations and physical CDC ownership in a durable ledger. |
+| Deployment | Requires a separately qualified exact runtime identity in addition to a successful live probe, serializes changes with PostgreSQL advisory locks, and records generations and physical CDC ownership in a durable ledger. The alpha registry qualifies no native-CDC runtime. |
 | Serving | Provides async status, keyset snapshots, subscriptions, deterministic JSON encoding, and a read-only FastAPI router. |
 
 Applications write to PostgreSQL, which remains the source of truth. PgViewKit
@@ -192,7 +201,8 @@ escapes, and IPv6 are rejected.
 
 `plan_async()` reflects every source, compares any declared SQLAlchemy shape,
 assembles the target Feldera program, validates PostgreSQL, and obtains the
-result of the fixed non-mutating native-CDC capability probe. It does not submit
+result of the fixed non-mutating native-CDC capability probe plus the exact
+runtime's source-controlled qualification decision. It does not submit
 the target program for compilation, acquire the deployment lock, or change
 either system. Full target-program compilation occurs during apply.
 
@@ -234,6 +244,8 @@ Treat `plan` as sensitive because its compiled connector contains the
 PostgreSQL URI. `plan.report` omits connector URIs, credentials, compiled SQL,
 row data, and raw exceptions. It includes stable blocker codes, source
 contracts, preflight results, and setup statements.
+It also includes `qualification_reason`, so a probe-level `VERIFIED` result can
+still report `KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, or another stable rejection.
 
 The execution pool remains application-owned even when planning returns a
 blocker or raises. If the process will not continue to preparation, close the
@@ -242,9 +254,9 @@ pool explicitly before disposing its engines.
 The pinned official runtime produces a capability blocker here. That is the
 expected result for this alpha.
 
-A `VERIFIED` capability result means Feldera's `validate_program` call generated
+A `VERIFIED` capability result means only that Feldera's `validate_program` call generated
 the native CDC endpoint. It does not prove full Rust compilation, pipeline
-startup, or connectivity to PostgreSQL. Full compilation is checked during
+startup, connectivity to PostgreSQL, or deployment eligibility. Full compilation is checked during
 `apply()`; startup and connector connectivity are exercised only when the
 pipeline starts.
 
@@ -262,7 +274,8 @@ database-level `CREATE`, `USAGE` and `CREATE` on `etl`, and ownership of its
 state-store objects. Install the deployment-ledger schema with its reviewed
 control-plane owner. PgViewKit never applies this setup SQL on its own.
 
-When the runtime passes its identity and native CDC capability checks and the
+When a future runtime passes its identity, native CDC probe, and exact
+qualification checks and the
 reviewed schemas are in place, run orchestration in an operator command or
 controlled startup task:
 
@@ -399,10 +412,12 @@ preflight, advisory locking, ledger access, inspection, reset, and lifecycle
 operations accept SQLAlchemy `AsyncEngine` or `AsyncConnection` objects and
 perform PostgreSQL I/O through SQLAlchemy's async interfaces.
 
-The high-level orchestration surface is asyncio-only. SQLAlchemy's supported
-async PostgreSQL engines are asyncio resources; the package does not claim that
-`plan_async()`, `prepare_async()`, prepared facades, or FastAPI applications can
-run under Trio. Any Trio tests cover isolated AnyIO service primitives only.
+The high-level async orchestration surface is asyncio-only. SQLAlchemy's
+supported async PostgreSQL engines are asyncio resources; the package does not
+claim that `plan_async()`, `prepare_async()`, async prepared facades, or FastAPI
+applications can run under Trio. The synchronous facade described above remains
+supported and does not require an `AsyncExecutionPool`. Any Trio tests cover
+isolated AnyIO service primitives only.
 
 Feldera's Python SDK is synchronous. PgViewKit runs those calls in bounded AnyIO
 worker pools so they do not block the event loop. Create one
@@ -459,8 +474,10 @@ make test
 ```
 
 `make check` adds dependency auditing, Quint parsing, type-checking, tests, and
-a 10,000-trace simulation. It expects Quint `0.32.0`; the tangle script uses
-`lmt` when available and otherwise falls back to `awk`.
+two 10,000-sample, 20-step simulations: the production alpha fail-closed model
+and a formal-test-only hypothetical qualified lifecycle/data-plane model. It
+expects Quint `0.32.0`; the tangle script uses `lmt` when available and otherwise
+falls back to `awk`.
 
 Run the live PostgreSQL and stock-runtime tests against the disposable Podman
 stack:
@@ -472,7 +489,7 @@ make test-e2e-stock
 podman compose -f compose.e2e.yaml down --volumes
 ```
 
-The positive test-only overlay resets the disposable Chinook database and
+The diagnostic test-only overlay resets the disposable Chinook database and
 deletes its explicitly named Feldera pipeline and storage:
 
 ```console
@@ -485,13 +502,15 @@ database sentinel before it resets the database or deletes runtime state. It
 generates JUnit and CycloneDX artifacts, binds their hashes in an in-toto
 attestation, verifies the result, and removes the disposable stack.
 
-CI does not rebuild the overlay in the verified-positive job. A separate
+CI does not rebuild the overlay in the legacy `verified-positive` profile. A separate
 main-only workflow builds it once on native ARM64, verifies its test-only labels,
 pushes `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and records an immutable
-`@sha256:` reference. The positive workflow accepts only that repository and an
+`@sha256:` reference. The diagnostic workflow accepts only that repository and an
 exact digest, pulls it with Podman, and runs the Chinook and DBSP-tutorial shards
-in parallel. Aggregation accepts the gate only when both complete evidence sets
-name the same manifest, platform, labels, SBOM, and image observation.
+in parallel. Aggregation accepts the diagnostic set only when all six shards
+produce the exact 18 files naming the same manifest, platform, labels, SBOM,
+and image observation. This workflow is not a package-release or runtime-
+qualification gate.
 
 Build reproducible wheel and source archives with:
 

@@ -3,7 +3,7 @@
 PgViewKit follows [Semantic Versioning](https://semver.org/). This file records
 user-visible API, behavior, compatibility, and operational changes.
 
-## Unreleased
+## 0.4.0a1 - 2026-08-03
 
 ### Added
 
@@ -11,11 +11,23 @@ user-visible API, behavior, compatibility, and operational changes.
   subscriptions, async cancellation, runtime drift detection, and release
   provenance.
 - Support and release policies with explicit production gates.
+- Source-controlled runtime qualification with stable `KNOWN_BROKEN`,
+  `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, and
+  `IDENTITY_MISMATCH` reasons.
+- Fully async planning, preparation, inspection, deployment, lifecycle, and
+  PostgreSQL control paths over application-owned execution pools.
+- An exact-built-wheel alpha smoke contract and a six-shard, fresh-stack
+  Feldera overlay diagnostic using a prebuilt immutable GHCR image.
 
 ### Changed
 
 - Release tooling derives artifact names from `pyproject.toml` instead of a
   hard-coded package version.
+- Probe-level native CDC `VERIFIED` no longer admits deployment by itself.
+  The alpha runtime registry is empty; stock Feldera `0.324.0` and the
+  classifier-only overlay remain deployment-ineligible.
+- The overlay workflow is explicitly diagnostic and independent from TestPyPI
+  alpha package publication.
 
 ## 0.3.0a1 - 2026-07-25
 

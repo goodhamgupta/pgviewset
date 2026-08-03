@@ -306,12 +306,13 @@ awaitable inspection, apply, resnapshot reset, status, lifecycle, and
 decommission operations while retaining the same manifest, ownership, and
 reconciliation semantics as the synchronous facade.
 
-The high-level orchestration API is explicitly **asyncio-only** because
+The high-level async orchestration API is explicitly **asyncio-only** because
 SQLAlchemy's `AsyncEngine` and supported PostgreSQL async drivers are
-asyncio-based. AnyIO remains an internal service/concurrency dependency and
-selected service primitives are exercised under Trio, but this is not a public
-promise that `plan_async()`, `prepare_async()`, the prepared facade, FastAPI
-router, or their SQLAlchemy resources can run on Trio.
+asyncio-based. The separate synchronous facade remains supported and does not
+require an `AsyncExecutionPool`. AnyIO remains an internal service/concurrency
+dependency and selected service primitives are exercised under Trio, but this
+is not a public promise that `plan_async()`, `prepare_async()`, the async prepared
+facade, FastAPI router, or their SQLAlchemy resources can run on Trio.
 
 Every high-level async plan or prepared facade borrows an explicit,
 application-owned `AsyncExecutionPool`. Planning holds a temporary lease;
@@ -598,7 +599,7 @@ inspected upstream main branch and all inspected releases.
 That finding changes the release posture:
 
 - PgViewKit is versioned `0.4.0a1`;
-- stock `0.324.0` is a required negative conformance target;
+- stock `0.324.0` is a live negative diagnostic target;
 - a fail-closed, lockfile-constrained `linux/arm64` test overlay extracts only
   the one-line classifier hunk whose provenance is unmerged upstream
   [PR #6652](https://github.com/feldera/feldera/pull/6652), commit
@@ -607,15 +608,19 @@ That finding changes the release posture:
   durability and shutdown changes—is excluded from the overlay;
 - at provenance-lock time that PR is open, unmerged, and has red CI, so it is
   change provenance rather than upstream approval;
-- the official-image negative test plus six isolated overlay-positive workload
-  shards covering the Chinook differential and all 12 DBSP tutorial programs
-  are mandatory alpha conformance gates;
+- source/controller tests and the exact installed-wheel smoke MUST reject the
+  official and overlay identities as mandatory fail-closed alpha package
+  evidence; the live official-image negative case remains diagnostic and does
+  not gate publication;
+- six isolated overlay workload shards cover the Chinook differential and all
+  12 DBSP tutorial programs; every shard is mandatory for a complete diagnostic
+  evidence set, but that diagnostic set does not gate the alpha package;
   recursive tutorials remain outside managed-controller support;
 - the overlay is never a production candidate, default runtime, upstream
   support claim, or artifact bundled in the Python distribution;
 - a historical pre-0.4 local positive run completed on 2026-07-25 with complete
   JUnit, CycloneDX, and in-toto evidence accepted by `verify --require-passed`;
-  it does not qualify the 0.4 six-shard, 18-file GHCR gate;
+  it does not satisfy the 0.4 six-shard, 18-file GHCR diagnostic evidence set;
 - production readiness remains unclaimed because that pass is test-only
   evidence for the patched diagnostic build.
 
@@ -727,7 +732,7 @@ the same positive suite is re-run against that unmodified release. If the
 one-patch overlay cannot pass, the package keeps native PostgreSQL CDC
 fail-closed and the positive execution path remains unavailable.
 
-Passing both alpha lanes proves a narrow fact: PgViewKit rejects the exact
+Passing both diagnostic lanes proves a narrow fact: PgViewKit rejects the exact
 unmodified runtime cleanly, and the exact attested diagnostic build can compile,
 deploy generation one, snapshot ten views, process the declared Chinook
 insert/update/delete/rollback workload, preserve an unchanged deterministic
@@ -786,10 +791,11 @@ The wrapper validates the local artifact, supplies the Compose-provisioned
 sentinel and both acknowledgements, starts the already-built image with
 `podman compose`, and tears down its volumes by default.
 
-The hosted gate separates image construction from workload execution. The
+The hosted diagnostic separates image construction from workload execution. The
 main-only builder publishes the verified test-only ARM64 artifact as
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test` and emits its immutable manifest
-digest. The verified-positive workflow accepts only an exact
+digest. The legacy `verified-positive` workflow name is retained as an internal
+profile token; the diagnostic accepts only an exact
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test@sha256:<64 lowercase hex>`
 reference, resolves it once, and supplies it to six native-ARM64 Podman shards:
 `chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and `dbsp-t12`.
@@ -809,8 +815,17 @@ for every named shard, with no extras—and verifies each shard command, testcas
 identity/result and hashes, attestation subject, and the identical immutable
 manifest, platform, labels, config, runtime-binary, and image observations.
 Missing or inconsistent evidence and any failed matrix job reject the complete
-gate. GHCR reuse removes the prior per-run overlay rebuild without weakening
+diagnostic set. GHCR reuse removes the prior per-run overlay rebuild without weakening
 digest identity.
+
+Because the shipped alpha qualification registry is empty, a pytest-private
+module fixture temporarily substitutes the two private immutable policy sets
+for the one exact, provenance-checked overlay identity. The real backend then
+computes an ordinary qualified report; no report field is forged. Teardown
+restores both sets. The fixture is outside the wheel, is never selected by the
+public facade, and cannot change the shipped runtime's `KNOWN_BROKEN`
+classification. Consequently the shard artifacts can diagnose Feldera behavior
+but cannot serve as release qualification evidence.
 
 This split is a performance and diagnosis boundary, not a conformance waiver.
 Tutorial 09 and tutorial 11 remain mandatory. In the first pre-split hosted
@@ -821,7 +836,28 @@ runtime liveness symptom, not a proven root cause: the evidence does not yet
 distinguish connector acknowledgement, scheduling, or leaked prior workload
 state. Tutorial 11 also failed to converge in that attempt. Isolating both
 cases in fresh stacks determines whether prior-state interference contributed;
-it does not convert either failure into a pass or justify publication.
+it does not convert either failure into a pass. A complete overlay pass still
+cannot qualify native CDC; conversely, an overlay failure does not block an
+alpha Python artifact that exposes no qualified native-CDC runtime. An official
+unmodified runtime must contain the classifier fix and pass the same liveness
+workload before managed native CDC can become available. That qualification
+rule does not assign the current symptom to a specific Feldera subsystem.
+
+The first six-shard execution at commit `84127d0` passed all shards and exact
+evidence assembly in 17 minutes 12 seconds. Tutorial 09 and tutorial 11 both
+passed on their fresh stacks. Isolation therefore rules out a deterministic
+failure of either case in that environment, but it does not identify whether
+the earlier combined failure was retained state, resource contention,
+connector progress, or another workload interaction.
+
+The maintained stock-negative direct-input case
+`test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows`
+produces the exact tutorial 11 oracle: 10 rows after four edges and 25 rows after
+the fifth, with no row/value diff. That rules out a deterministic SQL/oracle or
+recursive-fixed-point defect for this fixture. Managed recursion remains
+unsupported because one fixture does not supply a general recursion classifier,
+dependency/SCC policy, output-schema/key contract, or nontermination/resource
+policy.
 
 ## Consistency contract
 
@@ -862,11 +898,12 @@ Current reference tuple:
 
 | Component or lane | Identity | Required result |
 |---|---|---|
-| PgViewKit | `0.4.0a1` | alpha; declarative planning/inspection are read-only; production gate closed |
+| PgViewKit | `0.4.0a1` | alpha contract/control/conformance package; native CDC unavailable; production gate closed |
 | Python | 3.11–3.13 | unit/type checks pass |
 | `feldera` Python SDK | 0.324.0 | adapter contract passes |
 | Official negative lane | `0.324.0`; revision `79b56b76…69214`; build ID `feldera-official-0.324.0-arm64`; platform `linux/arm64`; index `sha256:7eb67e48…50ea48`; platform manifest `sha256:6832945b…e7ae5` | capability `UNSUPPORTED`, no mutation |
-| Historical one-patch local lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; manifest `sha256:129d28cd…bd6d3` | 2026-07-25 pre-0.4 local micro-Chinook evidence only; historical and non-qualifying for the 0.4 six-shard, 18-file GHCR gate |
+| Current GHCR diagnostic overlay | classifier-only build, immutable manifest `sha256:e36f644b…55b2` | known broken after an unresolved combined-workload liveness stall despite the later isolated pass; diagnostic only; never deployment-eligible |
+| Historical one-patch local lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; manifest `sha256:129d28cd…bd6d3` | 2026-07-25 pre-0.4 local micro-Chinook evidence only; historical and not part of the 0.4 six-shard, 18-file GHCR diagnostic evidence set |
 | PostgreSQL | 17.5, image-index digest `sha256:aadf2c06…9b302`; separately acknowledged disposable target with matching pre-existing guard row | preflight/integration and batch-oracle pass; positive runs serialized |
 | Quint | 0.32.0 | parse/typecheck/model tests and simulation pass |
 
@@ -887,7 +924,13 @@ Feldera's non-mutating `validate_program` API and records:
 - operator-supplied immutable image digest, when known;
 - observation timestamp.
 
-Only `VERIFIED` proceeds. `UNSUPPORTED` and `UNKNOWN` raise
+The probe and runtime qualification are independent. `VERIFIED` only means the
+endpoint-generation probe succeeded. Managed deployment also requires an exact
+source-controlled qualified runtime identity and rejects any registered
+known-broken digest. The alpha qualification registry is empty. Rejection uses
+`KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, or
+`IDENTITY_MISMATCH`; there is no public force bypass. `UNSUPPORTED`, `UNKNOWN`,
+and every unqualified `VERIFIED` report raise
 `UnsupportedRuntimeCapabilityError` with error code
 `PGVK_RUNTIME_CAPABILITY_MISSING`; an authentication rejection remains the
 distinct `BackendAuthenticationError` category with
@@ -1073,8 +1116,9 @@ target is **quiescent equivalence**: under healthy connectivity, sufficient WAL
 retention, fair processing, and a ready connector state store, after PostgreSQL
 writes stop and all source connectors catch up, each declared view must equal a
 fresh PostgreSQL batch-oracle query over the committed source state. The official
-stock runtime is expected to fail admission; only the distinctly identified,
-attested one-patch overlay may exercise the current positive alpha lane. Even a
+stock runtime is expected to fail admission. The distinctly identified,
+attested one-patch overlay may exercise the diagnostic workload through its
+pytest-private policy fixture, but the shipped package rejects it as known broken. Even a
 passing overlay run is evidence for that exact test build, not a demonstrated
 guarantee of an official runtime.
 
@@ -1103,11 +1147,11 @@ terminal forced shutdown only before decommission.
 
 ## Release and abandonment gates
 
-Alpha conformance requires both of these exact, non-substitutable results:
+The overlay diagnostic defines two exact, non-substitutable observations:
 
 1. the official stock runtime returns `UNSUPPORTED` for the non-mutating probe,
    and PgViewKit performs no deployment or source mutation;
-2. the one-patch, provenance-complete overlay returns `VERIFIED`, passes strict
+2. the one-patch, provenance-complete overlay returns probe-level `VERIFIED`, passes strict
    state-store/logical-replication preflight, and passes the complete 11-table,
    198-row micro-Chinook snapshot/mutation/rollback/pause-resume differential
    suite plus all 12 DBSP tutorial programs, restart refusal, full resnapshot,
@@ -1116,8 +1160,15 @@ Alpha conformance requires both of these exact, non-substitutable results:
    acknowledgements and the independent database sentinel admit a serialized
    run.
 
-The production gate remains closed regardless of that paired result. A release
-beyond alpha requires an **unmodified, supportable upstream runtime** to pass
+Neither observation admits managed deployment. An earlier combined overlay run
+stalled tutorial 09 at 2,000 of 2,500 rows and did not converge on tutorial 11;
+the later six-fresh-stack run passed both, without establishing a root cause or
+the recovery evidence required for qualification. The overlay therefore remains
+registered as known broken. The `0.4.0a1` Python artifact may still be published
+after its package, formal-model, exact-wheel, and fail-closed runtime-admission
+tests pass, because it qualifies no runtime. The production gate remains closed
+regardless of any overlay result. A release beyond alpha requires an **unmodified,
+supportable upstream runtime** to pass
 the positive capability, preflight, differential, modeled-safety, identity, and
 provenance gates. It must have its version, revision, build ID, platform, and
 immutable image identity recorded.

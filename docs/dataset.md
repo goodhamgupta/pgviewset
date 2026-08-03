@@ -242,8 +242,24 @@ fifth committed 500-row batch left `t02_record_count` fixed at 2,000 instead of
 Feldera CDC/view acknowledgement, but does not by itself prove whether the
 native connector, runtime scheduling, or state retained from an earlier test
 was responsible. Tutorial 11 also did not converge. Both isolated shard jobs
-must pass with their exact evidence before the gate, or package publication,
-can succeed.
+must pass with their exact evidence before the diagnostic set can succeed.
+Neither result gates the alpha Python artifact: tutorial 09 blocks native-CDC
+runtime qualification, while tutorial 11 blocks the separate recursive-program
+capability claim.
+
+The first isolated six-shard run at commit `84127d0` passed all shards and the
+exact 18-file assembly in 17 minutes 12 seconds. Tutorial 09 and tutorial 11
+therefore do converge on fresh independent stacks. The prior combined failure
+remains evidence of an unresolved workload-interaction problem, not evidence
+that either isolated SQL/oracle is deterministically wrong.
+
+The maintained stock-profile E2E case
+`test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows`
+feeds stock Feldera `0.324.0` directly and requires the exact 10-row oracle after
+the first four tutorial 11 edges and the exact 25-row oracle after the fifth
+edge, with no row or value differences. This validates that fixture's SQL and
+least-fixed-point result independently of PostgreSQL CDC; it does not qualify
+general managed recursion.
 
 The retained 2026-07-25 local runner completed in `216.38` seconds with one
 passing positive test, one expected profile skip, 685 deselections, and one
@@ -261,8 +277,8 @@ The auxiliary config digest is
 `sha256:2602eac16a8defdcf6c2f8c3a36fd2a6c2a58db3288dcbebafb984be1c4ed343`;
 the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
-This is historical pre-0.4 local test-only evidence. It does not qualify the
-0.4 six-shard, 18-file GHCR gate or production admission.
+This is historical pre-0.4 local test-only evidence. It does not satisfy the
+0.4 six-shard, 18-file GHCR diagnostic evidence set or production admission.
 
 The admitted positive workload expands the former
 three-source/two-view smoke case to the complete source and query catalogue

@@ -1,6 +1,6 @@
 # ADR 0001: Feldera contract and conformance layer
 
-- Status: conditionally accepted; paired alpha conformance gate, production gate closed
+- Status: conditionally accepted; fail-closed alpha package, production runtime gate closed
 - Date: 2026-07-25
 - Review: iterative GPT-5.6 Pro architecture and release-gate reviews
 
@@ -98,27 +98,34 @@ The v1 component boundaries are:
    health/readiness, deterministic keyset snapshots, and best-effort public
    change streams. Exclusive controller mutations exclude the short shared
    probes but may proceed during the blocking HTTP read.
-6. **Conformance suite** — reject the exact unsupported official runtime without
-   mutation and require the complete 11-table, 198-row PostgreSQL-oracle
+6. **Conformance suite** — require source and installed-wheel admission tests
+   to reject the exact official and overlay identities, with controller tests
+   proving rejection before mutation. Live stock execution is a non-release
+   diagnostic. Separately, a complete diagnostic set requires the 11-table,
+   198-row PostgreSQL-oracle
    micro-Chinook workload plus all 12 DBSP tutorial programs to pass in six
    fresh-stack shards on one distinctly identified, fully attested, one-patch
    test overlay. Recursive tutorials are isolated compiler/runtime
    evidence, not managed-controller support. The disposable live copy additionally widens only
    `track.composer`, primes a deterministic 32 KiB external value, changes
    another column, and requires exact composer preservation plus complete
-   oracle equality under mandatory `REPLICA IDENTITY FULL`. Both lanes are
-   mandatory alpha gates; neither constitutes production admission.
+   oracle equality under mandatory `REPLICA IDENTITY FULL`. Every overlay shard
+   is mandatory only for a complete diagnostic result; overlay success or
+   failure does not gate this alpha package, and neither lane constitutes
+   production admission.
 
 ## Async execution amendment
 
-Version `0.4.0a1` makes high-level orchestration asyncio-only. SQLAlchemy
-`AsyncEngine` and `AsyncConnection` work is natively awaited and is never sent
-through a thread or a synchronous-engine adapter. The synchronous Feldera SDK
-is the bounded worker island: every plan/preparation/controller/service call
-borrows explicit mutation or observation capacity from one
-application-owned `AsyncExecutionPool`. Planning holds a temporary lease and a
-prepared facade holds one for its lifetime; facade close drains its operation
-gate and service, then releases its lease without closing the shared pool.
+Version `0.4.0a1` makes the high-level async orchestration surface explicitly
+asyncio-only. SQLAlchemy `AsyncEngine` and `AsyncConnection` work is natively
+awaited and is never sent through a thread or a synchronous-engine adapter. The
+synchronous facade remains supported and does not require an
+`AsyncExecutionPool`. For the async facade, the synchronous Feldera SDK is the
+bounded worker island: each synchronous SDK call borrows explicit mutation or
+observation capacity from one application-owned `AsyncExecutionPool`. Async
+planning holds a temporary pool lease and an async prepared facade holds one for
+its lifetime; facade close drains its operation gate and service, then releases
+its lease without closing the shared pool.
 Application shutdown closes prepared facades before the pool. Caller-owned
 engines, connections, backends, and pools are never disposed implicitly.
 Cancellation before acquisition dispatches nothing; after SDK dispatch it waits
@@ -147,31 +154,38 @@ provenance-lock time the PR is open, unmerged, and has red CI, so it is
 change provenance rather than upstream approval. Accordingly:
 
 - the current release remains alpha (`0.4.0a1`) and is not production-ready;
-- the stock image is retained as a passing negative conformance target;
-- PgViewKit probes only `validate_program` connector endpoint generation and
-  admits only `VERIFIED`; this observation does not attest full Rust
-  compilation, pipeline creation/start, or PostgreSQL connectivity;
+- the stock image is retained as a live negative diagnostic target;
+- PgViewKit probes only `validate_program` connector endpoint generation;
+  `VERIFIED` is necessary but cannot admit deployment without a separately
+  qualified exact runtime identity that is not registered as known broken;
 - `UNSUPPORTED` and `UNKNOWN` fail closed with
   `PGVK_RUNTIME_CAPABILITY_MISSING`, while authentication rejection remains
   distinct as `PGVK_RUNTIME_AUTH_FAILED`;
 - a fail-closed, lockfile-constrained test-only `linux/arm64` overlay applies
   exactly that one semantic source patch to the exact resolved stock platform
   manifest;
-- the stock-negative test and all six isolated overlay-positive workload shards
-  are required for alpha conformance;
+- source/controller tests and the exact installed-wheel smoke MUST reject the
+  stock and overlay identities as required fail-closed alpha package evidence;
+- live stock-negative execution is diagnostic and does not gate alpha package
+  publication;
+- all six isolated overlay workload shards are diagnostic conformance evidence,
+  not alpha package-release evidence;
 - the overlay is never selected by default, bundled with the Python
   distribution, supported as an upstream release, or recommended for
   production;
 - a separate main-only native-ARM64 workflow builds the overlay once, verifies
   it before authentication, publishes only
   `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and records `@sha256:` identity;
-- the verified-positive workflow never rebuilds it: Podman pulls that exact
+- the legacy `verified-positive` diagnostic workflow never rebuilds it: Podman pulls that exact
   digest into parallel `chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`,
   `dbsp-t11`, and `dbsp-t12` jobs, each with a fresh PostgreSQL/Feldera stack;
   aggregation requires 18 exact files and rejects a wrong testcase identity,
   failed/skipped case, missing/extra evidence, or mismatched image identity;
-- the positive profile fails before mutation unless provenance, complete
-  identity, and capability admission all succeed.
+- the diagnostic profile uses a pytest-private fixture that temporarily replaces
+  the private in-memory qualification policy for the one exact overlay identity,
+  then restores it at module teardown; it forges no capability report and is
+  excluded from the wheel, so the shipped package still rejects the overlay as
+  `KNOWN_BROKEN`.
 
 ## Test-overlay amendment
 
@@ -471,16 +485,18 @@ Deferred:
 
 ## Release gates
 
-Alpha conformance requires a clean, non-mutating `UNSUPPORTED` result from the
-exact official image and complete `VERIFIED` results from all six isolated
-Chinook/DBSP shards on the exact one-patch overlay after each separately
-acknowledged, sentinel-proven database reset is admitted. A positive
-pass proves PgViewKit's
-declared path and workload
-against that diagnostic executable only. It does not prove upstream support,
-production security/operations, other architectures, arbitrary SQL/data,
-cursor-vector quiescence, cross-table atomicity, exactly-once recovery,
-long-running behavior, or scale.
+The alpha Python package and native-CDC runtime qualification are separate
+release decisions. `0.4.0a1` may publish as a contract/control/validation and
+conformance package after its package, formal-model, exact-wheel, and
+fail-closed admission tests pass. It qualifies no runtime. The exact official
+image and the classifier-only overlay are registered as known broken; even a
+probe-level `VERIFIED` result cannot admit either artifact.
+
+The six isolated Chinook/DBSP shards remain a diagnostic workload. A complete
+pass would prove the declared path only against that diagnostic executable. It
+would not prove upstream support, production security/operations, other
+architectures, arbitrary SQL/data, cursor-vector quiescence, cross-table
+atomicity, exactly-once recovery, long-running behavior, or scale.
 
 Six-way isolation is a diagnostic and critical-path decision, not authority to
 drop a failing workload. The preceding combined gate observed tutorial 09's
@@ -489,10 +505,18 @@ fifth committed 500-row batch remain unacknowledged by the Feldera view:
 observations. Tutorial 11 also did not converge. Those facts establish failed
 conformance but do not yet prove whether connector liveness, runtime scheduling,
 or state retained from earlier tests caused either symptom. `dbsp-t09` and
-`dbsp-t11` therefore remain exact mandatory jobs in fresh stacks. The next
-package artifact set is not published until the complete fail-closed gate
-passes; production native CDC additionally requires an official unmodified
-Feldera runtime to contain the classifier fix and pass the same tests.
+`dbsp-t11` therefore remain exact mandatory jobs in fresh stacks. Their failure
+blocks the corresponding runtime capability claims, not publication of an alpha
+package whose qualification registry is empty. Production native CDC remains
+blocked until an official unmodified Feldera runtime contains the classifier
+fix and passes the same tests. This candidate qualification does not assign the
+present liveness symptom to one subsystem.
+
+The first six-shard run at commit `84127d0` then passed every shard and exact
+18-file assembly in 17 minutes 12 seconds, with tutorial 09 and tutorial 11 both
+passing independently. This validates fresh-stack sharding as a diagnostic and
+critical-path improvement. It does not retroactively turn the combined failure
+into a pass or identify its precise cause.
 
 The historical pre-0.4 controlled local positive run completed on 2026-07-25. Its complete JUnit
 records `tests=2`, `passed=1`, `skipped=1`, `failures=0`, `errors=0`, and
@@ -505,7 +529,7 @@ the attestation SHA-256 is
 `5b709c7fe26eb33f7900fb572060aef9f11a342282976f4db189f4601a37f071`,
 and the subject manifest is
 `sha256:129d28cd13159bdbd627177e9a6ff5a7cb0760dd8c4f321466577fd6c84bd6d3`.
-It does not qualify the 0.4 six-shard, 18-file GHCR gate.
+It does not satisfy the 0.4 six-shard, 18-file GHCR diagnostic evidence set.
 The auxiliary config digest is
 `sha256:2602eac16a8defdcf6c2f8c3a36fd2a6c2a58db3288dcbebafb984be1c4ed343`,
 and the pipeline-manager binary SHA-256 is

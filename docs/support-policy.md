@@ -13,16 +13,17 @@ contract but carries no production support claim.
 | FastAPI | declared `>=0.116,<1`; lock tested at 0.140.0 | Minimum/latest async unary APIs and bounded streaming |
 | Durable control | Schema v3 operation ledger and immutable terminal receipts | Safe unattended cross-process takeover after durably observed worker completion or equivalent reconciliation |
 | Feldera SDK | exactly 0.324.0 | Exact SDK/server pair qualified together |
-| Feldera server | 0.324.0 stock-negative plus a test overlay | Eligible unmodified image by immutable digest |
-| Linux | ARM64 positive test lane | AMD64 and ARM64 stock-positive gates |
+| Feldera server | 0.324.0 stock-negative plus a known-broken diagnostic overlay; no qualified runtime | Eligible unmodified image by immutable digest |
+| Linux | ARM64 diagnostic overlay lane | AMD64 and ARM64 qualified-official-runtime gates |
 
 The stable compatibility table will name exact Feldera SDK/server tuples. A
 successful compiler call does not qualify connector startup, recovery, or data
 correctness.
 
-## Current qualification block
+## Current runtime qualification block
 
-The verified-positive lane is six exact, fresh-stack Podman shards:
+The legacy `verified-positive` profile name denotes a diagnostic overlay lane,
+not a release or support verdict. It runs six exact, fresh-stack Podman shards:
 `chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and `dbsp-t12`.
 All six are mandatory. The assembler accepts exactly three authenticated files
 per shard (JUnit, CycloneDX, and in-toto), requires their exact
@@ -40,12 +41,35 @@ cause among the native connector, runtime scheduling, or retained prior-test
 state. The fresh `dbsp-t09` and `dbsp-t11` shards are diagnostic isolation, not
 a waiver.
 
-Publication of the next package artifact set remains blocked until the complete
-18-file gate passes. Independently, production native PostgreSQL CDC remains
-closed until an official, unmodified Feldera runtime contains a supportable
-classifier fix and passes the same liveness, recursion, recovery, identity, and
-differential tests. Passing the private diagnostic overlay cannot satisfy that
-production requirement.
+The first six-shard run at commit `84127d0` completed all shards and exact
+18-file assembly successfully in 17 minutes 12 seconds. The isolated tutorial
+09 and tutorial 11 cases passed, so their earlier failures are not deterministic
+on fresh stacks. This is consistent with shared-state or resource interference
+but does not prove a root cause or erase the recorded combined-workload
+liveness failure. No retry was counted as replacement evidence.
+
+The maintained stock-profile E2E case
+`test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows`
+requires tutorial 11's exact 10-row and 25-row oracles under direct input,
+independently of CDC. This validates the fixture, not managed recursive-query
+support; the general semantic and resource-policy blockers remain.
+
+The complete 18-file set is diagnostic evidence only. It neither gates the
+alpha Python package nor qualifies a runtime. TestPyPI publication may proceed
+after the package, formal model, exact wheel, and fail-closed admission tests
+pass. Managed native PostgreSQL CDC remains unavailable until an official,
+unmodified Feldera runtime contains a supportable classifier fix and passes the
+required liveness, recovery, identity, and differential tests. Recursion is a
+separate capability: tutorial 11 can block a recursion claim without blocking
+the non-recursive Python package. Passing the private overlay cannot satisfy a
+runtime qualification requirement.
+
+Runtime admission combines three independent facts: the live endpoint-generation
+probe, the exact immutable runtime identity, and a source-controlled
+qualification registry. The alpha registry is empty. Stock index/platform
+digests and the classifier overlay digest are registered as known broken.
+`KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, and
+`IDENTITY_MISMATCH` all reject before mutation; there is no public force bypass.
 
 ## Stable API scope
 
