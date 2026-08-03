@@ -10,10 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 __all__ = [
     "FelderaField",
+    "FelderaOutputRelation",
     "FelderaSqlType",
     "FelderaType",
     "OutputSchema",
     "ViewKey",
+    "parse_program_info_outputs",
+    "verify_output_contracts",
 ]
 
 
@@ -359,6 +362,95 @@ class OutputSchema(_FrozenSchemaModel):
                 "view key columns must have total-orderable scalar types: " + ", ".join(unsupported)
             )
         return resolved
+
+
+class FelderaOutputRelation(_FrozenSchemaModel):
+    """One output relation parsed from authenticated compiler metadata."""
+
+    name: str
+    case_sensitive: bool
+    materialized: bool
+    output_schema: OutputSchema
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        return _identifier(value, label="Feldera output relation name")
+
+    @property
+    def canonical_name(self) -> str:
+        return self.name if self.case_sensitive else self.name.casefold()
+
+    @classmethod
+    def from_compiler_json(cls, value: Mapping[str, Any]) -> FelderaOutputRelation:
+        if not isinstance(value, Mapping):
+            raise TypeError("Feldera compiler output relation must be an object")
+        name = value.get("name")
+        case_sensitive = value.get("case_sensitive", False)
+        materialized = value.get("materialized", False)
+        fields = value.get("fields")
+        if (
+            not isinstance(name, str)
+            or not isinstance(case_sensitive, bool)
+            or not isinstance(materialized, bool)
+            or not isinstance(fields, Sequence)
+            or isinstance(fields, (str, bytes, bytearray))
+        ):
+            raise ValueError("Feldera compiler output relation is malformed")
+        return cls(
+            name=name,
+            case_sensitive=case_sensitive,
+            materialized=materialized,
+            output_schema=OutputSchema.from_compiler_fields(fields),
+        )
+
+
+def parse_program_info_outputs(
+    program_info: Mapping[str, Any],
+) -> tuple[FelderaOutputRelation, ...]:
+    """Parse and validate all output metadata returned by Feldera compilation."""
+
+    if not isinstance(program_info, Mapping):
+        raise TypeError("Feldera program_info must be an object")
+    schema = program_info.get("schema")
+    if not isinstance(schema, Mapping):
+        raise ValueError("Feldera program_info is missing schema")
+    outputs = schema.get("outputs")
+    if not isinstance(outputs, Sequence) or isinstance(outputs, (str, bytes, bytearray)):
+        raise ValueError("Feldera program_info schema is missing outputs")
+    parsed = tuple(FelderaOutputRelation.from_compiler_json(output) for output in outputs)
+    canonical = [output.canonical_name for output in parsed]
+    if len(set(canonical)) != len(canonical):
+        raise ValueError("Feldera compiler returned duplicate output relations")
+    return parsed
+
+
+def verify_output_contracts(
+    program_info: Mapping[str, Any],
+    contracts: Mapping[str, tuple[OutputSchema, ViewKey]],
+) -> tuple[FelderaOutputRelation, ...]:
+    """Fail unless compiler outputs exactly satisfy declared managed contracts."""
+
+    outputs = parse_program_info_outputs(program_info)
+    resolved: list[FelderaOutputRelation] = []
+    for declared_name, (declared_schema, declared_key) in contracts.items():
+        name = _identifier(declared_name, label="declared output relation name")
+        exact = [output for output in outputs if output.name == name]
+        candidates = exact or [
+            output
+            for output in outputs
+            if not output.case_sensitive and output.name.casefold() == name.casefold()
+        ]
+        if len(candidates) != 1:
+            raise ValueError(f"declared output relation {name!r} is absent or ambiguous")
+        output = candidates[0]
+        if not output.materialized:
+            raise ValueError(f"declared output relation {name!r} is not materialized")
+        if output.output_schema != declared_schema:
+            raise ValueError(f"declared output relation {name!r} schema differs from compiler")
+        output.output_schema.validate_key(declared_key)
+        resolved.append(output)
+    return tuple(resolved)
 
 
 FelderaType.model_rebuild()

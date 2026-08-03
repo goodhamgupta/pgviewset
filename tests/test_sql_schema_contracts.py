@@ -5,10 +5,13 @@ from pydantic import BaseModel, ValidationError
 
 from pgviewkit.schema import (
     FelderaField,
+    FelderaOutputRelation,
     FelderaSqlType,
     FelderaType,
     OutputSchema,
     ViewKey,
+    parse_program_info_outputs,
+    verify_output_contracts,
 )
 from pgviewkit.sql import AdHocSql, ProgramSql
 
@@ -169,4 +172,119 @@ def test_recursive_type_shape_and_duplicate_identifiers_fail_closed() -> None:
                 FelderaField(name="ID", data_type=scalar),
                 FelderaField(name="id", data_type=scalar),
             )
+        )
+
+
+def test_program_info_output_contract_requires_exact_compiler_metadata() -> None:
+    program_info = {
+        "schema": {
+            "outputs": [
+                {
+                    "name": "CustomerTotals",
+                    "case_sensitive": True,
+                    "materialized": True,
+                    "fields": [
+                        {
+                            "name": "CustomerId",
+                            "case_sensitive": True,
+                            "columntype": {"type": "BIGINT", "nullable": False},
+                        },
+                        {
+                            "name": "Total",
+                            "case_sensitive": True,
+                            "columntype": {
+                                "type": "DECIMAL",
+                                "nullable": False,
+                                "precision": 38,
+                                "scale": 2,
+                            },
+                        },
+                    ],
+                }
+            ]
+        }
+    }
+    expected = OutputSchema.from_compiler_fields(
+        program_info["schema"]["outputs"][0]["fields"]  # type: ignore[index]
+    )
+
+    parsed = parse_program_info_outputs(program_info)
+    assert parsed == (
+        FelderaOutputRelation(
+            name="CustomerTotals",
+            case_sensitive=True,
+            materialized=True,
+            output_schema=expected,
+        ),
+    )
+    assert (
+        verify_output_contracts(
+            program_info,
+            {"CustomerTotals": (expected, ViewKey(("CustomerId",)))},
+        )
+        == parsed
+    )
+
+    wrong = expected.model_copy(
+        update={
+            "columns": (
+                FelderaField(
+                    name="CustomerId",
+                    case_sensitive=True,
+                    data_type=FelderaType.scalar(FelderaSqlType.INTEGER, nullable=False),
+                ),
+                expected.columns[1],
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="schema differs"):
+        verify_output_contracts(
+            program_info,
+            {"CustomerTotals": (wrong, ViewKey(("CustomerId",)))},
+        )
+
+
+def test_program_info_output_contract_rejects_missing_duplicate_and_nonmaterialized() -> None:
+    field = {
+        "name": "id",
+        "case_sensitive": False,
+        "columntype": {"type": "BIGINT", "nullable": False},
+    }
+    schema = OutputSchema.from_compiler_fields((field,))
+    with pytest.raises(ValueError, match="not materialized"):
+        verify_output_contracts(
+            {
+                "schema": {
+                    "outputs": [
+                        {
+                            "name": "v",
+                            "case_sensitive": False,
+                            "materialized": False,
+                            "fields": [field],
+                        }
+                    ]
+                }
+            },
+            {"v": (schema, ViewKey(("id",)))},
+        )
+    with pytest.raises(ValueError, match="duplicate output"):
+        parse_program_info_outputs(
+            {
+                "schema": {
+                    "outputs": [
+                        {
+                            "name": name,
+                            "case_sensitive": False,
+                            "materialized": True,
+                            "fields": [field],
+                        }
+                        for name in ("V", "v")
+                    ]
+                }
+            }
+        )
+    with pytest.raises(ValueError, match="absent or ambiguous"):
+        verify_output_contracts(
+            {"schema": {"outputs": []}},
+            {"v": (schema, ViewKey(("id",)))},
         )
