@@ -9,12 +9,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+from scripts import check_dist
+
 SOURCE_DATE_EPOCH = "1784937600"
-ARTIFACT_NAMES = (
-    "pgviewkit-0.3.0a1-py3-none-any.whl",
-    "pgviewkit-0.3.0a1.tar.gz",
-)
 ROOT = Path(__file__).resolve().parents[1]
+ARTIFACT_NAMES = (
+    check_dist.EXPECTED_WHEEL_FILENAME,
+    check_dist.EXPECTED_SDIST_FILENAME,
+)
 DIST = ROOT / "dist"
 BUILD_CONSTRAINTS = ROOT / "build-constraints.txt"
 CHECKER = ROOT / "scripts" / "check_dist.py"

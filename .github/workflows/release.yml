@@ -1,0 +1,193 @@
+name: Production release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions: {}
+
+concurrency:
+  group: pgviewkit-production-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify release artifacts
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.contract.outputs.version }}
+      wheel: ${{ steps.contract.outputs.wheel }}
+      sdist: ${{ steps.contract.outputs.sdist }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+      - id: contract
+        name: Validate stable signed tag
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git verify-tag "${GITHUB_REF_NAME}"
+          uv run --no-project --python 3.13 scripts/release_contract.py \
+            validate-tag \
+            --tag "${GITHUB_REF_NAME}" \
+            --require-stable \
+            --github-output "${GITHUB_OUTPUT}"
+      - run: uv sync --locked --all-extras --dev
+      - run: npm install --global @informalsystems/quint@0.32.0
+      - run: go install github.com/driusan/lmt@62fe18f2f6a6e11c158ff2b2209e1082a4fcd59c
+      - run: make check
+      - run: make release-build
+      - name: Validate and smoke-test artifact set
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          uv run --no-project --python 3.13 scripts/release_contract.py validate-dist dist
+          for python_version in 3.11 3.12 3.13; do
+            uv run --isolated --no-project --python "${python_version}" --with "./dist/${{ steps.contract.outputs.wheel }}" python -c "import pgviewkit; assert pgviewkit.__version__ == '${{ steps.contract.outputs.version }}'"
+            uv run --isolated --no-project --python "${python_version}" --with "./dist/${{ steps.contract.outputs.sdist }}" python -c "import pgviewkit; assert pgviewkit.__version__ == '${{ steps.contract.outputs.version }}'"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgviewkit-production-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  runtime:
+    name: Qualify official runtime
+    uses: ./.github/workflows/production-runtime.yml
+    with:
+      image: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_IMAGE }}
+      image-digest: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_IMAGE_DIGEST }}
+      version: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_VERSION }}
+      revision: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_REVISION }}
+      build-id: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_BUILD_ID }}
+      platform: ${{ vars.PGVIEWKIT_PRODUCTION_FELDERA_PLATFORM }}
+
+  publish-testpypi:
+    name: Publish exact artifacts to TestPyPI
+    needs: [build, runtime]
+    runs-on: ubuntu-24.04
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgviewkit-production-dist
+          path: dist/
+      - name: Publish with Trusted Publishing and attestations
+        run: >-
+          uv publish
+          --publish-url https://test.pypi.org/legacy/
+          --check-url https://test.pypi.org/simple/
+          --trusted-publishing always
+          --no-config
+          dist/${{ needs.build.outputs.wheel }}
+          dist/${{ needs.build.outputs.sdist }}
+
+  verify-testpypi:
+    name: Verify TestPyPI artifact identity
+    needs: [build, publish-testpypi]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgviewkit-production-dist
+          path: dist/
+      - name: Verify remote hashes and download exact files
+        run: >-
+          uv run --no-project --python 3.13 scripts/verify_testpypi.py dist
+          --version ${{ needs.build.outputs.version }}
+          --attempts 24
+          --delay-seconds 5
+          --download-dir testpypi-dist
+      - name: Smoke-test downloaded artifacts
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for python_version in 3.11 3.12 3.13; do
+            uv run --isolated --no-project --python "${python_version}" --default-index https://pypi.org/simple/ --with "./testpypi-dist/${{ needs.build.outputs.wheel }}" python -c "import pgviewkit; assert pgviewkit.__version__ == '${{ needs.build.outputs.version }}'"
+            uv run --isolated --no-project --python "${python_version}" --default-index https://pypi.org/simple/ --with "./testpypi-dist/${{ needs.build.outputs.sdist }}" python -c "import pgviewkit; assert pgviewkit.__version__ == '${{ needs.build.outputs.version }}'"
+          done
+
+  publish-pypi:
+    name: Publish exact artifacts to PyPI
+    needs: [build, verify-testpypi]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgviewkit-production-dist
+          path: dist/
+      - name: Publish with Trusted Publishing and attestations
+        run: >-
+          uv publish
+          --publish-url https://upload.pypi.org/legacy/
+          --check-url https://pypi.org/simple/
+          --trusted-publishing always
+          --no-config
+          dist/${{ needs.build.outputs.wheel }}
+          dist/${{ needs.build.outputs.sdist }}
+
+  github-release:
+    name: Attach verified artifacts to GitHub Release
+    needs: [build, publish-pypi]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgviewkit-production-dist
+          path: dist/
+      - name: Create immutable release record
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "${GITHUB_REF_NAME}"
+          "dist/${{ needs.build.outputs.wheel }}"
+          "dist/${{ needs.build.outputs.sdist }}"
+          --repo "${GITHUB_REPOSITORY}"
+          --verify-tag
+          --title "PgViewKit ${{ needs.build.outputs.version }}"
+          --generate-notes

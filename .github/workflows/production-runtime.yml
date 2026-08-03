@@ -1,0 +1,88 @@
+name: Production runtime qualification
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+      image-digest:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      revision:
+        required: true
+        type: string
+      build-id:
+        required: true
+        type: string
+      platform:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Official Feldera image including @sha256 digest
+        required: true
+        type: string
+      image-digest:
+        description: Qualified image digest
+        required: true
+        type: string
+      version:
+        description: Exact Feldera server and SDK version
+        required: true
+        type: string
+      revision:
+        description: Exact upstream source revision
+        required: true
+        type: string
+      build-id:
+        description: Immutable qualification identity
+        required: true
+        type: string
+      platform:
+        description: Qualified platform
+        required: true
+        type: choice
+        options:
+          - linux/amd64
+          - linux/arm64
+
+permissions:
+  contents: read
+
+jobs:
+  production-runtime:
+    runs-on: ${{ inputs.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: true
+      - name: Verify Podman
+        run: |
+          podman --version
+          podman compose version
+      - name: Start Podman API service
+        run: bash scripts/ci_podman_service.sh start
+      - run: uv sync --locked --all-extras --dev
+      - name: Run stock production qualification
+        env:
+          PGVIEWKIT_PRODUCTION_FELDERA_IMAGE: ${{ inputs.image }}
+          PGVIEWKIT_PRODUCTION_FELDERA_PLATFORM: ${{ inputs.platform }}
+          PGVIEWKIT_E2E_EXPECTED_VERSION: ${{ inputs.version }}
+          PGVIEWKIT_E2E_EXPECTED_REVISION: ${{ inputs.revision }}
+          PGVIEWKIT_E2E_EXPECTED_IMAGE_DIGEST: ${{ inputs['image-digest'] }}
+          PGVIEWKIT_E2E_EXPECTED_BUILD_ID: ${{ inputs['build-id'] }}
+        run: bash scripts/run_production_e2e.sh
+      - name: Stop Podman API service
+        if: always()
+        run: bash scripts/ci_podman_service.sh stop

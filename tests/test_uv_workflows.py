@@ -147,3 +147,73 @@ def test_testpypi_publish_workflow_releases_every_declared_version() -> None:
 
     assert workflow.count("if: github.ref == 'refs/heads/main'") == 3
     assert "persist-credentials: false" in workflow
+
+
+def test_all_workflow_actions_are_pinned_to_commits() -> None:
+    violations: list[str] = []
+    for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        text = workflow.read_text(encoding="utf-8")
+        for reference in re.findall(r"uses:\s+([^@\s]+)@([^\s]+)", text):
+            action, revision = reference
+            if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                violations.append(f"{workflow.name}: {action}@{revision}")
+
+    assert not violations, "\n".join(violations)
+
+
+def test_production_release_uses_trusted_publishing_and_exact_artifacts() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    assert "validate-tag" in workflow
+    assert "--require-stable" in workflow
+    assert 'git verify-tag "${GITHUB_REF_NAME}"' in workflow
+    assert "uses: ./.github/workflows/production-runtime.yml" in workflow
+    assert "environment: testpypi" in workflow
+    assert "environment: pypi" in workflow
+    assert workflow.count("id-token: write") == 2
+    assert workflow.count("--trusted-publishing always") == 2
+    assert "--no-attestations" not in workflow
+    assert "TEST_PYPI_TOKEN" not in workflow
+    assert "PYPI_TOKEN" not in workflow
+    assert "uv publish" in workflow
+    assert "make check" in workflow
+    assert "make release-build" in workflow
+    assert "actions/download-artifact@" in workflow
+    assert "gh release create" in workflow
+    assert "PGVIEWKIT_PRODUCTION_FELDERA_IMAGE" in workflow
+
+
+def test_production_runtime_requires_official_digest_and_podman() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "production-runtime.yml").read_text(
+        encoding="utf-8"
+    )
+    runner = (ROOT / "scripts" / "run_production_e2e.sh").read_text(encoding="utf-8")
+    compose = (ROOT / "compose.production-e2e.yaml").read_text(encoding="utf-8")
+
+    assert "podman compose" in workflow
+    assert "bash scripts/run_production_e2e.sh" in workflow
+    assert "PGVIEWKIT_PRODUCTION_FELDERA_IMAGE" in workflow
+    assert "@sha256:[0-9a-f]{64}" in runner
+    assert "podman pull --platform" in runner
+    assert "org.opencontainers.image.revision" in runner
+    assert "PGVIEWKIT_E2E_PROFILE=verified-positive" in runner
+    assert "PGVIEWKIT_PRODUCTION_FELDERA_IMAGE" in compose
+    assert "build:" not in compose
+
+
+def test_verified_positive_pulls_prebuilt_test_only_overlay() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "verified-positive.yml").read_text(
+        encoding="utf-8"
+    )
+    builder = (ROOT / ".github" / "workflows" / "build-test-overlay.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "PGVIEWKIT_TEST_OVERLAY_IMAGE" in workflow
+    assert "podman pull --platform linux/arm64" in workflow
+    assert "podman build" not in workflow
+    assert "packages: write" in builder
+    assert "ghcr.io/${{ github.repository_owner }}/pgviewkit-feldera-test" in builder
+    assert "podman build" in builder
+    assert "podman push --digestfile" in builder
+    assert "io.pgviewkit.production-eligible" in builder

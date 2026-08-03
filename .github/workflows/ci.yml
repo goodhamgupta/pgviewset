@@ -44,7 +44,14 @@ jobs:
       - run: uv sync --locked --all-extras --dev
       - run: make audit
       - run: make release-build
-      - run: uv run --isolated --no-project --python 3.13 --with ./dist/pgviewkit-0.3.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.3.0a1'"
+      - name: Smoke-test wheel on every supported Python
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          version="$(uv run --no-project --python 3.13 scripts/project_version.py)"
+          for python_version in 3.11 3.12 3.13; do
+            uv run --isolated --no-project --python "${python_version}" --with "./dist/pgviewkit-${version}-py3-none-any.whl" python -c "import pgviewkit; assert pgviewkit.__version__ == '${version}'"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pgviewkit-dist

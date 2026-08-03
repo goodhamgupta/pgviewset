@@ -2,13 +2,22 @@ name: Verified positive CDC gate
 
 on:
   workflow_dispatch:
+    inputs:
+      overlay-image:
+        description: Test-only GHCR image including @sha256 digest
+        required: false
+        type: string
   workflow_call:
+    inputs:
+      overlay-image:
+        required: false
+        type: string
 
 permissions:
   contents: read
 
-# The tested pipeline and database are local to the runner, but serialization
-# avoids competing multi-gigabyte overlay builds for the same ref.
+# The tested pipeline and database are local to the runner. The workflow pulls
+# one prebuilt test-only image by immutable digest and never rebuilds it.
 concurrency:
   group: pgviewkit-verified-positive-${{ github.ref }}
   cancel-in-progress: false
@@ -41,13 +50,15 @@ jobs:
       - name: Install locked Python environment
         run: uv sync --locked --all-extras --dev
 
-      - name: Build test-only Feldera overlay
+      - name: Pull locked test-only Feldera overlay
+        env:
+          OVERLAY_IMAGE: ${{ inputs.overlay-image || vars.PGVIEWKIT_TEST_OVERLAY_IMAGE }}
+        shell: bash
         run: |
-          podman build \
-            --platform linux/arm64 \
-            --build-arg PGVIEWKIT_ENABLE_TEST_OVERLAY=1 \
-            --tag localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1 \
-            tests/infra/feldera-0.324.0-cdc-classifier
+          set -Eeuo pipefail
+          [[ "${OVERLAY_IMAGE}" =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]
+          podman pull --platform linux/arm64 "${OVERLAY_IMAGE}"
+          podman tag "${OVERLAY_IMAGE}" localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
 
       - name: Start Podman API service
         run: bash scripts/ci_podman_service.sh start

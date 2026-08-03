@@ -18,8 +18,25 @@ from datetime import UTC, datetime
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
-EXPECTED_NAME = "pgviewkit"
-EXPECTED_VERSION = "0.3.0a1"
+DEFAULT_SOURCE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _release_identity(source_root: Path) -> tuple[str, str]:
+    with (source_root / "pyproject.toml").open("rb") as file:
+        configuration = tomllib.load(file)
+    project = configuration.get("project")
+    if not isinstance(project, dict):
+        raise ValueError("pyproject.toml must contain a project table")
+    name = project.get("name")
+    version = project.get("version")
+    if not isinstance(name, str) or not name:
+        raise ValueError("pyproject.toml project.name must be a non-empty string")
+    if not isinstance(version, str) or not version:
+        raise ValueError("pyproject.toml project.version must be a non-empty string")
+    return name, version
+
+
+EXPECTED_NAME, EXPECTED_VERSION = _release_identity(DEFAULT_SOURCE_ROOT)
 EXPECTED_SOURCE_DATE_EPOCH = 1_784_937_600
 EXPECTED_SDIST_ROOT = f"{EXPECTED_NAME}-{EXPECTED_VERSION}"
 EXPECTED_SDIST_FILENAME = f"{EXPECTED_SDIST_ROOT}.tar.gz"
@@ -29,19 +46,23 @@ EXPECTED_ZIP_DATETIME = datetime.fromtimestamp(EXPECTED_SOURCE_DATE_EPOCH, tz=UT
 SDIST_ROOT_FILES = frozenset(
     {
         ".gitignore",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
         "LICENSE",
         "Makefile",
         "README.md",
+        "SECURITY.md",
         "build-constraints.in",
         "build-constraints.txt",
         "compose.e2e.yaml",
+        "compose.production-e2e.yaml",
         "compose.verified-e2e.yaml",
         "pyproject.toml",
         "uv.lock",
     }
 )
 SDIST_SOURCE_TREES = (
-    Path(".github/workflows"),
+    Path(".github"),
     Path("docs"),
     Path("examples"),
     Path("python"),

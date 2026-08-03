@@ -1,0 +1,69 @@
+name: Build test-only Feldera overlay
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: pgviewkit-test-overlay-arm64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      LOCAL_IMAGE: localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
+      GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/pgviewkit-feldera-test:0.324.0-cdc-classifier-test-v1-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify native ARM64 Podman runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(uname -m)" = "aarch64"
+          podman --version
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: >-
+          podman login ghcr.io
+          --username "${GITHUB_ACTOR}"
+          --password-stdin <<<"${GHCR_TOKEN}"
+      - name: Build locked test-only image
+        run: >-
+          podman build
+          --platform linux/arm64
+          --build-arg PGVIEWKIT_ENABLE_TEST_OVERLAY=1
+          --tag "${LOCAL_IMAGE}"
+          tests/infra/feldera-0.324.0-cdc-classifier
+      - name: Verify overlay labels before publication
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{ index .Labels "io.pgviewkit.purpose" }}')" = test-only
+          test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{ index .Labels "io.pgviewkit.production-eligible" }}')" = false
+          test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{.Architecture}}')" = arm64
+      - name: Push image and record immutable digest
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          podman tag "${LOCAL_IMAGE}" "${GHCR_IMAGE}"
+          podman push --digestfile ghcr-digest.txt "${GHCR_IMAGE}"
+          digest="$(tr -d '\r\n' < ghcr-digest.txt)"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s@%s\n' "${GHCR_IMAGE%:*}" "${digest}" > ghcr-image-ref.txt
+          printf 'Set `PGVIEWKIT_TEST_OVERLAY_IMAGE` to `%s`.\n' "$(cat ghcr-image-ref.txt)" >> "${GITHUB_STEP_SUMMARY}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgviewkit-test-overlay-arm64-reference
+          path: |
+            ghcr-digest.txt
+            ghcr-image-ref.txt
+          if-no-files-found: error
+          retention-days: 90
