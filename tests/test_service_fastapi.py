@@ -2364,7 +2364,19 @@ async def test_repeated_cancellation_does_not_abandon_unary_worker_capacity() ->
 
         backend.status_release.set()
 
-    assert backend.active_status_calls == 0
+    # Cancelling an observation abandons only its awaiter.  The worker keeps
+    # the runner lease until the synchronous backend call really returns, so
+    # task-group exit can legitimately win the race with the worker thread's
+    # final accounting on a slower scheduler.
+    with anyio.fail_after(1):
+        while service._runner.active_workers:
+            await anyio.lowlevel.checkpoint()
+
+    with backend._status_lock:
+        assert backend.active_status_calls == 0
+        assert backend.status_calls == 1
+        assert backend.max_active_status_calls == 1
+    await service.aclose(timeout_s=1)
 
 
 @pytest.mark.anyio
