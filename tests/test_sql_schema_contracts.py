@@ -6,7 +6,9 @@ import pytest
 import sqlalchemy as sa
 from pydantic import BaseModel, ValidationError
 
-from pgviewkit.models import MaterializedView, PipelineSpec, SourceTable
+from pgviewkit.compiler import compile_pipeline
+from pgviewkit.errors import CompilationError
+from pgviewkit.models import CompiledProgram, MaterializedView, PipelineSpec, SourceTable
 from pgviewkit.schema import (
     FelderaField,
     FelderaOutputRelation,
@@ -56,6 +58,7 @@ def test_opaque_sql_pydantic_validation_preserves_runtime_type() -> None:
 
 def test_every_program_escape_hatch_preserves_the_program_sql_boundary() -> None:
     source = SourceTable(name="source", ddl="  CREATE TABLE source (id BIGINT);  ")
+    query_view = MaterializedView(name="query_output", query="  SELECT 1;  ")
     view = MaterializedView(name="output", ddl="  CREATE VIEW output AS SELECT 1;  ")
     pipeline = PipelineSpec(
         name="opaque_program",
@@ -66,6 +69,7 @@ def test_every_program_escape_hatch_preserves_the_program_sql_boundary() -> None
     )
 
     assert type(source.ddl) is ProgramSql
+    assert type(query_view.query) is ProgramSql
     assert type(view.ddl) is ProgramSql
     assert type(pipeline.prelude_sql[0]) is ProgramSql
     assert type(pipeline.epilogue_sql[0]) is ProgramSql
@@ -77,6 +81,7 @@ def test_every_program_escape_hatch_preserves_the_program_sql_boundary() -> None
     "factory",
     [
         lambda value: SourceTable(name="source", ddl=value),
+        lambda value: MaterializedView(name="output", query=value),
         lambda value: MaterializedView(name="output", ddl=value),
         lambda value: PipelineSpec(name="program", prelude_sql=(value,)),
         lambda value: PipelineSpec(name="program", epilogue_sql=(value,)),
@@ -91,6 +96,44 @@ def test_program_escape_hatches_reject_other_sql_dialects_and_expression_trees(
         factory(sa.select(sa.literal(1)))
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        AdHocSql("SELECT * FROM output"),
+        sa.select(sa.literal(1)),
+    ],
+)
+def test_program_models_revalidate_sql_dialects_on_copy(value: object) -> None:
+    source = SourceTable(name="source", ddl="CREATE TABLE source (id BIGINT)")
+    view = MaterializedView(name="output", query="SELECT 1")
+    pipeline = PipelineSpec(name="program", prelude_sql=("CREATE TYPE status AS VARCHAR",))
+
+    with pytest.raises(ValidationError):
+        source.model_copy(update={"ddl": value})
+    with pytest.raises(ValidationError):
+        view.model_copy(update={"query": value})
+    with pytest.raises(ValidationError):
+        pipeline.model_copy(update={"prelude_sql": (value,)})
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        AdHocSql("SELECT * FROM output"),
+        sa.select(sa.literal(1)),
+    ],
+)
+def test_compiler_revalidates_deliberately_unchecked_pydantic_models(value: object) -> None:
+    unchecked_view = MaterializedView.model_construct(name="output", query=value)
+    unchecked_pipeline = PipelineSpec.model_construct(
+        name="program",
+        views=(unchecked_view,),
+    )
+
+    with pytest.raises(CompilationError, match="compiler-boundary validation"):
+        compile_pipeline(unchecked_pipeline)
+
+
 @pytest.mark.parametrize("sql_type", [ProgramSql, AdHocSql])
 def test_opaque_sql_rejects_empty_nul_and_non_strings(sql_type: type[str]) -> None:
     with pytest.raises(ValueError, match="must not be empty"):
@@ -99,6 +142,32 @@ def test_opaque_sql_rejects_empty_nul_and_non_strings(sql_type: type[str]) -> No
         sql_type("SELECT '\x00'")
     with pytest.raises(TypeError, match="requires a string"):
         sql_type(1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("sql_type", [ProgramSql, AdHocSql])
+def test_opaque_sql_rejects_unclassified_string_subclasses(sql_type: type[str]) -> None:
+    class UnknownSql(str):
+        pass
+
+    with pytest.raises(TypeError, match="only plain str or an exact"):
+        sql_type(UnknownSql("SELECT 1"))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        AdHocSql("SELECT * FROM output"),
+        sa.select(sa.literal(1)),
+    ],
+)
+def test_compiled_program_factory_rejects_non_program_sql(value: object) -> None:
+    with pytest.raises(TypeError):
+        CompiledProgram.from_compiler(
+            name="program",
+            sql=value,
+            source_schema_fingerprint="0" * 64,
+            source_schema_inspectable=True,
+        )
 
 
 def test_compiler_schema_parser_is_recursive_and_lossless() -> None:

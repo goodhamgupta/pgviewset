@@ -384,6 +384,20 @@ class PipelineCompiler:
         deployment idempotence checks.
         """
 
+        if not isinstance(spec, PipelineSpec):
+            raise CompilationError("compiler input must be a validated PipelineSpec")
+        try:
+            # Pydantic exposes deliberately unchecked construction APIs.  The
+            # compiler is the trust boundary at which nested SQL dialect types
+            # must be validated again before any statement is rendered.
+            spec = PipelineSpec.model_validate(spec.model_dump(mode="python", round_trip=True))
+        except Exception:
+            candidate_name = getattr(spec, "name", None)
+            raise CompilationError(
+                "pipeline specification failed full compiler-boundary validation",
+                pipeline_name=(candidate_name if isinstance(candidate_name, str) else None),
+            ) from None
+
         statements = [_normalize_statement(item) for item in spec.prelude_sql]
         connectors: list[CompiledConnector] = []
         index_names: set[str] = set()

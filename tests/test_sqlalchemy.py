@@ -10,9 +10,12 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from pgviewkit._async import AsyncExecutionTimeoutError
 from pgviewkit.models import ConnectorConfig
+from pgviewkit.sql import AdHocSql, ProgramSql
 from pgviewkit.sqlalchemy import (
+    FelderaColumn,
     SchemaMappingError,
     SQLAlchemyIntegrationError,
+    SQLAlchemyTableRegistration,
     UnsupportedPostgresTypeError,
     create_table_ddl,
     postgresql_type_to_feldera,
@@ -147,6 +150,7 @@ def test_registration_lowers_to_explicit_feldera_ddl_and_source_model() -> None:
     ddl = create_table_ddl(registration, connector=connector)
     source = registration.to_source_table(connector=connector)
 
+    assert type(ddl) is ProgramSql
     assert '"id" BIGINT NOT NULL' in ddl
     assert '"description" VARCHAR NULL' in ddl
     assert 'PRIMARY KEY ("id")' in ddl
@@ -157,6 +161,30 @@ def test_registration_lowers_to_explicit_feldera_ddl_and_source_model() -> None:
     assert source.primary_key == ("id",)
     assert source.columns[1].nullable is True
     assert source.connectors == (connector,)
+
+
+@pytest.mark.parametrize(
+    "sql_type",
+    [
+        AdHocSql("SELECT * FROM output"),
+        sa.select(sa.literal(1)),
+    ],
+)
+def test_manual_feldera_columns_reject_statement_dialects_and_expression_trees(
+    sql_type: object,
+) -> None:
+    with pytest.raises(SchemaMappingError):
+        FelderaColumn(name="value", sql_type=sql_type, nullable=False)  # type: ignore[arg-type]
+
+
+def test_manual_registration_rejects_unvalidated_column_values() -> None:
+    with pytest.raises(SchemaMappingError, match="FelderaColumn"):
+        SQLAlchemyTableRegistration(
+            source_name="orders",
+            source_schema=None,
+            feldera_name="orders",
+            columns=(sa.select(sa.literal(1)),),  # type: ignore[arg-type]
+        )
 
 
 def test_register_metadata_is_deterministic_filterable_and_rejects_name_collisions() -> None:

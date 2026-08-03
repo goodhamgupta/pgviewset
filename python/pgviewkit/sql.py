@@ -17,13 +17,18 @@ class _OpaqueSql(str):
     dialect: ClassVar[str]
 
     def __new__(cls, value: str) -> _OpaqueSql:
-        if isinstance(value, _OpaqueSql) and type(value) is not cls:
+        if type(value) is cls:
+            return str.__new__(cls, str(value).strip())
+        if type(value) is not str:
+            if isinstance(value, _OpaqueSql):
+                raise TypeError(
+                    f"{type(value).__name__} cannot be used as {cls.__name__}; "
+                    "Feldera program and ad-hoc SQL are different dialects"
+                )
             raise TypeError(
-                f"{type(value).__name__} cannot be used as {cls.__name__}; "
-                "Feldera program and ad-hoc SQL are different dialects"
+                f"{cls.__name__} requires a string; only plain str or an exact "
+                f"{cls.__name__} value is accepted"
             )
-        if not isinstance(value, str):
-            raise TypeError(f"{cls.__name__} requires a string")
         normalized = value.strip()
         if not normalized:
             raise ValueError(f"{cls.__name__} must not be empty")

@@ -13,6 +13,7 @@ import json
 import math
 import re
 from collections.abc import Iterator, Mapping
+from copy import deepcopy
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
@@ -483,6 +484,27 @@ class FrozenModel(BaseModel):
         frozen=True,
         validate_default=True,
     )
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Copy through validation instead of Pydantic's unchecked update path.
+
+        Several public models carry opaque SQL dialect values.  Allowing an
+        unchecked update would let a value validated for one Feldera compiler
+        surface occupy a field belonging to the other surface.  Public model
+        copies therefore round-trip through Python-mode data and full nested
+        validation.
+        """
+
+        payload = self.model_dump(mode="python", round_trip=True)
+        if deep:
+            payload = deepcopy(payload)
+        payload.update(dict(update or {}))
+        return type(self).model_validate(payload)
 
 
 class CompilationProfile(StrEnum):
@@ -958,8 +980,9 @@ class CompiledConnector(FrozenModel):
     ) -> Self:
         """Copy through validation; Pydantic's default update path skips it."""
 
-        del deep  # Every public container is immutable and validation detaches JSON.
         payload = self.model_dump(mode="python", round_trip=True)
+        if deep:
+            payload = deepcopy(payload)
         payload.update(dict(update or {}))
         return type(self).model_validate(payload)
 
@@ -1165,8 +1188,9 @@ class CompiledProgram(FrozenModel):
     ) -> Self:
         """Copy through full validation instead of Pydantic's unchecked update."""
 
-        del deep
         payload = self.model_dump(mode="python", round_trip=True)
+        if deep:
+            payload = deepcopy(payload)
         payload.update(dict(update or {}))
         return type(self).model_validate(payload)
 

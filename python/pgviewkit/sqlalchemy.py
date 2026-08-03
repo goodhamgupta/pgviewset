@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._async import complete_async_call, run_async_call_with_deadline
+from .sql import AdHocSql, ProgramSql
 
 if TYPE_CHECKING:
     from sqlalchemy import MetaData
@@ -117,6 +118,35 @@ class FelderaColumn:
     source_type: str | None = None
     default_sql: str | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name or "\x00" in self.name:
+            raise SchemaMappingError("Feldera column names must be non-empty strings without NUL")
+        for label, value in (("sql_type", self.sql_type), ("default_sql", self.default_sql)):
+            if value is None:
+                continue
+            if isinstance(value, (AdHocSql, ProgramSql)):
+                raise SchemaMappingError(
+                    f"Feldera column {label} must be an explicit SQL fragment, "
+                    "not an opaque SQL statement"
+                )
+            if not isinstance(value, str):
+                raise SchemaMappingError(f"Feldera column {label} must be a string")
+            normalized = value.strip()
+            if not normalized:
+                raise SchemaMappingError(f"Feldera column {label} must not be empty")
+            if "\x00" in normalized or any(
+                marker in normalized for marker in (";", "--", "/*", "*/")
+            ):
+                raise SchemaMappingError(
+                    f"Feldera column {label} must be one SQL fragment without "
+                    "NUL, comments, or statement terminators"
+                )
+            object.__setattr__(self, label, normalized)
+        if not isinstance(self.nullable, bool) or not isinstance(self.primary_key, bool):
+            raise SchemaMappingError("Feldera column flags must be booleans")
+        if self.source_type is not None and not isinstance(self.source_type, str):
+            raise SchemaMappingError("Feldera column source_type must be a string or None")
+
 
 @dataclass(frozen=True, slots=True)
 class SQLAlchemyTableRegistration:
@@ -128,6 +158,32 @@ class SQLAlchemyTableRegistration:
     columns: tuple[FelderaColumn, ...]
     diagnostics: tuple[SchemaDiagnostic, ...] = ()
     sqlalchemy_table: Any = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("source_name", self.source_name),
+            ("feldera_name", self.feldera_name),
+        ):
+            if not isinstance(value, str) or not value or "\x00" in value:
+                raise SchemaMappingError(f"{label} must be a non-empty string without NUL")
+        if self.source_schema is not None and (
+            not isinstance(self.source_schema, str)
+            or not self.source_schema
+            or "\x00" in self.source_schema
+        ):
+            raise SchemaMappingError("source_schema must be a non-empty string without NUL or None")
+        if not isinstance(self.columns, tuple) or not self.columns:
+            raise SchemaMappingError("SQLAlchemy table registration needs a column tuple")
+        if any(not isinstance(column, FelderaColumn) for column in self.columns):
+            raise SchemaMappingError(
+                "SQLAlchemy table registration columns must be FelderaColumn values"
+            )
+        if not isinstance(self.diagnostics, tuple) or any(
+            not isinstance(diagnostic, SchemaDiagnostic) for diagnostic in self.diagnostics
+        ):
+            raise SchemaMappingError(
+                "SQLAlchemy table registration diagnostics must be SchemaDiagnostic values"
+            )
 
     @property
     def source_key(self) -> str:
@@ -163,7 +219,7 @@ class SQLAlchemyTableRegistration:
         *,
         connector: Any | Sequence[Any] | None = None,
         materialized: bool | None = True,
-    ) -> str:
+    ) -> ProgramSql:
         """Render a deterministic Feldera ``CREATE TABLE`` statement."""
 
         return create_table_ddl(self, connector=connector, materialized=materialized)
@@ -1068,7 +1124,7 @@ def create_table_ddl(
     *,
     connector: Any | Sequence[Any] | None = None,
     materialized: bool | None = True,
-) -> str:
+) -> ProgramSql:
     """Generate deterministic Feldera ``CREATE TABLE`` DDL.
 
     The generated connector JSON uses sorted keys and compact separators.  URI
@@ -1077,6 +1133,10 @@ def create_table_ddl(
     must not log it.
     """
 
+    if not isinstance(registration, SQLAlchemyTableRegistration):
+        raise SchemaMappingError(
+            "create_table_ddl requires a validated SQLAlchemyTableRegistration"
+        )
     registration.raise_for_errors()
     column_lines = [
         (
@@ -1119,7 +1179,7 @@ def create_table_ddl(
             f"    '{key}' = '{value.replace(chr(39), chr(39) * 2)}'" for key, value in properties
         )
         ddl += f" WITH (\n{rendered}\n)"
-    return ddl + ";"
+    return ProgramSql(ddl + ";")
 
 
 __all__ = [

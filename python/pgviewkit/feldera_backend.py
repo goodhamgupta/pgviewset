@@ -856,9 +856,10 @@ def _read_query_tokens(sql: str) -> tuple[tuple[str, str, int], ...]:
 def _validate_bounded_select(sql: str) -> AdHocSql:
     """Accept one bounded, ordered SELECT and reject every mutation surface."""
 
-    normalized = sql.strip()
-    if not normalized:
-        raise ValueError("query SQL must not be empty")
+    try:
+        normalized = str(AdHocSql(sql))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(str(exc)) from None
     tokens = _read_query_tokens(normalized)
     words = [
         (index, value, depth) for index, (kind, value, depth) in enumerate(tokens) if kind == "word"

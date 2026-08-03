@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 import pgviewkit
 import pgviewkit.feldera_backend as adapter
@@ -42,6 +43,7 @@ from pgviewkit.models import (
     SubscriptionMessageKind,
 )
 from pgviewkit.schema import FelderaField, FelderaSqlType, FelderaType, OutputSchema, ViewKey
+from pgviewkit.sql import ProgramSql
 
 _TEST_BUILD_ID = "feldera-test-build"
 _TEST_PLATFORM = "linux/arm64"
@@ -1149,6 +1151,22 @@ def test_query_preserves_mapping_types_and_column_discovery_order() -> None:
     pipeline.rows = [1]
     with pytest.raises(UnsupportedSDKVersionError, match="not mappings"):
         backend.query("orders", "SELECT * FROM totals ORDER BY id ASC LIMIT 100")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        ProgramSql("SELECT * FROM totals ORDER BY id LIMIT 1"),
+        sa.select(sa.literal(1)),
+    ],
+)
+def test_query_rejects_program_sql_and_sqlalchemy_expression_trees(sql: object) -> None:
+    pipeline = _Pipeline(state="RUNNING")
+    backend = _backend(client=_Client(pipelines={"orders": pipeline}))
+
+    with pytest.raises(QueryExecutionError):
+        backend.query("orders", sql)  # type: ignore[arg-type]
+    assert not any(call[0] == "query" for call in pipeline.calls)
 
 
 @pytest.mark.parametrize(
