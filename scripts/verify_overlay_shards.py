@@ -1,4 +1,4 @@
-"""Validate a complete pair of verified-positive overlay evidence shards."""
+"""Validate exact JUnit identities and a complete overlay evidence set."""
 
 from __future__ import annotations
 
@@ -7,9 +7,16 @@ import hashlib
 import importlib.util
 import re
 import sys
+import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+if __package__:
+    from scripts.verified_overlay_shards import SHARDS, expected_junit_cases
+else:
+    from verified_overlay_shards import SHARDS, expected_junit_cases
 
 ROOT = Path(__file__).resolve().parents[1]
 ATTESTATION_TOOL = ROOT / "tests" / "infra" / "feldera-0.324.0-cdc-classifier" / "attest-overlay.py"
@@ -19,12 +26,79 @@ OVERLAY_REFERENCE_RE = re.compile(
 )
 LOCAL_IMAGE_REFERENCE = "localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1"
 EXPECTED_PLATFORM = "linux/arm64"
-SHARDS = ("chinook", "dbsp-tutorial")
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
 
 class EvidenceSetError(RuntimeError):
     """Raised when shard evidence is incomplete, inconsistent, or malformed."""
+
+
+def _local_name(element: ET.Element) -> str:
+    return element.tag.rsplit("}", 1)[-1]
+
+
+def validate_junit_cases(junit_path: Path, shard: str) -> tuple[tuple[str, str, str], ...]:
+    """Require exactly the source-controlled passed test cases for ``shard``."""
+
+    try:
+        expected = expected_junit_cases(shard)
+    except ValueError as error:
+        raise EvidenceSetError(str(error)) from error
+    try:
+        root = ET.fromstring(junit_path.read_bytes())
+    except (OSError, ET.ParseError) as error:
+        raise EvidenceSetError(
+            f"{junit_path.name}: cannot read exact JUnit cases: {error}"
+        ) from error
+
+    actual: list[tuple[str, str, str]] = []
+    non_passed: list[tuple[str, str, str]] = []
+    for testcase in (element for element in root.iter() if _local_name(element) == "testcase"):
+        file_name = testcase.get("file")
+        classname = testcase.get("classname")
+        name = testcase.get("name")
+        if not file_name or not classname or not name:
+            raise EvidenceSetError(
+                f"{junit_path.name}: every testcase must declare non-empty "
+                "file, classname, and name"
+            )
+        typed_identity = (file_name, classname, name)
+        actual.append(typed_identity)
+        if any(_local_name(outcome) in {"failure", "error", "skipped"} for outcome in testcase):
+            non_passed.append(typed_identity)
+
+    duplicates = sorted(identity for identity, count in Counter(actual).items() if count > 1)
+    if duplicates:
+        raise EvidenceSetError(f"{junit_path.name}: duplicate testcase identities: {duplicates}")
+    if non_passed:
+        raise EvidenceSetError(
+            f"{junit_path.name}: required testcases were not passed: {sorted(non_passed)}"
+        )
+    actual_set = set(actual)
+    expected_set = set(expected)
+    if actual_set != expected_set or len(actual) != len(expected):
+        missing = sorted(expected_set - actual_set)
+        unexpected = sorted(actual_set - expected_set)
+        raise EvidenceSetError(
+            f"{junit_path.name}: testcase identity mismatch; "
+            f"missing={missing}, unexpected={unexpected}"
+        )
+    return tuple(actual)
+
+
+def validate_junit_report(junit_path: Path, shard: str) -> None:
+    """Validate aggregate counts and exact passed identities for one report."""
+
+    attestation_tool = _load_attestation_tool()
+    try:
+        attestation_tool.junit_evidence(junit_path, require_passed=True)
+    except (
+        ValueError,
+        attestation_tool.AttestationError,
+        attestation_tool.ET.ParseError,
+    ) as error:
+        raise EvidenceSetError(f"{junit_path.name}: {error}") from error
+    validate_junit_cases(junit_path, shard)
 
 
 def _load_attestation_tool() -> ModuleType:
@@ -155,6 +229,7 @@ def _validate_shard(
         attestation_tool.ET.ParseError,
     ) as error:
         raise EvidenceSetError(f"{junit_path.name}: {error}") from error
+    junit_cases = validate_junit_cases(junit_path, shard)
     sbom_document = _load_json(sbom_path, attestation_tool)
     sbom_evidence = _validate_sbom(
         sbom_document,
@@ -239,6 +314,7 @@ def _validate_shard(
         "observation": observation,
         "sbom_sha256": _sha256(sbom_path),
         "manifest_digest": manifest_digest,
+        "junit_cases": junit_cases,
     }
 
 
@@ -254,28 +330,50 @@ def verify_evidence_set(evidence_dir: Path, overlay_image: str) -> None:
     verified = {
         shard: _validate_shard(shard, files, manifest_digest, attestation_tool) for shard in SHARDS
     }
-    first, second = (verified[shard] for shard in SHARDS)
-    if first["observation"] != second["observation"]:
-        raise EvidenceSetError("shards do not record the same immutable image observation")
-    if first["sbom_sha256"] != second["sbom_sha256"]:
-        raise EvidenceSetError("shards do not record the same deterministic image SBOM")
+    baseline = verified[SHARDS[0]]
+    for shard in SHARDS[1:]:
+        current = verified[shard]
+        if baseline["observation"] != current["observation"]:
+            raise EvidenceSetError("shards do not record the same immutable image observation")
+        if baseline["sbom_sha256"] != current["sbom_sha256"]:
+            raise EvidenceSetError("shards do not record the same deterministic image SBOM")
+
+    observed_cases = tuple(
+        identity for shard in SHARDS for identity in verified[shard]["junit_cases"]
+    )
+    expected_cases = tuple(identity for shard in SHARDS for identity in expected_junit_cases(shard))
+    if observed_cases != expected_cases or len(observed_cases) != len(set(observed_cases)):
+        raise EvidenceSetError(
+            "shard testcase identities are not the exact disjoint positive manifest"
+        )
 
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("evidence_dir", type=Path)
-    result.add_argument("--overlay-image", required=True)
+    subparsers = result.add_subparsers(dest="command", required=True)
+    verify_set = subparsers.add_parser("verify-set", help="validate the complete evidence set")
+    verify_set.add_argument("evidence_dir", type=Path)
+    verify_set.add_argument("--overlay-image", required=True)
+    validate_junit = subparsers.add_parser(
+        "validate-junit", help="validate one shard's exact JUnit testcase identities"
+    )
+    validate_junit.add_argument("junit_path", type=Path)
+    validate_junit.add_argument("--shard", required=True, choices=("all", *SHARDS))
     return result
 
 
 def main() -> int:
     args = parser().parse_args()
     try:
+        if args.command == "validate-junit":
+            validate_junit_report(args.junit_path.absolute(), args.shard)
+            print(f"verified exact passed JUnit cases for shard {args.shard}")
+            return 0
         verify_evidence_set(args.evidence_dir.absolute(), args.overlay_image)
     except EvidenceSetError as error:
         print(f"overlay shard evidence rejected: {error}", file=sys.stderr)
         return 1
-    print(f"verified complementary overlay shards for {args.overlay_image}")
+    print(f"verified complete overlay shard evidence for {args.overlay_image}")
     return 0
 
 

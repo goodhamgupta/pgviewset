@@ -1275,6 +1275,7 @@ _EDGE_COLUMNS = (
         ("t10", tutorial10, "tutorial10_paths"),
         ("t11", tutorial11, "tutorial11_shortest_paths"),
     ),
+    ids=("t10", "t11"),
 )
 async def test_dbsp_tutorials_10_and_11_recursive_path_deltas(
     scenario: str,

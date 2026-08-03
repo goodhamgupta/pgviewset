@@ -4,11 +4,13 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import re
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+from scripts import verified_overlay_shards
 
 MODULE_PATH = (
     Path(__file__).parent / "infra" / "feldera-0.324.0-cdc-classifier" / "attest-overlay.py"
@@ -513,8 +515,13 @@ def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence()
         "run: ./scripts/run_verified_overlay_e2e.sh"
     )
     assert "if: always()\n        run: bash scripts/ci_podman_service.sh stop" in workflow
-    assert "matrix:\n        shard:\n          - chinook\n          - dbsp-tutorial" in workflow
-    assert "max-parallel: 2" in workflow
+    matrix = re.search(r"matrix:\n        shard:\n(?P<items>(?:          - [^\n]+\n)+)", workflow)
+    assert matrix is not None
+    matrix_shards = tuple(
+        line.removeprefix("          - ") for line in matrix.group("items").splitlines()
+    )
+    assert matrix_shards == verified_overlay_shards.SHARDS
+    assert "max-parallel: 6" in workflow
     assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
     assert "evidence/verified-positive-${{ matrix.shard }}.xml" in workflow
     assert "evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.cdx.json" in workflow
@@ -524,11 +531,16 @@ def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence()
     assert "needs.resolve-overlay.outputs.image" in workflow
     assert r"ghcr\.io/goodhamgupta/pgviewkit-feldera-test@sha256:[0-9a-f]{64}" in workflow
     assert "podman logout ghcr.io" in workflow
-    assert "scripts/verify_overlay_shards.py" in workflow
+    assert "scripts/verify_overlay_shards.py verify-set evidence" in workflow
     assert "- verified_positive_shard" in workflow
     assert "merge-multiple: true" in workflow
-    assert "evidence/verified-positive-chinook.xml" in workflow
-    assert "evidence/verified-positive-dbsp-tutorial.xml" in workflow
+    for shard in verified_overlay_shards.SHARDS:
+        assert f"evidence/verified-positive-{shard}.xml" in workflow
+        assert f"evidence/pgviewkit-feldera-overlay-{shard}.cdx.json" in workflow
+        assert f"evidence/pgviewkit-feldera-overlay-{shard}.attestation.json" in workflow
+    assert "always() && needs.resolve-overlay.result == 'success'" in workflow
+    assert "needs.verified_positive_shard.result" in workflow
+    assert "if: success()" in workflow
     assert workflow.count("run: ./scripts/run_verified_overlay_e2e.sh") == 1
     assert "attest-overlay.py" not in workflow
     assert "Upload shard failure diagnostics" in workflow
@@ -561,12 +573,16 @@ def test_verified_runner_preserves_properties_and_validates_new_junit() -> None:
     assert "resolve-output" in runner
     assert "--require-passed" in runner
     assert 'readonly TEST_SHARD="${PGVIEWKIT_E2E_TEST_SHARD:-all}"' in runner
+    assert 'readonly SHARD_MANIFEST="${ROOT_DIR}/scripts/verified_overlay_shards.py"' in runner
     assert (
-        "tests/e2e/test_chinook_cdc.py::test_chinook_postgres_cdc_reaches_quiescent_batch_equality"
-    ) in runner
-    assert "TEST_TARGETS=(tests/e2e/test_dbsp_tutorial.py)" in runner
+        'readonly SHARD_EVIDENCE_VERIFIER="${ROOT_DIR}/scripts/verify_overlay_shards.py"' in runner
+    )
+    assert 'uv_python "${SHARD_MANIFEST}" "${TEST_SHARD}"' in runner
+    assert "TEST_TARGETS=()" in runner
     assert 'pytest "${TEST_TARGETS[@]}" -m e2e' in runner
     assert "--durations=20" in runner
+    assert 'uv_python "${SHARD_EVIDENCE_VERIFIER}" validate-junit' in runner
+    assert '--shard "${TEST_SHARD}"' in runner
     assert "PGVIEWKIT_E2E_TEST_SHARD=${TEST_SHARD}" in runner
     assert "verified-positive-${TEST_SHARD}.containers.log" in runner
 
@@ -591,7 +607,6 @@ def test_overlay_labels_distinguish_package_source_from_upstream_source(
 
 
 def test_verified_shards_cover_every_positive_e2e_module() -> None:
-    runner = (REPOSITORY_ROOT / "scripts/run_verified_overlay_e2e.sh").read_text()
     e2e_modules = {
         path.relative_to(REPOSITORY_ROOT).as_posix()
         for path in (REPOSITORY_ROOT / "tests" / "e2e").glob("test_*.py")
@@ -602,4 +617,7 @@ def test_verified_shards_cover_every_positive_e2e_module() -> None:
         "tests/e2e/test_chinook_cdc.py",
         "tests/e2e/test_dbsp_tutorial.py",
     }
-    assert all(module in runner for module in e2e_modules)
+    manifested_modules = {
+        node_id.partition("::")[0] for node_id in verified_overlay_shards.ALL_EXPECTED_NODE_IDS
+    }
+    assert manifested_modules == e2e_modules

@@ -255,7 +255,7 @@ def test_verified_positive_pulls_prebuilt_test_only_overlay() -> None:
     assert "podman login ghcr.io" in workflow
     assert "podman pull --platform linux/arm64" in workflow
     assert "podman build" not in workflow
-    assert "max-parallel: 2" in workflow
+    assert "max-parallel: 6" in workflow
     assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
     assert "resolve-overlay:" in workflow
     assert "needs: resolve-overlay" in workflow

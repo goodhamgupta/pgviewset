@@ -20,6 +20,8 @@ readonly DATABASE_SENTINEL="pgviewkit-local-disposable-database-20260725"
 readonly DESTRUCTIVE_DATABASE_ACK="RESET_EXPLICIT_SENTINEL_DATABASE"
 readonly BUILD_OBSERVATIONS_PATH="/home/ubuntu/feldera/pgviewkit-test-overlay/build-observations.json"
 readonly ATTEST_TOOL="${ROOT_DIR}/tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py"
+readonly SHARD_MANIFEST="${ROOT_DIR}/scripts/verified_overlay_shards.py"
+readonly SHARD_EVIDENCE_VERIFIER="${ROOT_DIR}/scripts/verify_overlay_shards.py"
 readonly TEST_SHARD="${PGVIEWKIT_E2E_TEST_SHARD:-all}"
 
 fail() {
@@ -53,32 +55,22 @@ resolve_evidence_output() {
 if [[ "${PGVIEWKIT_ENABLE_TEST_OVERLAY:-}" != "1" ]]; then
   fail "set PGVIEWKIT_ENABLE_TEST_OVERLAY=1 to acknowledge the test-only runtime"
 fi
-command -v podman >/dev/null || fail "podman is required"
 command -v uv >/dev/null || fail "uv is required"
 
-# GitHub runs the two state-independent halves on separate native ARM64
-# runners.  Keep an explicit, fail-closed manifest here so a misspelled or new
-# shard cannot silently reduce the positive gate.  The default remains the
-# complete local suite.
-case "${TEST_SHARD}" in
-  all)
-    TEST_TARGETS=(
-      tests/e2e/test_chinook_cdc.py
-      tests/e2e/test_dbsp_tutorial.py
-    )
-    ;;
-  chinook)
-    TEST_TARGETS=(
-      tests/e2e/test_chinook_cdc.py::test_chinook_postgres_cdc_reaches_quiescent_batch_equality
-    )
-    ;;
-  dbsp-tutorial)
-    TEST_TARGETS=(tests/e2e/test_dbsp_tutorial.py)
-    ;;
-  *)
-    fail "PGVIEWKIT_E2E_TEST_SHARD must be 'all', 'chinook', or 'dbsp-tutorial'"
-    ;;
-esac
+# Each shard receives a fresh PostgreSQL/Feldera stack. Resolve exact pytest
+# node IDs from the same pure-stdlib manifest consumed by the evidence
+# assembler; a typo or an unmanifested test therefore fails before Podman is
+# started. The default remains the ordered union for complete local runs.
+TARGETS_OUTPUT="$(uv_python "${SHARD_MANIFEST}" "${TEST_SHARD}")" \
+  || fail "unknown PGVIEWKIT_E2E_TEST_SHARD '${TEST_SHARD}'"
+readonly TARGETS_OUTPUT
+TEST_TARGETS=()
+while IFS= read -r target; do
+  [[ -n "${target}" ]] && TEST_TARGETS+=("${target}")
+done <<<"${TARGETS_OUTPUT}"
+((${#TEST_TARGETS[@]} > 0)) || fail "shard '${TEST_SHARD}' resolved to no pytest targets"
+readonly TEST_TARGETS
+command -v podman >/dev/null || fail "podman is required"
 
 # Runtime identity is public evidence, never a secret. CI may source these
 # assertions from public repository variables, but they may not weaken the
@@ -249,6 +241,10 @@ PGVIEWKIT_E2E_ALLOW_DESTRUCTIVE_DATABASE="${DESTRUCTIVE_DATABASE_ACK}" \
 uv_python "${ATTEST_TOOL}" validate-junit \
   --test-report "${JUNIT_XML}" \
   --require-passed
+
+uv_python "${SHARD_EVIDENCE_VERIFIER}" validate-junit \
+  "${JUNIT_XML}" \
+  --shard "${TEST_SHARD}"
 
 uv_python "${ATTEST_TOOL}" sbom \
   --engine podman \

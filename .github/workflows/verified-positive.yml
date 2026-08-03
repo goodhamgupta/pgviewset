@@ -51,11 +51,15 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 6
       matrix:
         shard:
           - chinook
-          - dbsp-tutorial
+          - dbsp-safe
+          - dbsp-t09
+          - dbsp-t10
+          - dbsp-t11
+          - dbsp-t12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -142,6 +146,7 @@ jobs:
     needs:
       - resolve-overlay
       - verified_positive_shard
+    if: ${{ always() && needs.resolve-overlay.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -155,7 +160,7 @@ jobs:
           python-version: "3.13"
           enable-cache: false
 
-      - name: Download both successful shards
+      - name: Download all successful shards
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: pgviewkit-verified-positive-*-${{ github.run_id }}-${{ github.run_attempt }}
@@ -163,22 +168,43 @@ jobs:
           merge-multiple: true
 
       - name: Validate complementary evidence and identical image identity
+        if: always()
         env:
           OVERLAY_IMAGE: ${{ needs.resolve-overlay.outputs.image }}
         run: >-
-          uv run --no-project --python 3.13 scripts/verify_overlay_shards.py evidence
+          uv run --no-project --python 3.13 scripts/verify_overlay_shards.py verify-set evidence
           --overlay-image "${OVERLAY_IMAGE}"
 
+      - name: Require every shard job to succeed
+        if: always()
+        env:
+          SHARD_RESULT: ${{ needs.verified_positive_shard.result }}
+        shell: bash
+        run: test "${SHARD_RESULT}" = "success"
+
       - name: Upload complete verified evidence
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pgviewkit-verified-positive-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             evidence/verified-positive-chinook.xml
-            evidence/verified-positive-dbsp-tutorial.xml
+            evidence/verified-positive-dbsp-safe.xml
+            evidence/verified-positive-dbsp-t09.xml
+            evidence/verified-positive-dbsp-t10.xml
+            evidence/verified-positive-dbsp-t11.xml
+            evidence/verified-positive-dbsp-t12.xml
             evidence/pgviewkit-feldera-overlay-chinook.cdx.json
-            evidence/pgviewkit-feldera-overlay-dbsp-tutorial.cdx.json
+            evidence/pgviewkit-feldera-overlay-dbsp-safe.cdx.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t09.cdx.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t10.cdx.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t11.cdx.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t12.cdx.json
             evidence/pgviewkit-feldera-overlay-chinook.attestation.json
-            evidence/pgviewkit-feldera-overlay-dbsp-tutorial.attestation.json
+            evidence/pgviewkit-feldera-overlay-dbsp-safe.attestation.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t09.attestation.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t10.attestation.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t11.attestation.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t12.attestation.json
           if-no-files-found: error
           retention-days: 14
