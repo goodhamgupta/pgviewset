@@ -17,6 +17,7 @@ from .models import (
     QueryResult,
     SubscriptionBatch,
 )
+from .sql import AdHocSql
 
 __all__ = ["Backend", "BackendPipelineIdentity"]
 
@@ -216,7 +217,7 @@ class Backend(Protocol):
 
         ...
 
-    def query(self, pipeline_name: str, sql: str) -> QueryResult:
+    def query(self, pipeline_name: str, sql: AdHocSql) -> QueryResult:
         """Execute one bounded, ordered ``SELECT *`` against a materialized relation.
 
         Implementations reject mutation statements, multiple statements,

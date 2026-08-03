@@ -52,6 +52,7 @@ from .models import (
     SubscriptionMessageKind,
 )
 from .observer import ObserverCallback, OperationAction, observe_operation
+from .sql import AdHocSql
 
 T = TypeVar("T")
 _END = object()
@@ -1529,7 +1530,7 @@ class PGViewService:
                 )
                 where = "" if not values else f" WHERE {_keyset_predicate(keys, values)}"
                 order_by = ", ".join(f"{quote_identifier(key)} ASC" for key in keys)
-                sql = (
+                sql = AdHocSql(
                     f"SELECT * FROM {quote_identifier(view)}{where} "
                     f"ORDER BY {order_by} LIMIT {int(limit) + 1}"
                 )

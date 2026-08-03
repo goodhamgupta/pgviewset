@@ -2151,7 +2151,7 @@ class FelderaBackend(Backend):
             storage_cleared=clear_storage,
         )
 
-    def query(self, pipeline_name: str, sql: str) -> QueryResult:
+    def query(self, pipeline_name: str, sql: AdHocSql) -> QueryResult:
         try:
             sql = _validate_bounded_select(sql)
         except ValueError as exc:
