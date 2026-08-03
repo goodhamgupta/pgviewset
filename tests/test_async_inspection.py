@@ -79,7 +79,45 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
         "timeline_id": 1,
         "database_oid": 16_384,
         "source_table_oid": 16_385,
+        "source_relfilenode": 24_576,
+        "source_reltablespace": 0,
+        "source_relpersistence": "p",
         "publication_oid": 16_386,
+        "publication_membership_oid": 16_387,
+        "truncate_guard_source_owner_oid": 10_001,
+        "truncate_guard_trigger_oid": 16_388,
+        "truncate_guard_trigger_relid": 16_385,
+        "truncate_guard_trigger_name": "pgviewkit_no_truncate_86a1f739f809",
+        "truncate_guard_trigger_function_oid": 16_389,
+        "truncate_guard_trigger_type": 34,
+        "truncate_guard_trigger_enabled": "A",
+        "truncate_guard_trigger_is_internal": False,
+        "truncate_guard_trigger_argument_count": 0,
+        "truncate_guard_trigger_qualifier": None,
+        "truncate_guard_trigger_definition": "CREATE TRIGGER exact_guard",
+        "truncate_guard_trigger_exact_shape": True,
+        "truncate_guard_trigger_function_dependency_count": 1,
+        "truncate_guard_function_oid": 16_389,
+        "truncate_guard_function_namespace_oid": 2_200,
+        "truncate_guard_function_owner_oid": 10_001,
+        "truncate_guard_function_namespace": "public",
+        "truncate_guard_function_name": "pgviewkit_forbid_truncate_86a1f739f809",
+        "truncate_guard_function_identity_arguments": "",
+        "truncate_guard_function_result_type": "trigger",
+        "truncate_guard_function_language": "plpgsql",
+        "truncate_guard_function_security_definer": False,
+        "truncate_guard_function_config": ["search_path=pg_catalog"],
+        "truncate_guard_function_body": (
+            "BEGIN\n"
+            "    RAISE EXCEPTION 'TRUNCATE is forbidden for a pgviewkit CDC source'\n"
+            "        USING ERRCODE = 'object_not_in_prerequisite_state';\n"
+            "END"
+        ),
+        "truncate_guard_function_definition": "CREATE OR REPLACE FUNCTION exact_guard",
+        "truncate_guard_function_exact_shape": True,
+        "truncate_guard_function_dependent_trigger_count": 1,
+        "truncate_guard_function_same_name_count": 1,
+        "truncate_guard_function_extension_dependency_count": 0,
         "server_version_num": 170005,
         "wal_level": "logical",
         "max_replication_slots": 10,
@@ -105,8 +143,16 @@ def _healthy_row(**overrides: object) -> dict[str, object]:
         "publishes_insert": True,
         "publishes_update": True,
         "publishes_delete": True,
+        "publishes_truncate": False,
     }
     row.update(overrides)
+    if "source_table_oid" in overrides and "truncate_guard_trigger_relid" not in overrides:
+        row["truncate_guard_trigger_relid"] = overrides["source_table_oid"]
+    if (
+        "truncate_guard_function_oid" in overrides
+        and "truncate_guard_trigger_function_oid" not in overrides
+    ):
+        row["truncate_guard_trigger_function_oid"] = overrides["truncate_guard_function_oid"]
     return row
 
 

@@ -10,12 +10,23 @@ from __future__ import annotations
 import hmac
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
-from typing import Any, Literal, NoReturn, TypeVar, cast
+from contextlib import AbstractContextManager, asynccontextmanager, suppress
+from typing import Any, Literal, NoReturn, cast
 
+import anyio
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ._async import BoundedSyncRunner, complete_async_call
+from ._async import (
+    AsyncExecutionClosedError,
+    AsyncExecutionPool,
+    AsyncExecutionState,
+    AsyncExecutionTimeoutError,
+    AsyncOperationGate,
+    BoundedSyncRunner,
+    _positive_finite_timeout,
+    complete_async_call,
+    run_async_call_with_deadline,
+)
 from .async_controller import (
     AsyncControllerLock,
     AsyncDeploymentController,
@@ -36,6 +47,7 @@ from .capabilities import (
 from .compiler import compile_pipeline, source_schema_fingerprint
 from .controller import (
     DeploymentManifest,
+    DeploymentTransition,
     PostgresPreflightEvidence,
     PostgresResnapshotToken,
 )
@@ -70,7 +82,7 @@ from .postgres import (
     normalize_postgres_relation,
     validate_logical_replication_async,
 )
-from .service import PGViewService
+from .service import PGViewService, StreamingWorkerOwnership
 from .source_contract import compile_source_contracts, source_contract_fingerprint
 from .sqlalchemy import SQLAlchemyTableRegistration, reflect_table_async
 
@@ -80,11 +92,15 @@ AsyncPostgresConnectionResolver = Callable[
     Awaitable[AsyncPostgresConnectable],
 ]
 
-T = TypeVar("T")
-
 
 class _AsyncModeError(TypeError):
     """A caller-selected sync/mixed-mode shape, safe to expose unchanged."""
+
+
+def _require_execution_pool(value: Any) -> AsyncExecutionPool:
+    if not isinstance(value, AsyncExecutionPool):
+        _raise_type_error("execution_pool must be an AsyncExecutionPool")
+    return value
 
 
 def _raise_type_error(message: str) -> NoReturn:
@@ -154,6 +170,16 @@ def _require_async_ledger(value: Any) -> AsyncDeploymentLedger:
         "verify_on_connection",
         "is_decommissioned",
         "is_decommissioned_on_connection",
+        "inspect_transition",
+        "inspect_transition_on_connection",
+        "inspect_completion",
+        "inspect_completion_on_connection",
+        "begin_transition",
+        "begin_transition_on_connection",
+        "advance_transition",
+        "advance_transition_on_connection",
+        "poison_transition",
+        "poison_transition_on_connection",
     ):
         if not _is_async_callable(getattr(value, name, None)):
             _raise_type_error(f"ledger.{name} must be an async method")
@@ -270,6 +296,8 @@ async def _resolve_source_connection(
 async def _reflect_source(
     binding: NativePostgresSourceBinding,
     connectable: AsyncPostgresConnectable,
+    *,
+    timeout_s: float = 30.0,
 ) -> tuple[SQLAlchemyTableRegistration, SourceTable]:
     schema, table = normalize_postgres_relation(binding.config.source_table)
     async with _source_connection(connectable) as connection:
@@ -279,6 +307,7 @@ async def _reflect_source(
             schema=schema,
             feldera_name=binding.source_name,
             require_primary_key=True,
+            timeout_s=timeout_s,
         )
     connector = binding.config.to_connector_config(name=binding.connector_name)
     return registration, registration.to_source_table(connector=connector)
@@ -290,20 +319,40 @@ async def _observe_source_fingerprint(
     *,
     control_connection: AsyncConnection | None = None,
     control_connectable: AsyncPostgresConnectable | None = None,
+    database_timeout_s: float = 30.0,
 ) -> str:
+    database_deadline = _positive_finite_timeout(
+        database_timeout_s,
+        label="database_timeout_s",
+    )
     sources: list[SourceTable] = []
     for binding in pipeline.sources:
-        resolved = await _resolve_source_connection(resolver, binding.config)
-        selected = (
-            control_connection
-            if control_connection is not None
-            and (
-                resolved is control_connection
-                or (control_connectable is not None and resolved is control_connectable)
+
+        async def observe_source(
+            binding: NativePostgresSourceBinding = binding,
+        ) -> SourceTable:
+            resolved = await _resolve_source_connection(resolver, binding.config)
+            selected = (
+                control_connection
+                if control_connection is not None
+                and (
+                    resolved is control_connection
+                    or (control_connectable is not None and resolved is control_connectable)
+                )
+                else resolved
             )
-            else resolved
+            _, source = await _reflect_source(
+                binding,
+                selected,
+                timeout_s=database_deadline,
+            )
+            return source
+
+        source = await run_async_call_with_deadline(
+            observe_source,
+            timeout_s=database_deadline,
+            operation="source schema observation",
         )
-        _, source = await _reflect_source(binding, selected)
         sources.append(source)
     return source_schema_fingerprint(sources)
 
@@ -318,16 +367,59 @@ async def plan_native_postgres_pipeline_async(
     alpha_accepted: bool,
     resnapshot_acknowledged: bool = False,
     postgres_connection_resolver: AsyncPostgresConnectionResolver,
+    execution_pool: AsyncExecutionPool,
     observer: ObserverCallback | None = None,
-    runner: BoundedSyncRunner | None = None,
-    max_backend_concurrency: int = 4,
+    backend_timeout_s: float = 30.0,
+    database_timeout_s: float = 30.0,
 ) -> NativePostgresPlan:
-    """Reflect, compile, and validate using only native async database APIs."""
+    """Reflect and validate while borrowing application-owned worker capacity."""
+
+    selected_pool = _require_execution_pool(execution_pool)
+    with selected_pool.borrow():
+        return await _plan_native_postgres_pipeline_async_leased(
+            pipeline,
+            backend,
+            generation=generation,
+            runtime_identity=runtime_identity,
+            sdk_version=sdk_version,
+            alpha_accepted=alpha_accepted,
+            resnapshot_acknowledged=resnapshot_acknowledged,
+            postgres_connection_resolver=postgres_connection_resolver,
+            observer=observer,
+            runner=selected_pool._observation_runner,
+            backend_timeout_s=backend_timeout_s,
+            database_timeout_s=database_timeout_s,
+        )
+
+
+async def _plan_native_postgres_pipeline_async_leased(
+    pipeline: NativePostgresPipeline,
+    backend: Backend,
+    *,
+    generation: int,
+    runtime_identity: RuntimeIdentity,
+    sdk_version: str,
+    alpha_accepted: bool,
+    resnapshot_acknowledged: bool,
+    postgres_connection_resolver: AsyncPostgresConnectionResolver,
+    observer: ObserverCallback | None,
+    runner: BoundedSyncRunner,
+    backend_timeout_s: float,
+    database_timeout_s: float,
+) -> NativePostgresPlan:
+    """Leased implementation shared by planning and preparation."""
 
     resolver = _require_async_resolver(postgres_connection_resolver)
+    backend_deadline = _positive_finite_timeout(
+        backend_timeout_s,
+        label="backend_timeout_s",
+    )
+    database_deadline = _positive_finite_timeout(
+        database_timeout_s,
+        label="database_timeout_s",
+    )
     if generation < 1:
         raise ValueError("generation must be positive")
-    selected_runner = runner or BoundedSyncRunner(max_backend_concurrency)
 
     with observe_operation(
         observer,
@@ -348,17 +440,17 @@ async def plan_native_postgres_pipeline_async(
         preflight_summaries: list[PreparationPreflightSummary] = []
 
         for binding in pipeline.sources:
-            try:
-                resolved = await resolver(binding.config)
-            except _AsyncModeError:
-                raise
-            except Exception:
-                _raise_detached_preparation_error(
-                    PipelinePreparationError((PreparationBlocker.SOURCE_REFLECTION_FAILED,))
-                )
-            connectable = _require_async_connectable(resolved)
 
-            try:
+            async def inspect_source(
+                binding: NativePostgresSourceBinding = binding,
+            ) -> tuple[
+                SQLAlchemyTableRegistration,
+                SourceTable,
+                PostgresPreflightEvidence | None,
+                tuple[str, ...],
+            ]:
+                resolved = await resolver(binding.config)
+                connectable = _require_async_connectable(resolved)
                 async with _source_connection(connectable) as connection:
                     schema, table = normalize_postgres_relation(binding.config.source_table)
                     registration = await reflect_table_async(
@@ -367,6 +459,7 @@ async def plan_native_postgres_pipeline_async(
                         schema=schema,
                         feldera_name=binding.source_name,
                         require_primary_key=True,
+                        timeout_s=database_deadline,
                     )
                     source = registration.to_source_table(
                         connector=binding.config.to_connector_config(name=binding.connector_name)
@@ -376,6 +469,7 @@ async def plan_native_postgres_pipeline_async(
                             connection,
                             binding.config,
                             raise_on_error=False,
+                            timeout_s=database_deadline,
                         )
                         failed = tuple(
                             check.code
@@ -392,9 +486,23 @@ async def plan_native_postgres_pipeline_async(
                                 report=report,
                             )
                         )
+                    except AsyncExecutionTimeoutError:
+                        raise
                     except Exception:
                         failed = ("PREFLIGHT_QUERY_FAILED",)
                         item = None
+                return registration, source, item, failed
+
+            try:
+                registration, source, item, failed = await run_async_call_with_deadline(
+                    inspect_source,
+                    timeout_s=database_deadline,
+                    operation="PostgreSQL source preparation",
+                )
+            except _AsyncModeError:
+                raise
+            except AsyncExecutionTimeoutError:
+                raise
             except PipelinePreparationError:
                 raise
             except Exception:
@@ -440,8 +548,14 @@ async def plan_native_postgres_pipeline_async(
 
         capability: NativePostgresCdcCapability | None = None
         try:
-            capability_report = await selected_runner.run(backend.capabilities)
+            capability_report = await runner.run_observation(
+                backend.capabilities,
+                timeout_s=backend_deadline,
+                operation="runtime capability planning",
+            )
             capability = capability_report.native_postgres_cdc
+        except AsyncExecutionClosedError:
+            raise
         except BackendAuthenticationError:
             blockers.append(PreparationBlocker.RUNTIME_AUTH_FAILED)
             capability_report = None
@@ -498,10 +612,16 @@ class AsyncPreparedNativePostgresPipeline:
 
     __slots__ = (
         "_backend",
+        "_close_lock",
         "_controller",
+        "_execution_pool",
         "_inspector",
         "_manifest",
+        "_mutation_runner",
+        "_observation_runner",
         "_observer",
+        "_operation_gate",
+        "_pool_lease",
         "_report",
         "_service",
     )
@@ -515,6 +635,11 @@ class AsyncPreparedNativePostgresPipeline:
         controller: AsyncDeploymentController,
         inspector: AsyncDeploymentInspector,
         service: PGViewService,
+        execution_pool: AsyncExecutionPool,
+        pool_lease: AbstractContextManager[None],
+        mutation_runner: BoundedSyncRunner,
+        observation_runner: BoundedSyncRunner,
+        operation_gate: AsyncOperationGate,
         observer: ObserverCallback | None,
     ) -> None:
         self._manifest = manifest
@@ -523,7 +648,13 @@ class AsyncPreparedNativePostgresPipeline:
         self._controller = controller
         self._inspector = inspector
         self._service = service
+        self._execution_pool = execution_pool
+        self._pool_lease: AbstractContextManager[None] | None = pool_lease
+        self._mutation_runner = mutation_runner
+        self._observation_runner = observation_runner
+        self._operation_gate = operation_gate
         self._observer = observer
+        self._close_lock = anyio.Lock()
 
     def __repr__(self) -> str:
         return (
@@ -541,77 +672,228 @@ class AsyncPreparedNativePostgresPipeline:
         return self._service
 
     @property
-    def controller(self) -> AsyncDeploymentController:
-        return self._controller
+    def state(self) -> AsyncExecutionState:
+        """Return the facade's monotonic open/draining/closed lifecycle."""
+
+        return self._operation_gate.state
+
+    async def __aenter__(self) -> AsyncPreparedNativePostgresPipeline:
+        self._operation_gate.ensure_open()
+        return self
+
+    async def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _traceback: Any,
+    ) -> None:
+        try:
+            await self.aclose()
+        except BaseException:
+            if _exc is None:
+                raise
+
+    async def _aclose_impl(self, *, timeout_s: float) -> None:
+        started_at = anyio.current_time()
+        scope = anyio.move_on_after(timeout_s)
+        acquired = False
+        with scope:
+            await self._close_lock.acquire()
+            acquired = True
+        if scope.cancel_called or not acquired:
+            raise AsyncExecutionTimeoutError(
+                operation="prepared pipeline close",
+                timeout_s=timeout_s,
+                active_workers=(
+                    self._mutation_runner.active_workers + self._observation_runner.active_workers
+                ),
+                active_operations=(
+                    self._operation_gate.active_operations + self._service.active_operations
+                ),
+            ) from None
+        try:
+            await self._aclose_locked(
+                timeout_s=timeout_s,
+                started_at=started_at,
+            )
+        finally:
+            self._close_lock.release()
+
+    async def _aclose_locked(self, *, timeout_s: float, started_at: float) -> None:
+        if self._operation_gate.state is AsyncExecutionState.CLOSED:
+            return
+        active_operations, idle_event = self._operation_gate.begin_draining()
+
+        remaining = timeout_s - (anyio.current_time() - started_at)
+        if remaining <= 0:
+            raise AsyncExecutionTimeoutError(
+                operation="prepared pipeline close",
+                timeout_s=timeout_s,
+                active_workers=(
+                    self._mutation_runner.active_workers + self._observation_runner.active_workers
+                ),
+                active_operations=(
+                    self._operation_gate.active_operations + self._service.active_operations
+                ),
+            ) from None
+        try:
+            await self._service.aclose(timeout_s=remaining)
+        except TimeoutError:
+            raise AsyncExecutionTimeoutError(
+                operation="prepared pipeline close",
+                timeout_s=timeout_s,
+                active_workers=(
+                    self._mutation_runner.active_workers + self._observation_runner.active_workers
+                ),
+                active_operations=(
+                    self._operation_gate.active_operations + self._service.active_operations
+                ),
+            ) from None
+
+        if active_operations:
+            if idle_event is None:  # pragma: no cover - guarded by gate accounting
+                raise RuntimeError("prepared pipeline has active operations without an idle event")
+            remaining = timeout_s - (anyio.current_time() - started_at)
+            if remaining <= 0:
+                raise AsyncExecutionTimeoutError(
+                    operation="prepared pipeline close",
+                    timeout_s=timeout_s,
+                    active_workers=(
+                        self._mutation_runner.active_workers
+                        + self._observation_runner.active_workers
+                    ),
+                    active_operations=self._operation_gate.active_operations,
+                ) from None
+            scope = anyio.move_on_after(remaining)
+            with scope:
+                await idle_event.wait()
+            if scope.cancel_called:
+                raise AsyncExecutionTimeoutError(
+                    operation="prepared pipeline close",
+                    timeout_s=timeout_s,
+                    active_workers=(
+                        self._mutation_runner.active_workers
+                        + self._observation_runner.active_workers
+                    ),
+                    active_operations=self._operation_gate.active_operations,
+                ) from None
+
+        self._operation_gate.mark_closed()
+        pool_lease = self._pool_lease
+        if pool_lease is None:  # pragma: no cover - close serialization invariant
+            raise RuntimeError("prepared pipeline closed without its execution-pool lease")
+        self._pool_lease = None
+        pool_lease.__exit__(None, None, None)
+
+    async def aclose(self, *, timeout_s: float = 30.0) -> None:
+        """Stop new protocols, finish admitted work, and release the pool lease.
+
+        Cancellation after close starts is surfaced only after the bounded
+        close protocol has completed or reached its deadline. A timeout leaves
+        the facade in ``DRAINING``; retrying after admitted work returns
+        completes the transition to ``CLOSED``. The application-owned execution
+        pool is never closed by a prepared facade.
+        """
+
+        deadline = _positive_finite_timeout(timeout_s, label="timeout_s")
+        await complete_async_call(lambda: self._aclose_impl(timeout_s=deadline))
 
     async def inspect(self) -> DeploymentInspection:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.INSPECT,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ) as span:
-            inspection = await self._inspector.inspect(self._manifest)
-            span.annotate(
-                disposition=inspection.disposition.value,
-                reason_code=(inspection.reason_codes[0].value if inspection.reason_codes else None),
-            )
-            return inspection
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.INSPECT,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ) as span:
+                inspection = await self._inspector.inspect(self._manifest)
+                span.annotate(
+                    disposition=inspection.disposition.value,
+                    reason_code=(
+                        inspection.reason_codes[0].value if inspection.reason_codes else None
+                    ),
+                )
+                return inspection
+
+    async def inspect_transition(self) -> DeploymentTransition | None:
+        """Return read-only crash-recovery authority for this pipeline name."""
+
+        async with self._operation_gate.admit():
+            return await self._controller.inspect_transition(self._manifest.program.name)
 
     async def apply(
         self,
         *,
         resnapshot_token: PostgresResnapshotToken | None = None,
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> DeploymentResult:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.APPLY,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ):
-            return await self._controller.apply(
-                self._manifest,
-                resnapshot_token=resnapshot_token,
-            )
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.APPLY,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ):
+                return await self._controller.apply(
+                    self._manifest,
+                    resnapshot_token=resnapshot_token,
+                    operation_id=operation_id,
+                    resume_operation_id=resume_operation_id,
+                    expected_owner_epoch=expected_owner_epoch,
+                    expected_state_epoch=expected_state_epoch,
+                )
 
     async def reset_for_resnapshot(
         self,
         *,
         prior: AsyncPreparedNativePostgresPipeline | None = None,
         destructive_acknowledged: Literal[True],
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> PostgresResnapshotToken:
-        prior_pipeline = self if prior is None else prior
-        if not isinstance(
-            prior_pipeline,
-            AsyncPreparedNativePostgresPipeline,
-        ):
-            raise TypeError("prior must be an AsyncPreparedNativePostgresPipeline")
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.RESET_RESNAPSHOT,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ):
-            return await self._controller.reset_for_resnapshot(
-                prior_pipeline._manifest,
-                target_manifest=self._manifest,
-                destructive_acknowledged=destructive_acknowledged,
-            )
+        async with self._operation_gate.admit():
+            prior_pipeline = self if prior is None else prior
+            if not isinstance(
+                prior_pipeline,
+                AsyncPreparedNativePostgresPipeline,
+            ):
+                raise TypeError("prior must be an AsyncPreparedNativePostgresPipeline")
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.RESET_RESNAPSHOT,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ):
+                return await self._controller.reset_for_resnapshot(
+                    prior_pipeline._manifest,
+                    target_manifest=self._manifest,
+                    destructive_acknowledged=destructive_acknowledged,
+                    operation_id=operation_id,
+                    resume_operation_id=resume_operation_id,
+                    expected_owner_epoch=expected_owner_epoch,
+                    expected_state_epoch=expected_state_epoch,
+                )
 
     async def status(self) -> PipelineStatus:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.STATUS,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ) as span:
-            result = await self._controller.status_for_manifest(self._manifest)
-            span.annotate(state=result.state.value)
-            return result
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.STATUS,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ) as span:
+                result = await self._controller.status_for_manifest(self._manifest)
+                span.annotate(state=result.state.value)
+                return result
 
     async def start(
         self,
@@ -622,23 +904,24 @@ class AsyncPreparedNativePostgresPipeline:
         wait: bool = True,
         timeout_s: float | None = None,
     ) -> LifecycleResult:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.START,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ) as span:
-            result = await self._controller.start(
-                self._manifest,
-                resnapshot_acknowledged=resnapshot_acknowledged,
-                resnapshot_token=resnapshot_token,
-                paused=paused,
-                wait=wait,
-                timeout_s=timeout_s,
-            )
-            span.annotate(state=result.state.value)
-            return result
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.START,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ) as span:
+                result = await self._controller.start(
+                    self._manifest,
+                    resnapshot_acknowledged=resnapshot_acknowledged,
+                    resnapshot_token=resnapshot_token,
+                    paused=paused,
+                    wait=wait,
+                    timeout_s=timeout_s,
+                )
+                span.annotate(state=result.state.value)
+                return result
 
     async def pause(
         self,
@@ -646,20 +929,21 @@ class AsyncPreparedNativePostgresPipeline:
         wait: bool = True,
         timeout_s: float | None = None,
     ) -> LifecycleResult:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.PAUSE,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ) as span:
-            result = await self._controller.pause(
-                self._manifest,
-                wait=wait,
-                timeout_s=timeout_s,
-            )
-            span.annotate(state=result.state.value)
-            return result
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.PAUSE,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ) as span:
+                result = await self._controller.pause(
+                    self._manifest,
+                    wait=wait,
+                    timeout_s=timeout_s,
+                )
+                span.annotate(state=result.state.value)
+                return result
 
     async def resume(
         self,
@@ -667,20 +951,21 @@ class AsyncPreparedNativePostgresPipeline:
         wait: bool = True,
         timeout_s: float | None = None,
     ) -> LifecycleResult:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.RESUME,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ) as span:
-            result = await self._controller.resume(
-                self._manifest,
-                wait=wait,
-                timeout_s=timeout_s,
-            )
-            span.annotate(state=result.state.value)
-            return result
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.RESUME,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ) as span:
+                result = await self._controller.resume(
+                    self._manifest,
+                    wait=wait,
+                    timeout_s=timeout_s,
+                )
+                span.annotate(state=result.state.value)
+                return result
 
     async def shutdown(
         self,
@@ -689,38 +974,48 @@ class AsyncPreparedNativePostgresPipeline:
         wait: bool = True,
         timeout_s: float | None = None,
     ) -> LifecycleResult:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.SHUTDOWN,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ) as span:
-            result = await self._controller.shutdown(
-                self._manifest,
-                force=force,
-                wait=wait,
-                timeout_s=timeout_s,
-            )
-            span.annotate(state=result.state.value)
-            return result
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.SHUTDOWN,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ) as span:
+                result = await self._controller.shutdown(
+                    self._manifest,
+                    force=force,
+                    wait=wait,
+                    timeout_s=timeout_s,
+                )
+                span.annotate(state=result.state.value)
+                return result
 
     async def decommission(
         self,
         *,
         destructive_acknowledged: Literal[True],
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> DeletionResult:
-        with observe_operation(
-            self._observer,
-            pipeline_name=self._manifest.program.name,
-            generation=self._manifest.generation,
-            action=OperationAction.DECOMMISSION,
-            runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
-        ):
-            return await self._controller.decommission(
-                self._manifest,
-                destructive_acknowledged=destructive_acknowledged,
-            )
+        async with self._operation_gate.admit():
+            with observe_operation(
+                self._observer,
+                pipeline_name=self._manifest.program.name,
+                generation=self._manifest.generation,
+                action=OperationAction.DECOMMISSION,
+                runtime_identity_fingerprint=(self._report.runtime_identity_fingerprint),
+            ):
+                return await self._controller.decommission(
+                    self._manifest,
+                    destructive_acknowledged=destructive_acknowledged,
+                    operation_id=operation_id,
+                    resume_operation_id=resume_operation_id,
+                    expected_owner_epoch=expected_owner_epoch,
+                    expected_state_epoch=expected_state_epoch,
+                )
 
 
 async def prepare_native_postgres_pipeline_async(
@@ -740,15 +1035,28 @@ async def prepare_native_postgres_pipeline_async(
     cursor_signing_key: bytes,
     deployment_identity_key: bytes,
     observer: ObserverCallback | None = None,
-    max_backend_concurrency: int = 4,
+    streaming_worker_ownership: StreamingWorkerOwnership | None = None,
+    execution_pool: AsyncExecutionPool,
+    backend_observation_timeout_s: float = 30.0,
+    database_timeout_s: float = 30.0,
 ) -> AsyncPreparedNativePostgresPipeline:
     """Prepare native async controller, inspector, and FastAPI service wiring."""
 
+    selected_pool = _require_execution_pool(execution_pool)
+    if streaming_worker_ownership is not None and not isinstance(
+        streaming_worker_ownership,
+        StreamingWorkerOwnership,
+    ):
+        raise TypeError("streaming_worker_ownership must be StreamingWorkerOwnership")
+    database_deadline = _positive_finite_timeout(
+        database_timeout_s,
+        label="database_timeout_s",
+    )
     resolver = _require_async_resolver(postgres_connection_resolver)
     selected_lock = _require_async_lock(lock)
     selected_ledger = _require_async_ledger(ledger)
     if readable_ledger is None:
-        if not isinstance(selected_ledger, AsyncPostgresDeploymentLedger):
+        if not isinstance(cast(object, selected_ledger), AsyncPostgresDeploymentLedger):
             raise ValueError(
                 "readable_ledger is required for a non-PostgreSQL async deployment ledger"
             )
@@ -794,99 +1102,121 @@ async def prepare_native_postgres_pipeline_async(
         )
         return resolved
 
-    runner = BoundedSyncRunner(max_backend_concurrency)
-    plan = await plan_native_postgres_pipeline_async(
-        pipeline,
-        backend,
-        generation=generation,
-        runtime_identity=runtime_identity,
-        sdk_version=sdk_version,
-        alpha_accepted=alpha_accepted,
-        resnapshot_acknowledged=resnapshot_acknowledged,
-        postgres_connection_resolver=control_safe_resolver,
-        observer=observer,
-        runner=runner,
-    )
-    manifest = plan._manifest(
-        runtime_identity=runtime_identity,
-        sdk_version=sdk_version,
-        alpha_accepted=alpha_accepted,
-        deployment_identity_key=deployment_identity_key,
-    )
-
-    control_connectable = getattr(selected_lock, "connectable", None)
-
-    async def inspect_schema(
-        _: DeploymentManifest,
-        control_connection: AsyncConnection | None = None,
-    ) -> str:
-        return await _observe_source_fingerprint(
+    pool_lease = selected_pool.borrow()
+    pool_lease.__enter__()
+    try:
+        mutation_runner = selected_pool._mutation_runner
+        observation_runner = selected_pool._observation_runner
+        plan = await _plan_native_postgres_pipeline_async_leased(
             pipeline,
-            control_safe_resolver,
-            control_connection=control_connection,
-            control_connectable=cast(
-                AsyncPostgresConnectable | None,
-                control_connectable,
-            ),
+            backend,
+            generation=generation,
+            runtime_identity=runtime_identity,
+            sdk_version=sdk_version,
+            alpha_accepted=alpha_accepted,
+            resnapshot_acknowledged=resnapshot_acknowledged,
+            postgres_connection_resolver=control_safe_resolver,
+            observer=observer,
+            runner=observation_runner,
+            backend_timeout_s=backend_observation_timeout_s,
+            database_timeout_s=database_deadline,
+        )
+        manifest = plan._manifest(
+            runtime_identity=runtime_identity,
+            sdk_version=sdk_version,
+            alpha_accepted=alpha_accepted,
+            deployment_identity_key=deployment_identity_key,
         )
 
-    controller = AsyncDeploymentController(
-        backend,
-        selected_lock,
-        selected_ledger,
-        expected_sdk_version=sdk_version,
-        deployment_identity_key=deployment_identity_key,
-        source_schema_inspector=inspect_schema,
-        postgres_preflight_connection_resolver=control_safe_resolver,
-        runner=runner,
-    )
-    if readable_ledger is None:
-        postgres_ledger = cast(
-            AsyncPostgresDeploymentLedger,
+        control_connectable = getattr(selected_lock, "connectable", None)
+
+        async def inspect_schema(
+            _: DeploymentManifest,
+            control_connection: AsyncConnection | None = None,
+        ) -> str:
+            return await _observe_source_fingerprint(
+                pipeline,
+                control_safe_resolver,
+                control_connection=control_connection,
+                control_connectable=cast(
+                    AsyncPostgresConnectable | None,
+                    control_connectable,
+                ),
+                database_timeout_s=database_deadline,
+            )
+
+        controller = AsyncDeploymentController(
+            backend,
+            selected_lock,
             selected_ledger,
+            expected_sdk_version=sdk_version,
+            deployment_identity_key=deployment_identity_key,
+            source_schema_inspector=inspect_schema,
+            postgres_preflight_connection_resolver=control_safe_resolver,
+            runner=mutation_runner,
+            observation_runner=observation_runner,
+            backend_observation_timeout_s=backend_observation_timeout_s,
+            database_timeout_s=database_deadline,
         )
-        readable_ledger = AsyncPostgresDeploymentLedgerReader(
-            postgres_ledger.connectable,
-            schema=postgres_ledger.schema,
-            table=postgres_ledger.table,
-            ownership_table=postgres_ledger.ownership_table,
+        if readable_ledger is None:
+            postgres_ledger = cast(
+                AsyncPostgresDeploymentLedger,
+                cast(object, selected_ledger),
+            )
+            readable_ledger = AsyncPostgresDeploymentLedgerReader(
+                postgres_ledger.connectable,
+                schema=postgres_ledger.schema,
+                table=postgres_ledger.table,
+                ownership_table=postgres_ledger.ownership_table,
+                timeout_s=database_deadline,
+            )
+        inspector = AsyncDeploymentInspector(
+            backend,
+            readable_ledger,
+            runner=observation_runner,
+            backend_timeout_s=backend_observation_timeout_s,
+            database_timeout_s=database_deadline,
+            deployment_identity_key=deployment_identity_key,
+            source_schema_inspector=inspect_schema,
+            postgres_preflight_connection_resolver=control_safe_resolver,
         )
-    inspector = AsyncDeploymentInspector(
-        backend,
-        readable_ledger,
-        runner=runner,
-        deployment_identity_key=deployment_identity_key,
-        source_schema_inspector=inspect_schema,
-        postgres_preflight_connection_resolver=control_safe_resolver,
-    )
+        operation_gate = AsyncOperationGate()
 
-    async def verify_deployment() -> PipelineStatus:
-        return await controller.status_for_manifest(manifest)
+        async def verify_deployment() -> PipelineStatus:
+            return await controller.status_for_manifest(manifest)
 
-    async def execute_deployment(operation: Callable[[], T]) -> T:
-        return await controller.execute_for_manifest(manifest, operation)
-
-    service = PGViewService(
-        backend,
-        manifest.program,
-        view_names=(
-            tuple(view.name for view in pipeline.views) if exposed_views is None else exposed_views
-        ),
-        observer=observer,
-        async_deployment_verifier=verify_deployment,
-        async_deployment_executor=execute_deployment,
-        cursor_signing_key=cursor_signing_key,
-        cursor_namespace=(f"{manifest.program.name}\0{manifest.generation}"),
-    )
-    return AsyncPreparedNativePostgresPipeline(
-        manifest=manifest,
-        report=plan.report,
-        backend=backend,
-        controller=controller,
-        inspector=inspector,
-        service=service,
-        observer=observer,
-    )
+        service = PGViewService(
+            backend,
+            manifest.program,
+            view_names=(
+                tuple(view.name for view in pipeline.views)
+                if exposed_views is None
+                else exposed_views
+            ),
+            observer=observer,
+            async_deployment_verifier=verify_deployment,
+            observation_timeout_s=backend_observation_timeout_s,
+            cursor_signing_key=cursor_signing_key,
+            cursor_namespace=(f"{manifest.program.name}\0{manifest.generation}"),
+            streaming_worker_ownership=streaming_worker_ownership,
+        )
+        return AsyncPreparedNativePostgresPipeline(
+            manifest=manifest,
+            report=plan.report,
+            backend=backend,
+            controller=controller,
+            inspector=inspector,
+            service=service,
+            execution_pool=selected_pool,
+            pool_lease=pool_lease,
+            mutation_runner=mutation_runner,
+            observation_runner=observation_runner,
+            operation_gate=operation_gate,
+            observer=observer,
+        )
+    except BaseException:
+        pool_lease.__exit__(None, None, None)
+        raise
 
 
 __all__ = [

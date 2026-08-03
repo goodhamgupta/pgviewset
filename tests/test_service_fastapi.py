@@ -22,7 +22,11 @@ from fastapi.testclient import TestClient
 from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocketDisconnect
 
-from pgviewkit._async import AsyncExecutionState, BoundedSyncRunner
+from pgviewkit._async import (
+    AsyncExecutionClosedError,
+    AsyncExecutionState,
+    BoundedSyncRunner,
+)
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import (
     ControllerCompatibilityError,
@@ -519,6 +523,35 @@ def test_optional_deployment_route_is_read_only_bounded_and_non_authoritative() 
     assert "desired_program_hash" not in response.json()
     assert provider_threads and provider_threads[0] != caller_thread
     assert _client(_service()).get("/pgviewkit/deployment").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_sync_deployment_provider_uses_service_owned_bounded_observation() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def provider() -> DeploymentInspection:
+        entered.set()
+        release.wait()
+        return _inspection()
+
+    service = _service(observation_timeout_s=0.01)
+    transport = httpx.ASGITransport(app=_app(service, inspection_provider=provider))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/pgviewkit/deployment")
+
+    assert entered.is_set()
+    assert response.status_code == 504
+    assert response.json()["detail"]["code"] == "PGVK_BACKEND_TIMEOUT"
+    assert service.active_operations == 0
+
+    close_task = asyncio.create_task(service.aclose(timeout_s=1))
+    await anyio.lowlevel.checkpoint()
+    assert close_task.done() is False
+    release.set()
+    with anyio.fail_after(1):
+        await close_task
+    assert service.state is PGViewServiceState.CLOSED
 
 
 def test_async_deployment_route_awaits_provider_directly() -> None:
@@ -1025,6 +1058,37 @@ async def test_dynamic_sync_callback_mode_errors_close_returned_coroutines(
         if warning.category is RuntimeWarning and "was never awaited" in str(warning.message)
     ]
     assert backend.query_calls == []
+
+
+@pytest.mark.asyncio
+async def test_sync_callback_awaitable_is_disposed_on_the_event_loop_thread() -> None:
+    loop_thread = threading.get_ident()
+
+    class LoopAffineAwaitable:
+        cancel_thread: int | None = None
+
+        def __await__(self):
+            if False:  # pragma: no cover - makes this an awaitable iterator
+                yield None
+            return PipelineStatus(
+                pipeline_name="chinook",
+                state=PipelineState.RUNNING,
+            )
+
+        def cancel(self) -> None:
+            self.cancel_thread = threading.get_ident()
+
+    value = LoopAffineAwaitable()
+
+    def disguised_verifier() -> Any:
+        return value
+
+    service = _service(deployment_verifier=disguised_verifier)
+    with pytest.raises(TypeError, match="returned an awaitable"):
+        await service.status()
+
+    assert value.cancel_thread == loop_thread
+    await service.aclose()
 
 
 @pytest.mark.asyncio
@@ -3586,6 +3650,15 @@ async def test_lifespan_surfaces_shutdown_timeout_and_leaves_service_draining() 
     assert service.state is PGViewServiceState.CLOSED
 
 
-def test_lifespan_rejects_nonpositive_shutdown_timeout() -> None:
+@pytest.mark.parametrize("timeout", [0, -1, True, None, float("nan"), float("inf")])
+def test_lifespan_requires_a_positive_finite_shutdown_timeout(timeout: object) -> None:
     with pytest.raises(ValueError, match="shutdown_timeout_s"):
-        create_lifespan(_service(), shutdown_timeout_s=0)
+        create_lifespan(_service(), shutdown_timeout_s=timeout)  # type: ignore[arg-type]
+
+
+def test_closed_async_execution_maps_to_the_service_draining_contract() -> None:
+    with pytest.raises(HTTPException) as raised:
+        _raise_service_error(AsyncExecutionClosedError(AsyncExecutionState.DRAINING))
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail["code"] == "PGVK_SERVICE_DRAINING"

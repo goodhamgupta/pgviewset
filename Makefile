@@ -1,6 +1,6 @@
 RELEASE_SOURCE_DATE_EPOCH := 1784937600
 
-.PHONY: format lint typecheck audit test test-integration test-e2e test-e2e-stock test-e2e-verified test-e2e-overlay-build test-e2e-overlay spec spec-simulate spec-check release-build check
+.PHONY: format lint typecheck audit test test-anyio test-integration test-e2e test-e2e-stock test-e2e-verified test-e2e-overlay-build test-e2e-overlay spec spec-simulate spec-check release-build check
 
 format:
 	uv run ruff format .
@@ -27,6 +27,9 @@ audit:
 
 test:
 	uv run pytest -m "not integration and not e2e"
+
+test-anyio:
+	uv run pytest -o asyncio_mode=strict tests/test_service_fastapi.py
 
 test-integration:
 	PGVIEWKIT_TEST_DATABASE_URL=postgresql+psycopg://pgviewkit:pgviewkit@127.0.0.1:55432/chinook \
@@ -88,4 +91,4 @@ spec-simulate:
 release-build:
 	SOURCE_DATE_EPOCH=$(RELEASE_SOURCE_DATE_EPOCH) uv run --locked python scripts/repro_build.py
 
-check: lint typecheck audit test spec-check
+check: lint typecheck audit test test-anyio spec-check

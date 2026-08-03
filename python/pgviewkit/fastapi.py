@@ -11,7 +11,11 @@ from fastapi.params import Depends as DependsParameter
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from ._async import BoundedSyncRunner, complete_async_call
+from ._async import (
+    AsyncExecutionClosedError,
+    _positive_finite_timeout,
+    complete_async_call,
+)
 from .controller import (
     ControllerCompatibilityError,
     ControllerDriftError,
@@ -103,7 +107,7 @@ def _service_error(exc: Exception) -> HTTPException:
                 "message": "this worker does not serve pgviewkit streams",
             },
         )
-    if isinstance(exc, ServiceLifecycleError):
+    if isinstance(exc, (AsyncExecutionClosedError, ServiceLifecycleError)):
         return HTTPException(
             status_code=503,
             detail={
@@ -263,7 +267,6 @@ def create_router(
         tags=["pgviewkit"],
         dependencies=list(dependencies),
     )
-    inspection_runner = BoundedSyncRunner(4)
 
     @router.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse | JSONResponse:
@@ -308,11 +311,9 @@ def create_router(
                             operation="async_inspection_provider",
                         )
                     assert inspection_provider is not None
-                    return await inspection_runner.run(
-                        lambda: _require_sync_result(
-                            inspection_provider(),
-                            operation="inspection_provider",
-                        ),
+                    return await service._observation_call(
+                        inspection_provider,
+                        operation="deployment inspection",
                     )
             except Exception as exc:
                 _raise_service_error(exc)
@@ -437,12 +438,14 @@ def create_lifespan(
     service: PGViewService,
     *,
     require_ready: bool = False,
-    shutdown_timeout_s: float | None = 30.0,
+    shutdown_timeout_s: float = 30.0,
 ) -> Any:
     """Return a read-only lifespan hook with deterministic service draining."""
 
-    if shutdown_timeout_s is not None and shutdown_timeout_s <= 0:
-        raise ValueError("shutdown_timeout_s must be positive")
+    shutdown_deadline = _positive_finite_timeout(
+        shutdown_timeout_s,
+        label="shutdown_timeout_s",
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -457,7 +460,7 @@ def create_lifespan(
             raise
         finally:
             try:
-                await complete_async_call(lambda: service.aclose(timeout_s=shutdown_timeout_s))
+                await complete_async_call(lambda: service.aclose(timeout_s=shutdown_deadline))
             except BaseException:
                 if primary_failure is None:
                     raise

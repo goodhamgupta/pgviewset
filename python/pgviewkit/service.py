@@ -165,10 +165,9 @@ def _invoke_sync(
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
 ) -> T:
-    return _require_sync_result(
-        function(*args, **kwargs),
-        operation="synchronous service operation",
-    )
+    # BoundedSyncRunner owns the worker boundary and disposes an accidental
+    # awaitable on the event-loop thread before raising the mode error.
+    return function(*args, **kwargs)
 
 
 def _positive_finite_timeout(value: Any, *, label: str) -> float:
@@ -895,16 +894,14 @@ class PGViewService:
     ) -> T:
         operation = partial(function, *args, **kwargs)
         if self._deployment_executor is not None:
-            return _require_sync_result(
-                cast(T, self._deployment_executor(operation)),
-                operation="deployment_executor",
-            )
+            return cast(T, self._deployment_executor(operation))
         if self._deployment_verifier is not None:
-            _require_sync_result(
-                self._deployment_verifier(),
-                operation="deployment_verifier",
-            )
-        return _require_sync_result(operation(), operation="backend operation")
+            verification = self._deployment_verifier()
+            if inspect.isawaitable(verification):
+                # Return the loop-affine object to BoundedSyncRunner; it owns
+                # rejection and disposal on the event-loop thread.
+                return cast(T, verification)
+        return operation()
 
     async def _guarded_call(
         self,

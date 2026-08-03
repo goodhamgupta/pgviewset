@@ -15,6 +15,8 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from pgviewkit import (
+    AsyncExecutionPool,
+    AsyncExecutionState,
     AsyncPostgresAdvisoryLock,
     AsyncPostgresDeploymentLedger,
     BackendPipelineIdentity,
@@ -22,18 +24,23 @@ from pgviewkit import (
     DeletionResult,
     DeploymentDisposition,
     DeploymentResult,
+    FelderaField,
+    FelderaSqlType,
+    FelderaType,
     LifecycleAction,
     LifecycleResult,
     MaterializedView,
     NativePostgresCdcCapability,
     NativePostgresPipeline,
     NativePostgresSourceBinding,
+    OutputSchema,
     PipelineNotFoundError,
     PipelineState,
     PipelineStatus,
     PostgresCDCConfig,
     RuntimeCapabilityReport,
     RuntimeIdentity,
+    ViewKey,
     generate_postgres_setup,
     generate_postgres_state_store_setup,
     postgres_cdc_pipeline_id,
@@ -58,6 +65,30 @@ _STATE_RELATIONS = (
     "etl.table_schemas",
     "etl.destination_tables_metadata",
     "etl.replication_progress",
+)
+_ORDER_TOTALS_OUTPUT_SCHEMA = OutputSchema(
+    columns=(
+        FelderaField(
+            name="id",
+            data_type=FelderaType.scalar(FelderaSqlType.BIGINT, nullable=False),
+        ),
+        FelderaField(
+            name="amount",
+            data_type=FelderaType.scalar(FelderaSqlType.BIGINT, nullable=False),
+        ),
+    )
+)
+_DOUBLED_ORDERS_OUTPUT_SCHEMA = OutputSchema(
+    columns=(
+        FelderaField(
+            name="id",
+            data_type=FelderaType.scalar(FelderaSqlType.BIGINT, nullable=False),
+        ),
+        FelderaField(
+            name="doubled_amount",
+            data_type=FelderaType.scalar(FelderaSqlType.BIGINT, nullable=False),
+        ),
+    )
 )
 
 
@@ -86,6 +117,7 @@ class _Backend:
     state: PipelineState = PipelineState.NOT_FOUND
     version: int = 1
     deploy_calls: int = 0
+    status_calls: int = 0
     delete_calls: int = 0
     worker_threads: set[int] = field(default_factory=set)
     deploy_started: threading.Event | None = None
@@ -108,6 +140,7 @@ class _Backend:
 
     def status(self, pipeline_name: str) -> PipelineStatus:
         self._worker()
+        self.status_calls += 1
         if pipeline_name not in self.hashes:
             raise PipelineNotFoundError(
                 "not found",
@@ -254,6 +287,23 @@ class _Backend:
             storage_cleared=existed,
         )
 
+    def delete_exact(
+        self,
+        pipeline_name: str,
+        *,
+        expected_backend_identity: BackendPipelineIdentity,
+        clear_storage: bool,
+    ) -> DeletionResult:
+        assert expected_backend_identity == BackendPipelineIdentity(
+            _BACKEND_PIPELINE_ID,
+            self.version,
+        )
+        return self.delete(
+            pipeline_name,
+            clear_storage=clear_storage,
+            missing_ok=False,
+        )
+
 
 def _connector_uri(database_url: str) -> str:
     return (
@@ -309,7 +359,8 @@ async def live_async_environment(
             MaterializedView(
                 name="order_totals",
                 query="SELECT id, amount FROM orders_input",
-                primary_key=("id",),
+                key=ViewKey(("id",)),
+                output_schema=_ORDER_TOTALS_OUTPUT_SCHEMA,
             ),
         ),
     )
@@ -367,6 +418,10 @@ async def _exercise_async_surface(
     connectable: AsyncEngine | AsyncConnection,
 ) -> None:
     backend = _Backend()
+    execution_pool = AsyncExecutionPool(
+        max_mutation_concurrency=2,
+        max_observation_concurrency=2,
+    )
     ledger = AsyncPostgresDeploymentLedger(
         connectable,
         schema=environment.control_schema,
@@ -383,7 +438,7 @@ async def _exercise_async_surface(
         sdk_version=backend.sdk_version,
         alpha_accepted=True,
         postgres_connection_resolver=resolver,
-        max_backend_concurrency=2,
+        execution_pool=execution_pool,
     )
     assert plan.report.ready is True
     assert plan.report.mutation_free is True
@@ -402,7 +457,7 @@ async def _exercise_async_surface(
         postgres_connection_resolver=resolver,
         cursor_signing_key=_CURSOR_KEY,
         deployment_identity_key=_DEPLOYMENT_KEY,
-        max_backend_concurrency=2,
+        execution_pool=execution_pool,
     )
     assert prepared.report.ready is True
     assert (await prepared.inspect()).disposition is DeploymentDisposition.APPLY
@@ -424,6 +479,17 @@ async def _exercise_async_surface(
     assert retry.applied is False
     assert retry.generation == 1
     assert backend.deploy_calls == 1
+    idempotent_operation_id = str(uuid.uuid4())
+    caller_keyed = await prepared.apply(operation_id=idempotent_operation_id)
+    assert caller_keyed.applied is False
+    assert caller_keyed.operation_id == idempotent_operation_id
+    receipt = await ledger.inspect_completion(idempotent_operation_id)
+    assert receipt is not None
+    assert receipt.deployment_result == caller_keyed
+    backend_observations = (backend.deploy_calls, backend.status_calls)
+    replayed = await prepared.apply(operation_id=idempotent_operation_id)
+    assert replayed == caller_keyed
+    assert (backend.deploy_calls, backend.status_calls) == backend_observations
     assert (await prepared.inspect()).disposition is DeploymentDisposition.NOOP
     assert (await prepared.status()).state is PipelineState.STOPPED
     assert (
@@ -474,7 +540,8 @@ async def _exercise_async_surface(
             MaterializedView(
                 name="doubled_orders",
                 query="SELECT id, amount * 2 AS doubled_amount FROM orders_input",
-                primary_key=("id",),
+                key=ViewKey(("id",)),
+                output_schema=_DOUBLED_ORDERS_OUTPUT_SCHEMA,
             ),
         ),
     )
@@ -490,7 +557,7 @@ async def _exercise_async_surface(
         postgres_connection_resolver=resolver,
         cursor_signing_key=_CURSOR_KEY,
         deployment_identity_key=_DEPLOYMENT_KEY,
-        max_backend_concurrency=2,
+        execution_pool=execution_pool,
     )
     transition = await generation_two.reset_for_resnapshot(
         prior=prepared,
@@ -531,6 +598,12 @@ async def _exercise_async_surface(
     assert backend.deploy_calls == 2
     assert backend.worker_threads
     assert threading.get_ident() not in backend.worker_threads
+    await prepared.aclose(timeout_s=2)
+    await generation_two.aclose(timeout_s=2)
+    assert prepared.state is AsyncExecutionState.CLOSED
+    assert generation_two.state is AsyncExecutionState.CLOSED
+    await execution_pool.aclose(timeout_s=2)
+    assert execution_pool.state is AsyncExecutionState.CLOSED
 
 
 @pytest.mark.parametrize("borrowed", [False, True], ids=["engine", "borrowed-connection"])

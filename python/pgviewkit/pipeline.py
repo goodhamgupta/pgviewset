@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ._async import AsyncExecutionPool
 from .backend import Backend
 from .capabilities import (
     NativePostgresCdcCapability,
@@ -30,6 +31,7 @@ from .controller import (
     DeploymentController,
     DeploymentLedger,
     DeploymentManifest,
+    DeploymentTransition,
     PostgresDeploymentLedger,
     PostgresPreflightEvidence,
     PostgresResnapshotToken,
@@ -63,7 +65,7 @@ from .postgres import (
     postgres_cdc_pipeline_id,
     validate_logical_replication,
 )
-from .service import PGViewService
+from .service import PGViewService, StreamingWorkerOwnership
 from .source_contract import (
     CompiledSourceContract,
     compile_source_contracts,
@@ -368,10 +370,6 @@ class PreparedNativePostgresPipeline:
     def service(self) -> PGViewService:
         return self._service
 
-    @property
-    def controller(self) -> DeploymentController:
-        return self._controller
-
     def inspect(self) -> DeploymentInspection:
         with observe_operation(
             self._observer,
@@ -387,10 +385,19 @@ class PreparedNativePostgresPipeline:
             )
             return inspection
 
+    def inspect_transition(self) -> DeploymentTransition | None:
+        """Return read-only crash-recovery authority for this pipeline name."""
+
+        return self._controller.inspect_transition(self._manifest.program.name)
+
     def apply(
         self,
         *,
         resnapshot_token: PostgresResnapshotToken | None = None,
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> DeploymentResult:
         """Apply through the existing controller, which revalidates under lock."""
 
@@ -404,6 +411,10 @@ class PreparedNativePostgresPipeline:
             return self._controller.apply(
                 self._manifest,
                 resnapshot_token=resnapshot_token,
+                operation_id=operation_id,
+                resume_operation_id=resume_operation_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_state_epoch=expected_state_epoch,
             )
 
     def reset_for_resnapshot(
@@ -411,6 +422,10 @@ class PreparedNativePostgresPipeline:
         *,
         prior: PreparedNativePostgresPipeline | None = None,
         destructive_acknowledged: Literal[True],
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> PostgresResnapshotToken:
         """Reset ``prior`` and bind a token to this exact target manifest.
 
@@ -431,6 +446,10 @@ class PreparedNativePostgresPipeline:
                 prior_pipeline._manifest,
                 target_manifest=self._manifest,
                 destructive_acknowledged=destructive_acknowledged,
+                operation_id=operation_id,
+                resume_operation_id=resume_operation_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_state_epoch=expected_state_epoch,
             )
 
     def status(self) -> PipelineStatus:
@@ -551,6 +570,10 @@ class PreparedNativePostgresPipeline:
         self,
         *,
         destructive_acknowledged: Literal[True],
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> DeletionResult:
         """Delete the exact stopped deployment and release CDC ownership."""
 
@@ -564,6 +587,10 @@ class PreparedNativePostgresPipeline:
             return self._controller.decommission(
                 self._manifest,
                 destructive_acknowledged=destructive_acknowledged,
+                operation_id=operation_id,
+                resume_operation_id=resume_operation_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_state_epoch=expected_state_epoch,
             )
 
 
@@ -596,11 +623,13 @@ class NativePostgresPipeline:
             raise ValueError("a native PostgreSQL pipeline needs at least one source")
         if not views:
             raise ValueError("a native PostgreSQL pipeline needs at least one materialized view")
-        unkeyed_views = tuple(view.name for view in views if not view.primary_key)
-        if unkeyed_views:
+        incomplete_output_contracts = tuple(
+            view.name for view in views if view.key is None or view.output_schema is None
+        )
+        if incomplete_output_contracts:
             raise ValueError(
-                "native PostgreSQL pipeline views require primary keys for safe serving: "
-                + ", ".join(unkeyed_views)
+                "native PostgreSQL pipeline views require an OutputSchema and ViewKey "
+                "for compiler-authenticated serving: " + ", ".join(incomplete_output_contracts)
             )
         folded_sources = [item.source_name.casefold() for item in sources]
         if len(set(folded_sources)) != len(folded_sources):
@@ -873,8 +902,10 @@ class NativePostgresPipeline:
         alpha_accepted: bool,
         resnapshot_acknowledged: bool = False,
         postgres_connection_resolver: AsyncPostgresConnectionResolver,
+        execution_pool: AsyncExecutionPool,
         observer: ObserverCallback | None = None,
-        max_backend_concurrency: int = 4,
+        backend_timeout_s: float = 30.0,
+        database_timeout_s: float = 30.0,
     ) -> NativePostgresPlan:
         """Native-async counterpart to :meth:`plan`.
 
@@ -894,8 +925,10 @@ class NativePostgresPipeline:
             alpha_accepted=alpha_accepted,
             resnapshot_acknowledged=resnapshot_acknowledged,
             postgres_connection_resolver=postgres_connection_resolver,
+            execution_pool=execution_pool,
             observer=observer,
-            max_backend_concurrency=max_backend_concurrency,
+            backend_timeout_s=backend_timeout_s,
+            database_timeout_s=database_timeout_s,
         )
 
     def prepare(
@@ -915,9 +948,15 @@ class NativePostgresPipeline:
         cursor_signing_key: bytes,
         deployment_identity_key: bytes,
         observer: ObserverCallback | None = None,
+        streaming_worker_ownership: StreamingWorkerOwnership | None = None,
     ) -> PreparedNativePostgresPipeline:
         """Create controller/service wiring after a fully successful read-only plan."""
 
+        if streaming_worker_ownership is not None and not isinstance(
+            streaming_worker_ownership,
+            StreamingWorkerOwnership,
+        ):
+            raise TypeError("streaming_worker_ownership must be StreamingWorkerOwnership")
         if not isinstance(cursor_signing_key, bytes) or len(cursor_signing_key) < 32:
             raise ValueError("cursor_signing_key must be bytes containing at least 32 bytes")
         if not isinstance(deployment_identity_key, bytes) or len(deployment_identity_key) < 32:
@@ -981,12 +1020,9 @@ class NativePostgresPipeline:
             ),
             observer=observer,
             deployment_verifier=lambda: controller.status_for_manifest(manifest),
-            deployment_executor=lambda operation: controller.execute_for_manifest(
-                manifest,
-                operation,
-            ),
             cursor_signing_key=cursor_signing_key,
             cursor_namespace=f"{manifest.program.name}\0{manifest.generation}",
+            streaming_worker_ownership=streaming_worker_ownership,
         )
         return PreparedNativePostgresPipeline(
             manifest=manifest,
@@ -1015,7 +1051,10 @@ class NativePostgresPipeline:
         cursor_signing_key: bytes,
         deployment_identity_key: bytes,
         observer: ObserverCallback | None = None,
-        max_backend_concurrency: int = 4,
+        streaming_worker_ownership: StreamingWorkerOwnership | None = None,
+        execution_pool: AsyncExecutionPool,
+        backend_observation_timeout_s: float = 30.0,
+        database_timeout_s: float = 30.0,
     ) -> AsyncPreparedNativePostgresPipeline:
         """Create mode-pure async controller, inspector, and service wiring."""
 
@@ -1037,7 +1076,10 @@ class NativePostgresPipeline:
             cursor_signing_key=cursor_signing_key,
             deployment_identity_key=deployment_identity_key,
             observer=observer,
-            max_backend_concurrency=max_backend_concurrency,
+            streaming_worker_ownership=streaming_worker_ownership,
+            execution_pool=execution_pool,
+            backend_observation_timeout_s=backend_observation_timeout_s,
+            database_timeout_s=database_timeout_s,
         )
 
 

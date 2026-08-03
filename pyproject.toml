@@ -63,6 +63,7 @@ dev = [
   "pytest-asyncio>=1.0,<2",
   "pytest-cov>=6.2,<7",
   "ruff>=0.12,<1",
+  "trio>=0.30,<1",
 ]
 
 [tool.uv]
