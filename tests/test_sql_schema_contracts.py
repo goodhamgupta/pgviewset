@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
+import sqlalchemy as sa
 from pydantic import BaseModel, ValidationError
 
+from pgviewkit.models import MaterializedView, PipelineSpec, SourceTable
 from pgviewkit.schema import (
     FelderaField,
     FelderaOutputRelation,
@@ -48,6 +52,43 @@ def test_opaque_sql_pydantic_validation_preserves_runtime_type() -> None:
     }
     with pytest.raises(ValidationError, match="different dialects"):
         _SqlEnvelope(program=AdHocSql("SELECT 1"), query=AdHocSql("SELECT 1"))
+
+
+def test_every_program_escape_hatch_preserves_the_program_sql_boundary() -> None:
+    source = SourceTable(name="source", ddl="  CREATE TABLE source (id BIGINT);  ")
+    view = MaterializedView(name="output", ddl="  CREATE VIEW output AS SELECT 1;  ")
+    pipeline = PipelineSpec(
+        name="opaque_program",
+        prelude_sql=("  CREATE TYPE status AS VARCHAR;  ",),
+        sources=(source,),
+        views=(view,),
+        epilogue_sql=("  CREATE VIEW final AS SELECT 1;;  ",),
+    )
+
+    assert type(source.ddl) is ProgramSql
+    assert type(view.ddl) is ProgramSql
+    assert type(pipeline.prelude_sql[0]) is ProgramSql
+    assert type(pipeline.epilogue_sql[0]) is ProgramSql
+    assert pipeline.prelude_sql == ("CREATE TYPE status AS VARCHAR",)
+    assert pipeline.epilogue_sql == ("CREATE VIEW final AS SELECT 1",)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda value: SourceTable(name="source", ddl=value),
+        lambda value: MaterializedView(name="output", ddl=value),
+        lambda value: PipelineSpec(name="program", prelude_sql=(value,)),
+        lambda value: PipelineSpec(name="program", epilogue_sql=(value,)),
+    ],
+)
+def test_program_escape_hatches_reject_other_sql_dialects_and_expression_trees(
+    factory: Callable[[object], object],
+) -> None:
+    with pytest.raises(ValidationError, match="different dialects"):
+        factory(AdHocSql("SELECT 1"))
+    with pytest.raises(ValidationError, match="requires a string"):
+        factory(sa.select(sa.literal(1)))
 
 
 @pytest.mark.parametrize("sql_type", [ProgramSql, AdHocSql])

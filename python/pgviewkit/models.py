@@ -620,7 +620,11 @@ class ColumnSpec(FrozenModel):
 
 
 class IndexSpec(FrozenModel):
-    """A named Feldera view index (a uniqueness/key declaration)."""
+    """A named Feldera view index used for keyed lookup and ordering.
+
+    Feldera indexes do not enforce uniqueness.  Runtime consumers must treat
+    uniqueness as a separate data invariant.
+    """
 
     name: str
     columns: tuple[str, ...]
@@ -657,7 +661,7 @@ class SourceTable(FrozenModel):
     materialized: bool = True
     postgres_source_schema: str | None = None
     postgres_source_table: str | None = None
-    ddl: str | None = None
+    ddl: ProgramSql | None = None
     description: str | None = None
 
     @field_validator("name")
@@ -675,13 +679,10 @@ class SourceTable(FrozenModel):
 
     @field_validator("ddl")
     @classmethod
-    def _ddl(cls, value: str | None) -> str | None:
+    def _ddl(cls, value: ProgramSql | None) -> ProgramSql | None:
         if value is None:
             return None
-        value = value.strip()
-        if not value:
-            raise ValueError("ddl must not be empty")
-        return value
+        return ProgramSql(value)
 
     @field_validator("postgres_source_schema", "postgres_source_table")
     @classmethod
@@ -753,7 +754,7 @@ class MaterializedView(FrozenModel):
     key: ViewKey | None = None
     output_schema: OutputSchema | None = None
     indexes: tuple[IndexSpec, ...] = ()
-    ddl: str | None = None
+    ddl: ProgramSql | None = None
     description: str | None = None
 
     @field_validator("name")
@@ -783,13 +784,10 @@ class MaterializedView(FrozenModel):
 
     @field_validator("ddl")
     @classmethod
-    def _ddl(cls, value: str | None) -> str | None:
+    def _ddl(cls, value: ProgramSql | None) -> ProgramSql | None:
         if value is None:
             return None
-        value = value.strip()
-        if not value:
-            raise ValueError("ddl must not be empty")
-        return value
+        return ProgramSql(value)
 
     @model_validator(mode="after")
     def _consistent_view(self) -> Self:
@@ -829,8 +827,8 @@ class PipelineSpec(FrozenModel):
     name: str
     sources: tuple[SourceTable, ...] = ()
     views: tuple[MaterializedView, ...] = ()
-    prelude_sql: tuple[str, ...] = ()
-    epilogue_sql: tuple[str, ...] = ()
+    prelude_sql: tuple[ProgramSql, ...] = ()
+    epilogue_sql: tuple[ProgramSql, ...] = ()
     description: str = ""
     compilation_profile: CompilationProfile = CompilationProfile.OPTIMIZED
     runtime_config: ImmutableJSONMap = Field(default_factory=FrozenJSONMap, repr=False)
@@ -850,15 +848,15 @@ class PipelineSpec(FrozenModel):
 
     @field_validator("prelude_sql", "epilogue_sql")
     @classmethod
-    def _statements(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        statements: list[str] = []
+    def _statements(cls, value: tuple[ProgramSql, ...]) -> tuple[ProgramSql, ...]:
+        statements: list[ProgramSql] = []
         for statement in value:
-            normalized = statement.strip()
+            normalized = str(statement)
             while normalized.endswith(";"):
                 normalized = normalized[:-1].rstrip()
             if not normalized:
                 raise ValueError("additional SQL statements must not be empty")
-            statements.append(normalized)
+            statements.append(ProgramSql(normalized))
         return tuple(statements)
 
     @field_validator("runtime_config", mode="before")
