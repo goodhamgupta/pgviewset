@@ -539,8 +539,130 @@ class BoundedSyncRunner:
             self._state = AsyncExecutionState.CLOSED
 
 
+class AsyncExecutionPool:
+    """Application-owned mutation and observation worker budgets.
+
+    One pool is intended to live for the application's async lifespan and be
+    reused across planning attempts and prepared pipelines. This makes every
+    abandonable observation worker reachable and drainable even when planning
+    fails before it can return a prepared facade.
+    """
+
+    __slots__ = ("_mutation_runner", "_observation_runner")
+
+    def __init__(
+        self,
+        *,
+        max_mutation_concurrency: int = 4,
+        max_observation_concurrency: int = 4,
+    ) -> None:
+        self._mutation_runner = BoundedSyncRunner(max_mutation_concurrency)
+        self._observation_runner = BoundedSyncRunner(max_observation_concurrency)
+
+    @property
+    def state(self) -> AsyncExecutionState:
+        states = {
+            self._mutation_runner.state,
+            self._observation_runner.state,
+        }
+        if states == {AsyncExecutionState.OPEN}:
+            return AsyncExecutionState.OPEN
+        if states == {AsyncExecutionState.CLOSED}:
+            return AsyncExecutionState.CLOSED
+        return AsyncExecutionState.DRAINING
+
+    @property
+    def active_workers(self) -> int:
+        return self._mutation_runner.active_workers + self._observation_runner.active_workers
+
+    @property
+    def max_mutation_concurrency(self) -> int:
+        return self._mutation_runner.max_concurrency
+
+    @property
+    def max_observation_concurrency(self) -> int:
+        return self._observation_runner.max_concurrency
+
+    def ensure_open(self) -> None:
+        state = self.state
+        if state is not AsyncExecutionState.OPEN:
+            raise AsyncExecutionClosedError(state)
+
+    async def __aenter__(self) -> AsyncExecutionPool:
+        self.ensure_open()
+        return self
+
+    async def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        try:
+            await self.aclose()
+        except BaseException:
+            if _exc is None:
+                raise
+
+    async def _aclose_impl(self, *, timeout_s: float) -> None:
+        if self.state is AsyncExecutionState.CLOSED:
+            return
+        started_at = anyio.current_time()
+        failures: list[BaseException] = []
+
+        async def close_runner(runner: BoundedSyncRunner) -> None:
+            remaining = timeout_s - (anyio.current_time() - started_at)
+            if remaining <= 0:
+                failures.append(
+                    AsyncExecutionTimeoutError(
+                        operation="execution pool close",
+                        timeout_s=timeout_s,
+                        active_workers=self.active_workers,
+                    )
+                )
+                return
+            try:
+                await runner.aclose(timeout_s=remaining)
+            except BaseException as exc:
+                failures.append(exc)
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(close_runner, self._mutation_runner)
+            task_group.start_soon(close_runner, self._observation_runner)
+
+        if failures:
+            non_timeout = next(
+                (
+                    failure
+                    for failure in failures
+                    if not isinstance(failure, AsyncExecutionTimeoutError)
+                ),
+                None,
+            )
+            if non_timeout is not None:
+                raise non_timeout
+            raise AsyncExecutionTimeoutError(
+                operation="execution pool close",
+                timeout_s=timeout_s,
+                active_workers=self.active_workers,
+            ) from None
+        final_states = {
+            self._mutation_runner.state,
+            self._observation_runner.state,
+        }
+        if final_states != {AsyncExecutionState.CLOSED}:  # pragma: no cover - invariant
+            raise RuntimeError("execution pool close lost its runner lifecycle invariant")
+
+    async def aclose(self, *, timeout_s: float = 30.0) -> None:
+        """Drain both budgets under one finite, cancellation-safe deadline."""
+
+        deadline = _positive_finite_timeout(timeout_s, label="timeout_s")
+        await complete_async_call(lambda: self._aclose_impl(timeout_s=deadline))
+
+
 __all__ = [
     "AsyncExecutionClosedError",
+    "AsyncExecutionPool",
     "AsyncExecutionState",
     "AsyncExecutionTimeoutError",
     "AsyncOperationGate",
