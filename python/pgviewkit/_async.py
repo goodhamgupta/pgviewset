@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from enum import StrEnum
 from math import inf
 from threading import Lock
@@ -548,7 +548,14 @@ class AsyncExecutionPool:
     fails before it can return a prepared facade.
     """
 
-    __slots__ = ("_mutation_runner", "_observation_runner")
+    __slots__ = (
+        "_active_leases",
+        "_idle_event",
+        "_mutation_runner",
+        "_observation_runner",
+        "_state",
+        "_state_lock",
+    )
 
     def __init__(
         self,
@@ -558,22 +565,24 @@ class AsyncExecutionPool:
     ) -> None:
         self._mutation_runner = BoundedSyncRunner(max_mutation_concurrency)
         self._observation_runner = BoundedSyncRunner(max_observation_concurrency)
+        self._state = AsyncExecutionState.OPEN
+        self._state_lock = Lock()
+        self._active_leases = 0
+        self._idle_event: anyio.Event | None = None
 
     @property
     def state(self) -> AsyncExecutionState:
-        states = {
-            self._mutation_runner.state,
-            self._observation_runner.state,
-        }
-        if states == {AsyncExecutionState.OPEN}:
-            return AsyncExecutionState.OPEN
-        if states == {AsyncExecutionState.CLOSED}:
-            return AsyncExecutionState.CLOSED
-        return AsyncExecutionState.DRAINING
+        with self._state_lock:
+            return self._state
 
     @property
     def active_workers(self) -> int:
         return self._mutation_runner.active_workers + self._observation_runner.active_workers
+
+    @property
+    def active_leases(self) -> int:
+        with self._state_lock:
+            return self._active_leases
 
     @property
     def max_mutation_concurrency(self) -> int:
@@ -584,9 +593,45 @@ class AsyncExecutionPool:
         return self._observation_runner.max_concurrency
 
     def ensure_open(self) -> None:
-        state = self.state
-        if state is not AsyncExecutionState.OPEN:
-            raise AsyncExecutionClosedError(state)
+        with self._state_lock:
+            if self._state is not AsyncExecutionState.OPEN:
+                raise AsyncExecutionClosedError(self._state)
+
+    def _acquire_lease(self) -> None:
+        with self._state_lock:
+            if self._state is not AsyncExecutionState.OPEN:
+                raise AsyncExecutionClosedError(self._state)
+            if self._active_leases == 0:
+                self._idle_event = anyio.Event()
+            self._active_leases += 1
+
+    def _release_lease(self) -> None:
+        idle_event: anyio.Event | None = None
+        with self._state_lock:
+            if self._active_leases < 1:  # pragma: no cover - internal invariant
+                raise RuntimeError("async execution pool lease accounting underflow")
+            self._active_leases -= 1
+            if self._active_leases == 0:
+                idle_event = self._idle_event
+        if idle_event is not None:
+            idle_event.set()
+
+    @contextmanager
+    def borrow(self) -> Iterator[None]:
+        """Hold the pool open for one plan or prepared-facade lifetime."""
+
+        self._acquire_lease()
+        try:
+            yield
+        finally:
+            self._release_lease()
+
+    def _begin_draining(self) -> tuple[int, anyio.Event | None]:
+        with self._state_lock:
+            if self._state is AsyncExecutionState.CLOSED:
+                return 0, None
+            self._state = AsyncExecutionState.DRAINING
+            return self._active_leases, self._idle_event
 
     async def __aenter__(self) -> AsyncExecutionPool:
         self.ensure_open()
@@ -608,6 +653,21 @@ class AsyncExecutionPool:
         if self.state is AsyncExecutionState.CLOSED:
             return
         started_at = anyio.current_time()
+        active_leases, idle_event = self._begin_draining()
+        if active_leases:
+            if idle_event is None:  # pragma: no cover - guarded by lease accounting
+                raise RuntimeError("execution pool has active leases without an idle event")
+            remaining = timeout_s - (anyio.current_time() - started_at)
+            scope = anyio.move_on_after(max(0, remaining))
+            with scope:
+                await idle_event.wait()
+            if scope.cancel_called:
+                raise AsyncExecutionTimeoutError(
+                    operation="execution pool close",
+                    timeout_s=timeout_s,
+                    active_workers=self.active_workers,
+                    active_operations=self.active_leases,
+                ) from None
         failures: list[BaseException] = []
 
         async def close_runner(runner: BoundedSyncRunner) -> None:
@@ -652,6 +712,10 @@ class AsyncExecutionPool:
         }
         if final_states != {AsyncExecutionState.CLOSED}:  # pragma: no cover - invariant
             raise RuntimeError("execution pool close lost its runner lifecycle invariant")
+        with self._state_lock:
+            if self._active_leases:  # pragma: no cover - lease wait invariant
+                raise RuntimeError("execution pool closed with active leases")
+            self._state = AsyncExecutionState.CLOSED
 
     async def aclose(self, *, timeout_s: float = 30.0) -> None:
         """Drain both budgets under one finite, cancellation-safe deadline."""

@@ -102,3 +102,28 @@ async def test_execution_pool_close_reports_and_retains_blackholed_capacity() ->
         await asyncio.sleep(0.001)
     await pool.aclose(timeout_s=1)
     assert pool.state is AsyncExecutionState.CLOSED
+
+
+async def test_execution_pool_close_waits_for_borrowers_before_draining_runners() -> None:
+    pool = AsyncExecutionPool(
+        max_mutation_concurrency=1,
+        max_observation_concurrency=1,
+    )
+    lease = pool.borrow()
+    lease.__enter__()
+    assert pool.active_leases == 1
+
+    close = asyncio.create_task(pool.aclose(timeout_s=1))
+    for _ in range(100):
+        if pool.state is AsyncExecutionState.DRAINING:
+            break
+        await asyncio.sleep(0)
+    assert pool.state is AsyncExecutionState.DRAINING
+    assert close.done() is False
+    with pytest.raises(AsyncExecutionClosedError), pool.borrow():
+        pass
+
+    lease.__exit__(None, None, None)
+    await close
+    assert pool.active_leases == 0
+    assert pool.state is AsyncExecutionState.CLOSED
