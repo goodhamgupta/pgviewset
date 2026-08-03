@@ -15,11 +15,18 @@ from pgviewkit.backend import BackendPipelineIdentity
 from pgviewkit.capabilities import RuntimeIdentity
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import (
+    CONTROL_SCHEMA_VERSION,
+    ControllerDriftError,
     ControllerOwnershipError,
+    DeploymentAdmission,
+    DeploymentCheckpoint,
     DeploymentController,
     DeploymentGenerationConflictError,
     DeploymentLedgerError,
     DeploymentManifest,
+    DeploymentOperationKind,
+    DeploymentPhase,
+    DeploymentTransition,
     PostgresAdvisoryLock,
     PostgresDeploymentLedger,
     StaleDeploymentGenerationError,
@@ -30,6 +37,8 @@ from pgviewkit.inspection import (
 )
 from pgviewkit.models import (
     CompiledProgram,
+    DeletionResult,
+    DeploymentResult,
     MaterializedView,
     PipelineSpec,
     PipelineState,
@@ -39,6 +48,7 @@ from pgviewkit.postgres import (
     PostgresCDCConfig,
     generate_postgres_setup,
     generate_postgres_state_store_setup,
+    generate_postgres_truncate_guard,
     postgres_cdc_pipeline_id,
     postgres_cdc_state_is_reset,
     quote_postgres_identifier,
@@ -56,8 +66,109 @@ pytestmark = pytest.mark.integration
 _BACKEND_PIPELINE_ID = "01983f1e-7b2a-7c4d-8e9f-0123456789ab"
 
 
+def _record_success(
+    admission: DeploymentAdmission,
+    pipeline_name: str,
+    generation: int,
+    identity: BackendPipelineIdentity,
+) -> None:
+    admission.record_backend_identity(identity)
+    admission.record_terminal_result(
+        DeploymentResult(
+            pipeline_name=pipeline_name,
+            operation_id=admission.operation_id,
+            deployment_identity="d" * 64,
+            backend_pipeline_id=identity.pipeline_id,
+            backend_pipeline_version=identity.pipeline_version,
+            replaced=admission.current_generation is not None,
+            generation=generation,
+            status=PipelineStatus(
+                pipeline_name=pipeline_name,
+                state=PipelineState.STOPPED,
+            ),
+        )
+    )
+
+
+def _deletion_result(operation_id: str, pipeline_name: str) -> DeletionResult:
+    return DeletionResult(
+        pipeline_name=pipeline_name,
+        operation_id=operation_id,
+        existed=True,
+        storage_cleared=True,
+    )
+
+
 def _connector_uri(engine: sa.Engine) -> str:
     return engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+
+def _begin_apply(
+    ledger: PostgresDeploymentLedger,
+    pipeline_name: str,
+    generation: int,
+    manifest_hash: str,
+    *,
+    postgres_pipeline_ids: tuple[int, ...] = (),
+    source_generation: int | None = None,
+    source_manifest_hash: str | None = None,
+    source_postgres_pipeline_ids: tuple[int, ...] = (),
+    resume: DeploymentTransition | None = None,
+) -> DeploymentTransition:
+    return ledger.begin_transition(
+        pipeline_name,
+        DeploymentPhase.APPLYING,
+        generation,
+        manifest_hash,
+        source_generation=source_generation,
+        source_manifest_hash=source_manifest_hash,
+        source_postgres_pipeline_ids=source_postgres_pipeline_ids,
+        target_postgres_pipeline_ids=postgres_pipeline_ids,
+        operation_kind=DeploymentOperationKind.APPLY,
+        resume_operation_id=None if resume is None else resume.operation_id,
+        expected_owner_epoch=None if resume is None else resume.owner_epoch,
+        expected_state_epoch=None if resume is None else resume.state_epoch,
+    )
+
+
+def _begin_decommission(
+    ledger: PostgresDeploymentLedger,
+    pipeline_name: str,
+    generation: int,
+    manifest_hash: str,
+    *,
+    postgres_pipeline_ids: tuple[int, ...] = (),
+) -> DeploymentTransition:
+    transition = ledger.begin_transition(
+        pipeline_name,
+        DeploymentPhase.DECOMMISSIONING,
+        generation,
+        manifest_hash,
+        source_generation=generation,
+        source_manifest_hash=manifest_hash,
+        source_postgres_pipeline_ids=postgres_pipeline_ids,
+        operation_kind=DeploymentOperationKind.DECOMMISSION,
+    )
+    assert transition.operation_id is not None
+    assert transition.owner_epoch is not None
+    assert transition.state_epoch is not None
+    transition = ledger.advance_transition(
+        pipeline_name,
+        transition.operation_id,
+        DeploymentCheckpoint.RESET_VERIFIED,
+        expected_owner_epoch=transition.owner_epoch,
+        expected_state_epoch=transition.state_epoch,
+    )
+    assert transition.operation_id is not None
+    assert transition.owner_epoch is not None
+    assert transition.state_epoch is not None
+    return ledger.advance_transition(
+        pipeline_name,
+        transition.operation_id,
+        DeploymentCheckpoint.BACKEND_VERIFIED,
+        expected_owner_epoch=transition.owner_epoch,
+        expected_state_epoch=transition.state_epoch,
+    )
 
 
 @pytest.fixture
@@ -144,8 +255,28 @@ def test_live_reflection_setup_preflight_and_crud(
                         "(SELECT oid FROM pg_catalog.pg_database "
                         " WHERE datname = current_database()) AS database_oid, "
                         "pg_catalog.to_regclass(:source_table)::oid AS table_oid, "
+                        "(SELECT relfilenode FROM pg_catalog.pg_class "
+                        " WHERE oid = pg_catalog.to_regclass(:source_table)) "
+                        "AS table_relfilenode, "
+                        "(SELECT reltablespace FROM pg_catalog.pg_class "
+                        " WHERE oid = pg_catalog.to_regclass(:source_table)) "
+                        "AS table_reltablespace, "
+                        "(SELECT relpersistence FROM pg_catalog.pg_class "
+                        " WHERE oid = pg_catalog.to_regclass(:source_table)) "
+                        "AS table_relpersistence, "
                         "(SELECT oid FROM pg_catalog.pg_publication "
-                        " WHERE pubname = :publication) AS publication_oid"
+                        " WHERE pubname = :publication) AS publication_oid, "
+                        "(SELECT membership.oid "
+                        " FROM pg_catalog.pg_publication_rel AS membership "
+                        " JOIN pg_catalog.pg_publication AS publication "
+                        " ON publication.oid = membership.prpubid "
+                        " WHERE publication.pubname = :publication "
+                        " AND membership.prrelid = "
+                        " pg_catalog.to_regclass(:source_table)) "
+                        "AS publication_membership_oid, "
+                        "(SELECT pubtruncate FROM pg_catalog.pg_publication "
+                        " WHERE pubname = :publication) "
+                        "AS publication_publishes_truncate"
                     ),
                     {
                         "source_table": f"{isolated_schema}.orders",
@@ -155,10 +286,21 @@ def test_live_reflection_setup_preflight_and_crud(
                 .mappings()
                 .one()
             )
-        assert report.observed_identity is not None
-        assert report.observed_identity.as_dict() == {
-            key: int(value) for key, value in expected_identity.items()
-        }
+            assert report.observed_identity is not None
+            observed_identity = report.observed_identity.as_dict()
+            membership_fingerprint = observed_identity.pop("publication_membership_fingerprint")
+            guard_fingerprint = observed_identity.pop("truncate_guard_fingerprint")
+            guard_trigger_oid = observed_identity.pop("truncate_guard_trigger_oid")
+            guard_function_oid = observed_identity.pop("truncate_guard_function_oid")
+            assert observed_identity == dict(expected_identity)
+            assert membership_fingerprint == (
+                report.observed_identity.publication_membership_fingerprint
+            )
+            assert len(membership_fingerprint) == 64
+            assert isinstance(guard_trigger_oid, int) and guard_trigger_oid > 0
+            assert isinstance(guard_function_oid, int) and guard_function_oid > 0
+            assert guard_fingerprint == report.observed_identity.truncate_guard_fingerprint
+            assert len(guard_fingerprint) == 64
 
         with postgres_engine.begin() as connection:
             connection.execute(
@@ -227,6 +369,7 @@ def test_live_preflight_fails_closed_without_control_identity_execute_privileges
             connection.exec_driver_sql(
                 f"CREATE PUBLICATION {publication_identifier} FOR TABLE {source_table}"
             )
+            connection.exec_driver_sql(generate_postgres_truncate_guard(config))
             connection.exec_driver_sql(
                 f"GRANT USAGE ON SCHEMA {quote_postgres_identifier(isolated_schema)} "
                 f"TO {role_identifier}"
@@ -639,8 +782,277 @@ def test_live_truncate_guard_rejects_a_disabled_same_name_trigger(
         connection.exec_driver_sql(guard)
 
     with postgres_engine.begin() as connection:
-        connection.exec_driver_sql(f"ALTER TABLE {source_table} ENABLE TRIGGER {trigger}")
+        connection.exec_driver_sql(f"ALTER TABLE {source_table} ENABLE ALWAYS TRIGGER {trigger}")
         connection.exec_driver_sql(guard)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "body",
+        "security",
+        "language",
+        "config",
+        "disabled_trigger",
+        "renamed_trigger",
+        "wrong_trigger_function",
+        "extra_trigger_dependency",
+        "same_name_overload",
+    ],
+)
+def test_live_preflight_attests_the_exact_truncate_guard_contract(
+    postgres_engine: sa.Engine,
+    isolated_schema: str,
+    mutation: str,
+) -> None:
+    quoted_schema = quote_postgres_identifier(isolated_schema)
+    source_table = f"{quoted_schema}.guard_attested_source"
+    publication = f"pgviewkit_guard_pub_{uuid.uuid4().hex[:12]}"
+    publication_identifier = quote_postgres_identifier(publication)
+    with postgres_engine.begin() as connection:
+        connection.exec_driver_sql(f"CREATE TABLE {source_table} (id BIGINT PRIMARY KEY)")
+
+    config = PostgresCDCConfig(
+        uri=_connector_uri(postgres_engine),
+        publication=publication,
+        source_table=source_table,
+    )
+    plan = generate_postgres_setup(config, include_truncate_guard=True)
+    digest = hashlib.sha256(f"{isolated_schema}\0guard_attested_source".encode()).hexdigest()[:12]
+    function = f'{quoted_schema}."pgviewkit_forbid_truncate_{digest}"'
+    trigger = quote_postgres_identifier(f"pgviewkit_no_truncate_{digest}")
+    replacement_body = """BEGIN
+    RAISE EXCEPTION 'changed truncate policy';
+END"""
+
+    try:
+        with postgres_engine.begin() as connection:
+            for statement in plan.statements:
+                connection.exec_driver_sql(statement)
+        baseline = validate_logical_replication(
+            postgres_engine,
+            config,
+            raise_on_error=True,
+        )
+        assert baseline.observed_identity is not None
+
+        with postgres_engine.begin() as connection:
+            if mutation == "body":
+                connection.exec_driver_sql(
+                    f"""CREATE OR REPLACE FUNCTION {function}()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $changed${replacement_body}$changed$"""
+                )
+            elif mutation == "security":
+                connection.exec_driver_sql(f"ALTER FUNCTION {function}() SECURITY DEFINER")
+            elif mutation == "language":
+                connection.exec_driver_sql(
+                    f"""CREATE OR REPLACE FUNCTION {function}()
+RETURNS trigger
+LANGUAGE internal
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS 'suppress_redundant_updates_trigger'"""
+                )
+            elif mutation == "config":
+                connection.exec_driver_sql(f"ALTER FUNCTION {function}() SET search_path TO public")
+            elif mutation == "disabled_trigger":
+                connection.exec_driver_sql(f"ALTER TABLE {source_table} DISABLE TRIGGER {trigger}")
+            elif mutation == "renamed_trigger":
+                connection.exec_driver_sql(
+                    f"ALTER TRIGGER {trigger} ON {source_table} RENAME TO renamed_guard"
+                )
+            elif mutation == "wrong_trigger_function":
+                wrong_function = f"{quoted_schema}.wrong_guard_function"
+                connection.exec_driver_sql(
+                    f"""CREATE FUNCTION {wrong_function}()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $wrong${replacement_body}$wrong$"""
+                )
+                connection.exec_driver_sql(f"DROP TRIGGER {trigger} ON {source_table}")
+                connection.exec_driver_sql(
+                    f"CREATE TRIGGER {trigger} BEFORE TRUNCATE ON {source_table} "
+                    f"FOR EACH STATEMENT EXECUTE FUNCTION {wrong_function}()"
+                )
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {source_table} ENABLE ALWAYS TRIGGER {trigger}"
+                )
+            elif mutation == "extra_trigger_dependency":
+                second_table = f"{quoted_schema}.second_guarded_source"
+                connection.exec_driver_sql(f"CREATE TABLE {second_table} (id BIGINT PRIMARY KEY)")
+                connection.exec_driver_sql(
+                    f"CREATE TRIGGER extra_guard BEFORE TRUNCATE ON {second_table} "
+                    f"FOR EACH STATEMENT EXECUTE FUNCTION {function}()"
+                )
+            else:
+                connection.exec_driver_sql(
+                    f"CREATE FUNCTION {function}(value integer) RETURNS integer "
+                    "LANGUAGE sql IMMUTABLE RETURN value"
+                )
+
+        changed = validate_logical_replication(postgres_engine, config)
+
+        assert {check.code for check in changed.errors} == {"truncate_guard_exact"}
+        if changed.observed_identity is not None:
+            assert (
+                changed.observed_identity.truncate_guard_fingerprint
+                != baseline.observed_identity.truncate_guard_fingerprint
+            )
+    finally:
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP PUBLICATION IF EXISTS {publication_identifier}")
+
+
+def test_live_exact_guard_replacement_is_valid_but_changes_bound_identity(
+    postgres_engine: sa.Engine,
+    isolated_schema: str,
+) -> None:
+    quoted_schema = quote_postgres_identifier(isolated_schema)
+    source_table = f"{quoted_schema}.guard_replacement_source"
+    publication = f"pgviewkit_guard_replace_{uuid.uuid4().hex[:12]}"
+    publication_identifier = quote_postgres_identifier(publication)
+    with postgres_engine.begin() as connection:
+        connection.exec_driver_sql(f"CREATE TABLE {source_table} (id BIGINT PRIMARY KEY)")
+    config = PostgresCDCConfig(
+        uri=_connector_uri(postgres_engine),
+        publication=publication,
+        source_table=source_table,
+    )
+    plan = generate_postgres_setup(config, include_truncate_guard=True)
+    guard = plan.statements[-1]
+    digest = hashlib.sha256(f"{isolated_schema}\0guard_replacement_source".encode()).hexdigest()[
+        :12
+    ]
+    function = f'{quoted_schema}."pgviewkit_forbid_truncate_{digest}"'
+    trigger = quote_postgres_identifier(f"pgviewkit_no_truncate_{digest}")
+
+    try:
+        with postgres_engine.begin() as connection:
+            for statement in plan.statements:
+                connection.exec_driver_sql(statement)
+        baseline = validate_logical_replication(
+            postgres_engine,
+            config,
+            raise_on_error=True,
+        )
+        assert baseline.observed_identity is not None
+
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP TRIGGER {trigger} ON {source_table}")
+            connection.exec_driver_sql(f"DROP FUNCTION {function}()")
+            connection.exec_driver_sql(guard)
+
+        replacement = validate_logical_replication(
+            postgres_engine,
+            config,
+            raise_on_error=True,
+        )
+        assert replacement.observed_identity is not None
+        assert replacement.observed_identity.truncate_guard_trigger_oid != (
+            baseline.observed_identity.truncate_guard_trigger_oid
+        )
+        assert replacement.observed_identity.truncate_guard_function_oid != (
+            baseline.observed_identity.truncate_guard_function_oid
+        )
+        assert replacement.observed_identity.truncate_guard_fingerprint != (
+            baseline.observed_identity.truncate_guard_fingerprint
+        )
+    finally:
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP PUBLICATION IF EXISTS {publication_identifier}")
+
+
+def test_live_guard_owner_mismatch_is_fingerprinted_and_setup_fails_closed(
+    postgres_engine: sa.Engine,
+    isolated_schema: str,
+) -> None:
+    quoted_schema = quote_postgres_identifier(isolated_schema)
+    source_table = f"{quoted_schema}.guard_owner_source"
+    publication = f"pgviewkit_guard_owner_pub_{uuid.uuid4().hex[:12]}"
+    publication_identifier = quote_postgres_identifier(publication)
+    foreign_owner = f"pgviewkit_guard_owner_{uuid.uuid4().hex[:12]}"
+    foreign_owner_identifier = quote_postgres_identifier(foreign_owner)
+    source_owner_identifier = quote_postgres_identifier(str(postgres_engine.url.username))
+    with postgres_engine.begin() as connection:
+        connection.exec_driver_sql(f"CREATE TABLE {source_table} (id BIGINT PRIMARY KEY)")
+    config = PostgresCDCConfig(
+        uri=_connector_uri(postgres_engine),
+        publication=publication,
+        source_table=source_table,
+    )
+    plan = generate_postgres_setup(config, include_truncate_guard=True)
+    guard = plan.statements[-1]
+    digest = hashlib.sha256(f"{isolated_schema}\0guard_owner_source".encode()).hexdigest()[:12]
+    function = f'{quoted_schema}."pgviewkit_forbid_truncate_{digest}"'
+    role_created = False
+    owner_changed = False
+
+    try:
+        with postgres_engine.begin() as connection:
+            for statement in plan.statements:
+                connection.exec_driver_sql(statement)
+        baseline = validate_logical_replication(
+            postgres_engine,
+            config,
+            raise_on_error=True,
+        )
+        assert baseline.observed_identity is not None
+
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"CREATE ROLE {foreign_owner_identifier}")
+            connection.exec_driver_sql(
+                f"ALTER FUNCTION {function}() OWNER TO {foreign_owner_identifier}"
+            )
+        role_created = True
+        owner_changed = True
+
+        changed = validate_logical_replication(postgres_engine, config)
+        assert changed.observed_identity is not None
+        assert {check.code for check in changed.errors} == {"truncate_guard_exact"}
+        assert changed.observed_identity.truncate_guard_fingerprint != (
+            baseline.observed_identity.truncate_guard_fingerprint
+        )
+
+        with (
+            pytest.raises(sa.exc.DBAPIError, match="owner does not match source table owner"),
+            postgres_engine.begin() as connection,
+        ):
+            connection.exec_driver_sql(guard)
+
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"ALTER FUNCTION {function}() OWNER TO {source_owner_identifier}"
+            )
+            connection.exec_driver_sql(f"DROP ROLE {foreign_owner_identifier}")
+        owner_changed = False
+        role_created = False
+
+        restored = validate_logical_replication(
+            postgres_engine,
+            config,
+            raise_on_error=True,
+        )
+        assert restored.observed_identity is not None
+        assert restored.observed_identity.truncate_guard_fingerprint == (
+            baseline.observed_identity.truncate_guard_fingerprint
+        )
+    finally:
+        if owner_changed:
+            with postgres_engine.begin() as connection:
+                connection.exec_driver_sql(
+                    f"ALTER FUNCTION {function}() OWNER TO {source_owner_identifier}"
+                )
+        if role_created:
+            with postgres_engine.begin() as connection:
+                connection.exec_driver_sql(f"DROP ROLE IF EXISTS {foreign_owner_identifier}")
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP PUBLICATION IF EXISTS {publication_identifier}")
 
 
 def test_live_controller_advisory_lock_excludes_a_second_owner(
@@ -803,12 +1215,23 @@ def test_prepared_reads_share_lock_session_with_ledger_on_pool_size_two(
         with engine.begin() as connection:
             for statement in durable_ledger.setup_statements:
                 connection.exec_driver_sql(statement)
+        _begin_apply(
+            durable_ledger,
+            pipeline_name,
+            manifest.generation,
+            manifest.manifest_hash,
+        )
         with durable_ledger.admit(
             pipeline_name,
             manifest.generation,
             manifest.manifest_hash,
         ) as admission:
-            admission.record_backend_identity(BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1))
+            _record_success(
+                admission,
+                pipeline_name,
+                manifest.generation,
+                BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+            )
         controller = DeploymentController(
             ReadBackend(),  # type: ignore[arg-type]
             PostgresAdvisoryLock(engine),
@@ -838,6 +1261,143 @@ def test_prepared_reads_share_lock_session_with_ledger_on_pool_size_two(
         engine.dispose()
 
 
+def test_live_same_session_native_ledger_lifecycle_on_pool_size_one(
+    postgres_database_url: str,
+) -> None:
+    engine = sa.create_engine(
+        postgres_database_url,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.5,
+        pool_pre_ping=True,
+    )
+    schema = f"pgviewkit_one_connection_{uuid.uuid4().hex[:12]}"
+    pipeline_name = f"one_connection_{uuid.uuid4().hex[:12]}"
+    manifest_hash = "a" * 64
+    postgres_pipeline_id = (1 << 64) - 7
+    ledger = PostgresDeploymentLedger(engine, schema=schema)
+    lock = PostgresAdvisoryLock(engine)
+    try:
+        with engine.begin() as connection:
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+
+        with lock.acquire_connection(pipeline_name) as connection:
+            transition = ledger.begin_transition_on_connection(
+                connection,
+                pipeline_name,
+                DeploymentPhase.APPLYING,
+                1,
+                manifest_hash,
+                target_postgres_pipeline_ids=(postgres_pipeline_id,),
+                operation_kind=DeploymentOperationKind.APPLY,
+            )
+            assert transition.operation_id is not None
+            with ledger.admit_on_connection(
+                connection,
+                pipeline_name,
+                1,
+                manifest_hash,
+                postgres_pipeline_ids=(postgres_pipeline_id,),
+            ) as admission:
+                _record_success(
+                    admission,
+                    pipeline_name,
+                    1,
+                    BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+                )
+
+        # A second pass exercises the exact idempotent path on the same single
+        # checkout used by the advisory lock.
+        with lock.acquire_connection(pipeline_name) as connection:
+            serving = ledger.begin_transition_on_connection(
+                connection,
+                pipeline_name,
+                DeploymentPhase.APPLYING,
+                1,
+                manifest_hash,
+                target_postgres_pipeline_ids=(postgres_pipeline_id,),
+                operation_kind=DeploymentOperationKind.APPLY,
+            )
+            assert serving.phase is DeploymentPhase.SERVING
+            with ledger.admit_on_connection(
+                connection,
+                pipeline_name,
+                1,
+                manifest_hash,
+                postgres_pipeline_ids=(postgres_pipeline_id,),
+            ) as admission:
+                assert admission.apply_required is False
+                assert admission.current_backend_identity == BackendPipelineIdentity(
+                    _BACKEND_PIPELINE_ID,
+                    1,
+                )
+
+        with lock.acquire_connection(pipeline_name) as connection:
+            decommission = ledger.begin_transition_on_connection(
+                connection,
+                pipeline_name,
+                DeploymentPhase.DECOMMISSIONING,
+                1,
+                manifest_hash,
+                source_generation=1,
+                source_manifest_hash=manifest_hash,
+                source_postgres_pipeline_ids=(postgres_pipeline_id,),
+                operation_kind=DeploymentOperationKind.DECOMMISSION,
+            )
+            assert decommission.operation_id is not None
+            assert decommission.owner_epoch is not None
+            assert decommission.state_epoch is not None
+            decommission = ledger.advance_transition_on_connection(
+                connection,
+                pipeline_name,
+                decommission.operation_id,
+                DeploymentCheckpoint.RESET_VERIFIED,
+                expected_owner_epoch=decommission.owner_epoch,
+                expected_state_epoch=decommission.state_epoch,
+            )
+            assert decommission.owner_epoch is not None
+            assert decommission.state_epoch is not None
+            decommission = ledger.advance_transition_on_connection(
+                connection,
+                pipeline_name,
+                decommission.operation_id,
+                DeploymentCheckpoint.BACKEND_VERIFIED,
+                expected_owner_epoch=decommission.owner_epoch,
+                expected_state_epoch=decommission.state_epoch,
+            )
+            assert decommission.owner_epoch is not None
+            assert decommission.state_epoch is not None
+            with ledger.release_on_connection(
+                connection,
+                pipeline_name,
+                1,
+                manifest_hash,
+                postgres_pipeline_ids=(postgres_pipeline_id,),
+                operation_id=decommission.operation_id,
+                expected_owner_epoch=decommission.owner_epoch,
+                expected_state_epoch=decommission.state_epoch,
+                result=_deletion_result(decommission.operation_id, pipeline_name),
+            ):
+                pass
+            assert (
+                ledger.is_decommissioned_on_connection(
+                    connection,
+                    pipeline_name,
+                    1,
+                    manifest_hash,
+                    postgres_pipeline_ids=(postgres_pipeline_id,),
+                )
+                is True
+            )
+    finally:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"DROP SCHEMA IF EXISTS {quote_postgres_identifier(schema)} CASCADE"
+            )
+        engine.dispose()
+
+
 def test_live_deployment_ledger_compare_and_set_commits_only_success(
     postgres_engine: sa.Engine,
 ) -> None:
@@ -849,9 +1409,16 @@ def test_live_deployment_ledger_compare_and_set_commits_only_success(
     try:
         first_hash = "a" * 64
         second_hash = "b" * 64
+        _begin_apply(ledger, "orders", 1, first_hash)
         with ledger.admit("orders", 1, first_hash) as first:
             assert first.apply_required is True
-            first.record_backend_identity(BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1))
+            _record_success(
+                first,
+                "orders",
+                1,
+                BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+            )
+        _begin_apply(ledger, "orders", 1, first_hash)
         with ledger.admit("orders", 1, first_hash) as retry:
             assert retry.apply_required is False
             assert retry.current_backend_identity == BackendPipelineIdentity(
@@ -859,23 +1426,29 @@ def test_live_deployment_ledger_compare_and_set_commits_only_success(
                 1,
             )
 
+        interrupted = _begin_apply(ledger, "orders", 2, second_hash)
         with pytest.raises(RuntimeError), ledger.admit("orders", 2, second_hash):
-            raise RuntimeError("simulated backend failure")
-        # The failed generation was rolled back, so it can be admitted again.
+            raise RuntimeError("simulated backend failure before external mutation")
+        with pytest.raises(ControllerDriftError, match="explicit takeover"):
+            _begin_apply(ledger, "orders", 2, second_hash)
+        _begin_apply(ledger, "orders", 2, second_hash, resume=interrupted)
         with ledger.admit("orders", 2, second_hash) as second:
             assert second.apply_required is True
-            second.record_backend_identity(BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 2))
+            _record_success(
+                second,
+                "orders",
+                2,
+                BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 2),
+            )
 
         with (
             pytest.raises(StaleDeploymentGenerationError),
-            ledger.admit("orders", 1, first_hash),
         ):
-            pytest.fail("stale generation unexpectedly admitted")
+            _begin_apply(ledger, "orders", 1, first_hash)
         with (
             pytest.raises(DeploymentGenerationConflictError),
-            ledger.admit("orders", 2, "c" * 64),
         ):
-            pytest.fail("conflicting generation unexpectedly admitted")
+            _begin_apply(ledger, "orders", 2, "c" * 64)
 
         with postgres_engine.connect() as connection:
             row = connection.execute(
@@ -893,6 +1466,288 @@ def test_live_deployment_ledger_compare_and_set_commits_only_success(
             )
 
 
+def test_live_terminal_receipts_are_typed_immutable_and_fence_uuid_reuse(
+    postgres_engine: sa.Engine,
+) -> None:
+    schema = f"pgviewkit_receipts_{uuid.uuid4().hex[:12]}"
+    ledger = PostgresDeploymentLedger(postgres_engine, schema=schema)
+    qualified_schema = quote_postgres_identifier(schema)
+    manifest_hash = "a" * 64
+    operation_id = str(uuid.uuid4())
+    idempotent_operation_id = str(uuid.uuid4())
+    decommission_operation_id = str(uuid.uuid4())
+    try:
+        with postgres_engine.begin() as connection:
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+
+        transition = ledger.begin_transition(
+            "orders",
+            DeploymentPhase.APPLYING,
+            1,
+            manifest_hash,
+            operation_kind=DeploymentOperationKind.APPLY,
+            operation_id=operation_id,
+        )
+        assert transition.operation_id == operation_id
+        with ledger.admit("orders", 1, manifest_hash) as admission:
+            _record_success(
+                admission,
+                "orders",
+                1,
+                BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+            )
+
+        receipt = ledger.inspect_completion(operation_id)
+        assert receipt is not None
+        assert receipt.operation_id == operation_id
+        assert receipt.operation_kind is DeploymentOperationKind.APPLY
+        assert receipt.pipeline_name == "orders"
+        assert receipt.source_generation is None
+        assert receipt.source_backend_identity is None
+        assert receipt.target_generation == 1
+        assert receipt.target_manifest_hash == manifest_hash
+        assert receipt.target_backend_identity == BackendPipelineIdentity(
+            _BACKEND_PIPELINE_ID,
+            1,
+        )
+        assert receipt.terminal_phase is DeploymentPhase.SERVING
+        assert receipt.deployment_result is not None
+        assert receipt.deployment_result.operation_id == operation_id
+        assert receipt.deletion_result is None
+
+        with (
+            pytest.raises(sa.exc.DBAPIError, match="immutable"),
+            postgres_engine.begin() as connection,
+        ):
+            connection.execute(
+                sa.text(
+                    f"UPDATE {ledger.qualified_receipts_table} "
+                    "SET pipeline_name = 'tampered' WHERE operation_id = :operation_id"
+                ),
+                {"operation_id": operation_id},
+            )
+        with (
+            pytest.raises(sa.exc.DBAPIError, match="immutable"),
+            postgres_engine.begin() as connection,
+        ):
+            connection.execute(
+                sa.text(
+                    f"DELETE FROM {ledger.qualified_receipts_table} "
+                    "WHERE operation_id = :operation_id"
+                ),
+                {"operation_id": operation_id},
+            )
+        with pytest.raises(DeploymentGenerationConflictError, match="completion receipt"):
+            ledger.begin_transition(
+                "orders",
+                DeploymentPhase.APPLYING,
+                1,
+                manifest_hash,
+                operation_kind=DeploymentOperationKind.APPLY,
+                operation_id=operation_id,
+            )
+
+        idempotent_transition = ledger.begin_transition(
+            "orders",
+            DeploymentPhase.APPLYING,
+            1,
+            manifest_hash,
+            operation_kind=DeploymentOperationKind.APPLY,
+            operation_id=idempotent_operation_id,
+        )
+        assert idempotent_transition.phase is DeploymentPhase.SERVING
+        idempotent_result = DeploymentResult(
+            pipeline_name="orders",
+            operation_id=idempotent_operation_id,
+            deployment_identity="d" * 64,
+            backend_pipeline_id=_BACKEND_PIPELINE_ID,
+            backend_pipeline_version=1,
+            replaced=False,
+            applied=False,
+            generation=1,
+            status=PipelineStatus(
+                pipeline_name="orders",
+                state=PipelineState.STOPPED,
+            ),
+        )
+        with ledger.admit("orders", 1, manifest_hash) as admission:
+            assert admission.apply_required is False
+            admission.record_idempotent_terminal_result(
+                idempotent_transition,
+                idempotent_result,
+            )
+        idempotent_receipt = ledger.inspect_completion(idempotent_operation_id)
+        assert idempotent_receipt is not None
+        assert idempotent_receipt.deployment_result == idempotent_result
+        assert idempotent_receipt.terminal_state_epoch == idempotent_transition.state_epoch
+        with postgres_engine.connect() as connection:
+            operation_count = connection.execute(
+                sa.text(f"SELECT count(*) FROM {ledger.qualified_operations_table}")
+            ).scalar_one()
+        assert operation_count == 0
+        with pytest.raises(DeploymentGenerationConflictError, match="completion receipt"):
+            ledger.begin_transition(
+                "orders",
+                DeploymentPhase.APPLYING,
+                1,
+                manifest_hash,
+                operation_kind=DeploymentOperationKind.APPLY,
+                operation_id=idempotent_operation_id,
+            )
+
+        decommission = ledger.begin_transition(
+            "orders",
+            DeploymentPhase.DECOMMISSIONING,
+            1,
+            manifest_hash,
+            source_generation=1,
+            source_manifest_hash=manifest_hash,
+            operation_kind=DeploymentOperationKind.DECOMMISSION,
+            operation_id=decommission_operation_id,
+        )
+        assert decommission.owner_epoch is not None
+        assert decommission.state_epoch is not None
+        decommission = ledger.advance_transition(
+            "orders",
+            decommission_operation_id,
+            DeploymentCheckpoint.RESET_VERIFIED,
+            expected_owner_epoch=decommission.owner_epoch,
+            expected_state_epoch=decommission.state_epoch,
+        )
+        assert decommission.owner_epoch is not None
+        assert decommission.state_epoch is not None
+        decommission = ledger.advance_transition(
+            "orders",
+            decommission_operation_id,
+            DeploymentCheckpoint.BACKEND_VERIFIED,
+            expected_owner_epoch=decommission.owner_epoch,
+            expected_state_epoch=decommission.state_epoch,
+        )
+        assert decommission.owner_epoch is not None
+        assert decommission.state_epoch is not None
+        with ledger.release(
+            "orders",
+            1,
+            manifest_hash,
+            operation_id=decommission_operation_id,
+            expected_owner_epoch=decommission.owner_epoch,
+            expected_state_epoch=decommission.state_epoch,
+            result=_deletion_result(decommission_operation_id, "orders"),
+        ):
+            pass
+
+        deletion_receipt = ledger.inspect_completion(decommission_operation_id)
+        assert deletion_receipt is not None
+        assert deletion_receipt.operation_kind is DeploymentOperationKind.DECOMMISSION
+        assert deletion_receipt.source_generation == 1
+        assert deletion_receipt.source_backend_identity == BackendPipelineIdentity(
+            _BACKEND_PIPELINE_ID,
+            1,
+        )
+        assert deletion_receipt.target_backend_identity is None
+        assert deletion_receipt.terminal_phase is DeploymentPhase.DECOMMISSIONED
+        assert deletion_receipt.deployment_result is None
+        assert deletion_receipt.deletion_result == _deletion_result(
+            decommission_operation_id,
+            "orders",
+        )
+    finally:
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {qualified_schema} CASCADE")
+
+
+def test_live_control_schema_migrates_v2_rows_and_creates_v3_receipts(
+    postgres_engine: sa.Engine,
+) -> None:
+    schema = f"pgviewkit_v2_receipts_{uuid.uuid4().hex[:12]}"
+    ledger = PostgresDeploymentLedger(postgres_engine, schema=schema)
+    qualified_schema = quote_postgres_identifier(schema)
+    manifest_hash = "a" * 64
+    try:
+        with postgres_engine.begin() as connection:
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+        _begin_apply(ledger, "orders", 1, manifest_hash)
+        with ledger.admit("orders", 1, manifest_hash) as admission:
+            _record_success(
+                admission,
+                "orders",
+                1,
+                BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+            )
+
+        # Recreate the schema-version facets of an exact v2 installation and
+        # remove the v3-only receipt relation.  The migration must upgrade the
+        # existing durable head without inventing a receipt for historical work.
+        with postgres_engine.begin() as connection:
+            for relation, v3_constraint, v2_constraint in (
+                (
+                    ledger.qualified_table,
+                    "pgviewkit_v3_head_schema_version",
+                    f"{ledger.table}_schema_version_check",
+                ),
+                (
+                    ledger.qualified_ownership_table,
+                    "pgviewkit_v3_ownership_schema_version",
+                    f"{ledger.ownership_table}_schema_version_check",
+                ),
+                (
+                    ledger.qualified_operations_table,
+                    "pgviewkit_v3_operations_schema_version",
+                    f"{ledger.operations_table}_schema_version_check",
+                ),
+            ):
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {relation} DROP CONSTRAINT {v3_constraint}"
+                )
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {relation} ALTER COLUMN schema_version SET DEFAULT 2"
+                )
+                connection.exec_driver_sql(f"UPDATE {relation} SET schema_version = 2")
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {relation} ADD CONSTRAINT {v2_constraint} "
+                    "CHECK (schema_version = 2)"
+                )
+            connection.execute(
+                sa.text(
+                    f"UPDATE {ledger.qualified_metadata_table} SET "
+                    "schema_version = 2, schema_checksum = :checksum "
+                    "WHERE singleton = TRUE"
+                ),
+                {"checksum": "0" * 64},
+            )
+            connection.exec_driver_sql(f"DROP TABLE {ledger.qualified_receipts_table}")
+
+        with postgres_engine.begin() as connection:
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+
+        with postgres_engine.connect() as connection:
+            metadata = connection.execute(
+                sa.text(
+                    f"SELECT schema_version, schema_checksum, migration_in_progress "
+                    f"FROM {ledger.qualified_metadata_table} WHERE singleton = TRUE"
+                )
+            ).one()
+            head_version = connection.execute(
+                sa.text(
+                    f"SELECT schema_version FROM {ledger.qualified_table} "
+                    "WHERE pipeline_name = 'orders'"
+                )
+            ).scalar_one()
+            receipt_count = connection.execute(
+                sa.text(f"SELECT count(*) FROM {ledger.qualified_receipts_table}")
+            ).scalar_one()
+            ledger._require_schema_version(connection)
+        assert metadata == (CONTROL_SCHEMA_VERSION, ledger.schema_checksum, False)
+        assert head_version == CONTROL_SCHEMA_VERSION
+        assert receipt_count == 0
+    finally:
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {qualified_schema} CASCADE")
+
+
 def test_live_deployment_ledger_migrates_uuid_and_rejects_legacy_null_identity(
     postgres_engine: sa.Engine,
 ) -> None:
@@ -905,8 +1760,9 @@ def test_live_deployment_ledger_migrates_uuid_and_rejects_legacy_null_identity(
             connection.exec_driver_sql(
                 f"CREATE TABLE {ledger.qualified_table} ("
                 "pipeline_name TEXT PRIMARY KEY, "
-                "generation BIGINT NOT NULL, "
-                "manifest_hash CHAR(64) NOT NULL, "
+                "generation BIGINT NOT NULL CHECK (generation > 0), "
+                "manifest_hash CHAR(64) NOT NULL "
+                "CHECK (manifest_hash ~ '^[0-9a-f]{64}$'), "
                 "applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"
             )
             connection.execute(
@@ -917,29 +1773,285 @@ def test_live_deployment_ledger_migrates_uuid_and_rejects_legacy_null_identity(
                 ),
                 {"manifest_hash": "a" * 64},
             )
-            for statement in ledger.setup_statements:
-                connection.exec_driver_sql(statement)
 
         with (
             pytest.raises(
-                DeploymentLedgerError,
+                sa.exc.DBAPIError,
                 match="legacy deployment ledger row has no trusted backend id/version",
             ),
-            ledger.admit("orders", 2, "b" * 64),
+            postgres_engine.begin() as connection,
         ):
-            pytest.fail("legacy ledger row was silently adopted from mutable backend state")
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+
+        # The failed migration is atomic. Supplying identity values from the
+        # authenticated v1 ledger shape then permits the exact migration.
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {ledger.qualified_table} "
+                "ADD COLUMN backend_pipeline_id TEXT, "
+                "ADD COLUMN backend_pipeline_version BIGINT "
+                "CHECK (backend_pipeline_version > 0)"
+            )
+            connection.execute(
+                sa.text(
+                    f"UPDATE {ledger.qualified_table} SET "
+                    "backend_pipeline_id = :backend_pipeline_id, "
+                    "backend_pipeline_version = 1"
+                ),
+                {"backend_pipeline_id": _BACKEND_PIPELINE_ID},
+            )
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
 
         with postgres_engine.connect() as connection:
-            identity_type = connection.execute(
+            identity_column = connection.execute(
                 sa.text(
-                    "SELECT data_type FROM information_schema.columns "
+                    "SELECT data_type, is_nullable FROM information_schema.columns "
                     "WHERE table_schema = :schema "
                     "AND table_name = 'deployment_ledger' "
                     "AND column_name = 'backend_pipeline_id'"
                 ),
                 {"schema": schema},
+            ).one()
+            revision_count = connection.execute(
+                sa.text(
+                    f"SELECT count(*) FROM {ledger.qualified_revisions_table} "
+                    "WHERE pipeline_name = 'orders'"
+                )
             ).scalar_one()
-        assert identity_type == "uuid"
+        assert identity_column == ("uuid", "NO")
+        assert revision_count == 1
+    finally:
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {qualified_schema} CASCADE")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "head",
+        "ownership",
+        "operations",
+        "metadata",
+        "revisions",
+        "receipts",
+        "ownership_index",
+        "immutable_function",
+        "disabled_trigger",
+        "wrong_trigger_events",
+        "wrong_trigger_function",
+    ],
+)
+def test_live_control_schema_runtime_and_setup_reject_physical_catalog_drift(
+    postgres_engine: sa.Engine,
+    mutation: str,
+) -> None:
+    schema = f"pgviewkit_catalog_{uuid.uuid4().hex[:12]}"
+    ledger = PostgresDeploymentLedger(postgres_engine, schema=schema)
+    qualified_schema = quote_postgres_identifier(schema)
+    immutable_function = (
+        f"{qualified_schema}.{quote_postgres_identifier(ledger.table + '_revisions_immutable')}"
+    )
+    immutable_trigger = quote_postgres_identifier(ledger.table + "_revisions_immutable_trigger")
+    try:
+        with postgres_engine.begin() as connection:
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+
+        with postgres_engine.begin() as connection:
+            if mutation in {
+                "head",
+                "ownership",
+                "operations",
+                "metadata",
+                "revisions",
+                "receipts",
+            }:
+                relation = {
+                    "head": ledger.qualified_table,
+                    "ownership": ledger.qualified_ownership_table,
+                    "operations": ledger.qualified_operations_table,
+                    "metadata": ledger.qualified_metadata_table,
+                    "revisions": ledger.qualified_revisions_table,
+                    "receipts": ledger.qualified_receipts_table,
+                }[mutation]
+                connection.exec_driver_sql(f"ALTER TABLE {relation} ADD COLUMN intruder TEXT")
+            elif mutation == "ownership_index":
+                index = (
+                    f"{qualified_schema}."
+                    f"{quote_postgres_identifier(ledger.ownership_table + '_pipeline_name_idx')}"
+                )
+                connection.exec_driver_sql(f"DROP INDEX {index}")
+                index_name = quote_postgres_identifier(
+                    ledger.ownership_table + "_pipeline_name_idx"
+                )
+                connection.exec_driver_sql(
+                    f"CREATE INDEX {index_name} "
+                    f"ON {ledger.qualified_ownership_table} (manifest_hash)"
+                )
+            elif mutation == "immutable_function":
+                connection.exec_driver_sql(
+                    f"CREATE OR REPLACE FUNCTION {immutable_function}() RETURNS trigger "
+                    "LANGUAGE plpgsql AS $wrong$ BEGIN RETURN NEW; END $wrong$"
+                )
+            elif mutation == "disabled_trigger":
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {ledger.qualified_revisions_table} "
+                    f"DISABLE TRIGGER {immutable_trigger}"
+                )
+            else:
+                connection.exec_driver_sql(
+                    f"DROP TRIGGER {immutable_trigger} ON {ledger.qualified_revisions_table}"
+                )
+                target_function = immutable_function
+                if mutation == "wrong_trigger_function":
+                    target_function = (
+                        f"{qualified_schema}."
+                        f"{quote_postgres_identifier(ledger.table + '_wrong_revision_trigger')}"
+                    )
+                    connection.exec_driver_sql(
+                        f"CREATE FUNCTION {target_function}() RETURNS trigger "
+                        "LANGUAGE plpgsql AS $wrong$ BEGIN RETURN NEW; END $wrong$"
+                    )
+                events = "UPDATE" if mutation == "wrong_trigger_events" else "UPDATE OR DELETE"
+                connection.exec_driver_sql(
+                    f"CREATE TRIGGER {immutable_trigger} BEFORE {events} "
+                    f"ON {ledger.qualified_revisions_table} FOR EACH ROW "
+                    f"EXECUTE FUNCTION {target_function}()"
+                )
+
+        with (
+            postgres_engine.connect() as connection,
+            pytest.raises(
+                DeploymentLedgerError,
+                match="physical catalog",
+            ),
+        ):
+            ledger._require_schema_version(connection)
+
+        with pytest.raises(sa.exc.DBAPIError), postgres_engine.begin() as connection:
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+    finally:
+        with postgres_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {qualified_schema} CASCADE")
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "orphan_ownership",
+        "mismatched_ownership",
+        "orphan_revision",
+        "conflicting_revision",
+        "head_revision_mismatch",
+    ],
+)
+def test_live_control_schema_refuses_to_stamp_incoherent_migration_data(
+    postgres_engine: sa.Engine,
+    corruption: str,
+) -> None:
+    schema = f"pgviewkit_data_attest_{uuid.uuid4().hex[:12]}"
+    ledger = PostgresDeploymentLedger(postgres_engine, schema=schema)
+    qualified_schema = quote_postgres_identifier(schema)
+    manifest_hash = "a" * 64
+    other_backend_id = "01983f1e-7b2a-7c4d-8e9f-0123456789ac"
+    try:
+        with postgres_engine.begin() as connection:
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+            if corruption != "orphan_revision":
+                connection.execute(
+                    sa.text(
+                        f"INSERT INTO {ledger.qualified_table} "
+                        "(pipeline_name, schema_version, generation, manifest_hash, "
+                        "backend_pipeline_id, backend_pipeline_version) "
+                        f"VALUES ('orders', {CONTROL_SCHEMA_VERSION}, 1, "
+                        ":manifest_hash, :backend_id, 1)"
+                    ),
+                    {"manifest_hash": manifest_hash, "backend_id": _BACKEND_PIPELINE_ID},
+                )
+                connection.execute(
+                    sa.text(
+                        f"INSERT INTO {ledger.qualified_revisions_table} "
+                        "(pipeline_name, generation, manifest_hash, postgres_pipeline_ids, "
+                        "backend_pipeline_id, backend_pipeline_version) "
+                        "VALUES ('orders', 1, :manifest_hash, ARRAY[7]::NUMERIC(20, 0)[], "
+                        ":backend_id, 1)"
+                    ),
+                    {"manifest_hash": manifest_hash, "backend_id": _BACKEND_PIPELINE_ID},
+                )
+                connection.execute(
+                    sa.text(
+                        f"INSERT INTO {ledger.qualified_ownership_table} "
+                        "(pipeline_id, schema_version, pipeline_name, generation, manifest_hash) "
+                        f"VALUES (7, {CONTROL_SCHEMA_VERSION}, 'orders', 1, "
+                        ":manifest_hash)"
+                    ),
+                    {"manifest_hash": manifest_hash},
+                )
+
+            if corruption == "orphan_ownership":
+                connection.execute(
+                    sa.text(
+                        f"INSERT INTO {ledger.qualified_ownership_table} "
+                        "(pipeline_id, schema_version, pipeline_name, generation, manifest_hash) "
+                        f"VALUES (8, {CONTROL_SCHEMA_VERSION}, 'missing', 1, "
+                        ":manifest_hash)"
+                    ),
+                    {"manifest_hash": manifest_hash},
+                )
+            elif corruption == "mismatched_ownership":
+                connection.exec_driver_sql(
+                    f"UPDATE {ledger.qualified_ownership_table} SET generation = 2 "
+                    "WHERE pipeline_id = 7"
+                )
+            elif corruption == "orphan_revision":
+                connection.execute(
+                    sa.text(
+                        f"INSERT INTO {ledger.qualified_revisions_table} "
+                        "(pipeline_name, generation, manifest_hash, backend_pipeline_id, "
+                        "backend_pipeline_version) "
+                        "VALUES ('missing', 1, :manifest_hash, :backend_id, 1)"
+                    ),
+                    {"manifest_hash": manifest_hash, "backend_id": _BACKEND_PIPELINE_ID},
+                )
+            elif corruption == "conflicting_revision":
+                connection.execute(
+                    sa.text(
+                        f"INSERT INTO {ledger.qualified_revisions_table} "
+                        "(pipeline_name, generation, manifest_hash, postgres_pipeline_ids, "
+                        "backend_pipeline_id, backend_pipeline_version) "
+                        "VALUES ('orders', 1, :manifest_hash, ARRAY[7]::NUMERIC(20, 0)[], "
+                        ":backend_id, 1)"
+                    ),
+                    {"manifest_hash": "b" * 64, "backend_id": other_backend_id},
+                )
+            else:
+                connection.execute(
+                    sa.text(
+                        f"UPDATE {ledger.qualified_table} SET manifest_hash = :manifest_hash "
+                        "WHERE pipeline_name = 'orders'"
+                    ),
+                    {"manifest_hash": "b" * 64},
+                )
+
+        with (
+            pytest.raises(sa.exc.DBAPIError, match="pgviewkit"),
+            postgres_engine.begin() as connection,
+        ):
+            for statement in ledger.setup_statements:
+                connection.exec_driver_sql(statement)
+
+        with postgres_engine.connect() as connection:
+            metadata = connection.execute(
+                sa.text(
+                    "SELECT schema_version, migration_in_progress "
+                    f"FROM {ledger.qualified_metadata_table} WHERE singleton = TRUE"
+                )
+            ).one()
+        assert metadata == (CONTROL_SCHEMA_VERSION, False)
     finally:
         with postgres_engine.begin() as connection:
             connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {qualified_schema} CASCADE")
@@ -969,6 +2081,13 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
         ):
             pytest.fail("duplicate physical CDC identities were admitted")
 
+        _begin_apply(
+            ledger,
+            "orders",
+            1,
+            first_hash,
+            postgres_pipeline_ids=(first_id,),
+        )
         with ledger.admit(
             "orders",
             1,
@@ -976,7 +2095,12 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
             postgres_pipeline_ids=(first_id,),
         ) as first:
             assert first.current_postgres_pipeline_ids == ()
-            first.record_backend_identity(BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1))
+            _record_success(
+                first,
+                "orders",
+                1,
+                BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1),
+            )
 
         assert ledger.verify(
             "orders",
@@ -984,17 +2108,25 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
             first_hash,
             postgres_pipeline_ids=(first_id,),
         ) == BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 1)
-        with (
-            pytest.raises(ControllerOwnershipError, match="another pipeline"),
-            ledger.admit(
+        with pytest.raises(ControllerOwnershipError, match="another pipeline"):
+            _begin_apply(
+                ledger,
                 "foreign",
                 1,
                 second_hash,
                 postgres_pipeline_ids=(first_id,),
-            ),
-        ):
-            pytest.fail("a foreign pipeline took an existing physical CDC identity")
+            )
 
+        _begin_apply(
+            ledger,
+            "orders",
+            2,
+            second_hash,
+            postgres_pipeline_ids=(second_id,),
+            source_generation=1,
+            source_manifest_hash=first_hash,
+            source_postgres_pipeline_ids=(first_id,),
+        )
         with ledger.admit(
             "orders",
             2,
@@ -1006,7 +2138,12 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
                 _BACKEND_PIPELINE_ID,
                 1,
             )
-            transition.record_backend_identity(BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 2))
+            _record_success(
+                transition,
+                "orders",
+                2,
+                BackendPipelineIdentity(_BACKEND_PIPELINE_ID, 2),
+            )
 
         observed = PostgresDeploymentLedgerReader(
             postgres_engine,
@@ -1038,6 +2175,21 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
         assert owners == ((second_id, "orders"),)
         assert foreign_count == 0
 
+        decommission = _begin_decommission(
+            ledger,
+            "orders",
+            2,
+            second_hash,
+            postgres_pipeline_ids=(second_id,),
+        )
+        assert decommission.operation_id is not None
+        assert decommission.owner_epoch is not None
+        assert decommission.state_epoch is not None
+        release_authority = {
+            "operation_id": decommission.operation_id,
+            "expected_owner_epoch": decommission.owner_epoch,
+            "expected_state_epoch": decommission.state_epoch,
+        }
         with (
             pytest.raises(RuntimeError),
             ledger.release(
@@ -1045,21 +2197,25 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
                 2,
                 second_hash,
                 postgres_pipeline_ids=(second_id,),
+                result=_deletion_result(decommission.operation_id, "orders"),
+                **release_authority,
             ),
         ):
             raise RuntimeError("simulated backend cleanup failure")
-        ledger.verify(
-            "orders",
-            2,
-            second_hash,
-            postgres_pipeline_ids=(second_id,),
-        )
+        with pytest.raises(ControllerDriftError, match="exact manifest"):
+            ledger.verify(
+                "orders",
+                2,
+                second_hash,
+                postgres_pipeline_ids=(second_id,),
+            )
         assert (
             ledger.is_decommissioned(
                 "orders",
                 2,
                 second_hash,
                 postgres_pipeline_ids=(second_id,),
+                allow_in_progress=True,
             )
             is False
         )
@@ -1068,6 +2224,8 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
             2,
             second_hash,
             postgres_pipeline_ids=(second_id,),
+            result=_deletion_result(decommission.operation_id, "orders"),
+            **release_authority,
         ):
             pass
         with postgres_engine.connect() as connection:
@@ -1100,16 +2258,14 @@ def test_live_deployment_ledger_rejects_duplicate_and_foreign_cdc_ownership(
         ).read("orders")
         assert decommissioned.state is LedgerObservationState.DECOMMISSIONED
         assert decommissioned.postgres_ownership == ()
-        with (
-            pytest.raises(StaleDeploymentGenerationError, match="decommissioned"),
-            ledger.admit(
+        with pytest.raises(StaleDeploymentGenerationError, match="decommissioned"):
+            _begin_apply(
+                ledger,
                 "orders",
                 3,
                 "c" * 64,
                 postgres_pipeline_ids=(second_id,),
-            ),
-        ):
-            pytest.fail("a permanently decommissioned pipeline name was reused")
+            )
     finally:
         with postgres_engine.begin() as connection:
             connection.exec_driver_sql(

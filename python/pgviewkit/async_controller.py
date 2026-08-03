@@ -13,11 +13,18 @@ import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 import anyio
 
-from ._async import BoundedSyncRunner
+from ._async import (
+    AsyncExecutionTimeoutError,
+    BoundedSyncRunner,
+    _positive_finite_timeout,
+    complete_async_call,
+    run_async_call_with_deadline,
+)
 from .backend import Backend, BackendPipelineIdentity
 from .capabilities import (
     NativePostgresCdcCapability,
@@ -30,13 +37,22 @@ from .controller import (
     ControllerCompatibilityError,
     ControllerDriftError,
     DeploymentAdmission,
+    DeploymentCheckpoint,
+    DeploymentCompletionReceipt,
     DeploymentController,
+    DeploymentGenerationConflictError,
+    DeploymentLedgerError,
     DeploymentManifest,
+    DeploymentOperationKind,
+    DeploymentPhase,
+    DeploymentTransition,
     PostgresPreflightEvidence,
     PostgresResnapshotToken,
+    StaleDeploymentGenerationError,
     _manifest_postgres_pipeline_ids,
     _native_postgres_bindings,
     _raise_detached_controller_error,
+    _validated_operation_id,
     _ValidatedResnapshotToken,
 )
 from .errors import (
@@ -114,6 +130,123 @@ class AsyncControllerLock(Protocol):
 class AsyncDeploymentLedger(Protocol):
     """Native-async durable compare-and-set fence for deployment generations."""
 
+    async def inspect_transition(
+        self,
+        pipeline_name: str,
+    ) -> DeploymentTransition | None:
+        """Return current recovery authority without claiming or advancing it."""
+
+        ...
+
+    async def inspect_transition_on_connection(
+        self,
+        connection: Any,
+        pipeline_name: str,
+    ) -> DeploymentTransition | None:
+        """Inspect recovery authority on the shared-lock connection."""
+
+        ...
+
+    async def inspect_completion(
+        self,
+        operation_id: str,
+    ) -> DeploymentCompletionReceipt | None:
+        """Return an immutable terminal outcome."""
+
+        ...
+
+    async def inspect_completion_on_connection(
+        self,
+        connection: Any,
+        operation_id: str,
+    ) -> DeploymentCompletionReceipt | None:
+        """Read an immutable terminal outcome on the lock session."""
+
+        ...
+
+    async def begin_transition(
+        self,
+        pipeline_name: str,
+        phase: DeploymentPhase,
+        target_generation: int,
+        target_manifest_hash: str,
+        *,
+        source_generation: int | None = None,
+        source_manifest_hash: str | None = None,
+        source_postgres_pipeline_ids: tuple[int, ...] = (),
+        target_postgres_pipeline_ids: tuple[int, ...] = (),
+        operation_kind: DeploymentOperationKind | None = None,
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
+    ) -> DeploymentTransition:
+        """Durably record or resume an exact transition."""
+
+        ...
+
+    async def advance_transition(
+        self,
+        pipeline_name: str,
+        operation_id: str,
+        checkpoint: DeploymentCheckpoint,
+        *,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+        target_backend_identity: BackendPipelineIdentity | None = None,
+    ) -> DeploymentTransition:
+        """Persist one monotonic transition checkpoint."""
+
+        ...
+
+    async def poison_transition(
+        self,
+        pipeline_name: str,
+        operation_id: str,
+        *,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+    ) -> DeploymentTransition:
+        """Fail closed an operation that cannot be reconciled."""
+
+        ...
+
+    async def begin_transition_on_connection(
+        self,
+        connection: Any,
+        pipeline_name: str,
+        phase: DeploymentPhase,
+        target_generation: int,
+        target_manifest_hash: str,
+        **options: Any,
+    ) -> DeploymentTransition:
+        """Record a transition on the exact session holding the lock."""
+
+        ...
+
+    async def advance_transition_on_connection(
+        self,
+        connection: Any,
+        pipeline_name: str,
+        operation_id: str,
+        checkpoint: DeploymentCheckpoint,
+        **options: Any,
+    ) -> DeploymentTransition:
+        """Checkpoint a transition on the exact session holding the lock."""
+
+        ...
+
+    async def poison_transition_on_connection(
+        self,
+        connection: Any,
+        pipeline_name: str,
+        operation_id: str,
+        **options: Any,
+    ) -> DeploymentTransition:
+        """Poison a transition on the exact session holding the lock."""
+
+        ...
+
     def admit(
         self,
         pipeline_name: str,
@@ -145,6 +278,7 @@ class AsyncDeploymentLedger(Protocol):
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...] = (),
+        allow_in_progress: bool = False,
     ) -> bool:
         """Return whether an exact admission is an ownership-free tombstone."""
 
@@ -157,6 +291,10 @@ class AsyncDeploymentLedger(Protocol):
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...] = (),
+        operation_id: str,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+        result: DeletionResult,
     ) -> AbstractAsyncContextManager[None]:
         """Hold an exact admission and tombstone it only after normal exit."""
 
@@ -196,6 +334,7 @@ class AsyncDeploymentLedger(Protocol):
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...] = (),
+        allow_in_progress: bool = False,
     ) -> bool:
         """Read a tombstone on the exact session that holds the controller lock."""
 
@@ -209,6 +348,10 @@ class AsyncDeploymentLedger(Protocol):
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...] = (),
+        operation_id: str,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+        result: DeletionResult,
     ) -> AbstractAsyncContextManager[None]:
         """Tombstone on the exact session that holds the controller lock."""
 
@@ -300,6 +443,9 @@ def _async_connectable_topology(
 @asynccontextmanager
 async def _shield_after_acquire(
     manager: AbstractAsyncContextManager[T],
+    *,
+    timeout_s: float,
+    operation: str,
 ) -> AsyncIterator[T]:
     """Keep acquisition cancellable, then shield body and resource cleanup.
 
@@ -308,10 +454,31 @@ async def _shield_after_acquire(
     returned to its caller.
     """
 
-    value = await manager.__aenter__()
+    deadline = _positive_finite_timeout(timeout_s, label="timeout_s")
+    if not isinstance(operation, str) or not operation.strip():
+        raise ValueError("operation must be a non-empty string")
+    scope = anyio.move_on_after(deadline)
+    acquired = False
+    value: T | None = None
+    with scope:
+        value = await manager.__aenter__()
+        acquired = True
+    if scope.cancel_called:
+        # A context manager can (incorrectly but legally) suppress acquisition
+        # cancellation and return an owned resource after the deadline. Never
+        # discard that late result: release it completion-safely first.
+        if acquired:
+            await complete_async_call(lambda: manager.__aexit__(None, None, None))
+        raise AsyncExecutionTimeoutError(
+            operation=operation.strip(),
+            timeout_s=deadline,
+            active_workers=0,
+        ) from None
+    if not acquired:  # pragma: no cover - defensive AnyIO invariant
+        raise RuntimeError("async context acquisition exited without a result or deadline")
     with anyio.CancelScope(shield=True):
         try:
-            yield value
+            yield cast(T, value)
         except BaseException as exc:
             suppressed = await manager.__aexit__(
                 type(exc),
@@ -323,6 +490,25 @@ async def _shield_after_acquire(
         else:
             await manager.__aexit__(None, None, None)
     await anyio.lowlevel.checkpoint()
+
+
+@asynccontextmanager
+async def _cleanup_after_acquire(
+    manager: AbstractAsyncContextManager[T],
+) -> AsyncIterator[T]:
+    """Keep a read body cancellable while completing resource cleanup."""
+
+    value = await manager.__aenter__()
+    try:
+        yield value
+    except BaseException as exc:
+        suppressed = await complete_async_call(
+            partial(manager.__aexit__, type(exc), exc, exc.__traceback__)
+        )
+        if not suppressed:
+            raise
+    else:
+        await complete_async_call(lambda: manager.__aexit__(None, None, None))
 
 
 async def _run_dispatched(
@@ -399,8 +585,10 @@ class AsyncDeploymentController:
         postgres_preflight_connection_resolver: (
             Callable[[PostgresCDCConfig], Awaitable[Any]] | None
         ) = None,
-        runner: BoundedSyncRunner | None = None,
-        max_backend_concurrency: int = 4,
+        runner: BoundedSyncRunner,
+        observation_runner: BoundedSyncRunner,
+        backend_observation_timeout_s: float = 30.0,
+        database_timeout_s: float = 30.0,
     ) -> None:
         try:
             inspect.signature(source_schema_inspector).bind(object(), object())
@@ -428,7 +616,15 @@ class AsyncDeploymentController:
                 method_name,
                 protocol_name="AsyncDeploymentLedger",
             )
-        for method_name in ("verify", "is_decommissioned"):
+        for method_name in (
+            "verify",
+            "is_decommissioned",
+            "inspect_transition",
+            "inspect_completion",
+            "begin_transition",
+            "advance_transition",
+            "poison_transition",
+        ):
             _require_native_async_method(
                 ledger,
                 method_name,
@@ -452,6 +648,11 @@ class AsyncDeploymentController:
             for method_name in (
                 "verify_on_connection",
                 "is_decommissioned_on_connection",
+                "inspect_transition_on_connection",
+                "inspect_completion_on_connection",
+                "begin_transition_on_connection",
+                "advance_transition_on_connection",
+                "poison_transition_on_connection",
             ):
                 _require_native_async_method(
                     ledger,
@@ -477,7 +678,22 @@ class AsyncDeploymentController:
         self._ledger = ledger
         self._source_schema_inspector = source_schema_inspector
         self._postgres_preflight_connection_resolver = postgres_preflight_connection_resolver
-        self._runner = runner or BoundedSyncRunner(max_backend_concurrency)
+        if not isinstance(runner, BoundedSyncRunner):
+            raise TypeError("runner must be an application-owned BoundedSyncRunner")
+        if not isinstance(observation_runner, BoundedSyncRunner):
+            raise TypeError("observation_runner must be an application-owned BoundedSyncRunner")
+        self._runner = runner
+        self._observation_runner = observation_runner
+        if self._observation_runner is self._runner:
+            raise ValueError("mutation and observation runners must be distinct")
+        self._backend_observation_timeout_s = _positive_finite_timeout(
+            backend_observation_timeout_s,
+            label="backend_observation_timeout_s",
+        )
+        self._database_timeout_s = _positive_finite_timeout(
+            database_timeout_s,
+            label="database_timeout_s",
+        )
 
         # This delegate is used only for side-effect-free structural, HMAC, and
         # resnapshot-token checks. No lock, ledger, database, or backend method
@@ -506,6 +722,26 @@ class AsyncDeploymentController:
             raise RuntimeError(f"backend does not expose {method_name}()")
         return await self._runner.run(method, *args, **kwargs)
 
+    async def _backend_observation_call(
+        self,
+        method_name: str,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Run one read-only SDK call with independent bounded capacity."""
+
+        method = getattr(self._backend, method_name, None)
+        if not callable(method):
+            raise RuntimeError(f"backend does not expose {method_name}()")
+        return await self._observation_runner.run_observation(
+            method,
+            *args,
+            timeout_s=self._backend_observation_timeout_s,
+            operation=f"backend {method_name}",
+            **kwargs,
+        )
+
     @asynccontextmanager
     async def _exclusive_lock(
         self,
@@ -524,7 +760,11 @@ class AsyncDeploymentController:
                     "same-connectable async control plane requires a native-async "
                     "connection-bound exclusive lock"
                 )
-            async with _shield_after_acquire(acquire_connection(pipeline_name)) as connection:
+            async with _shield_after_acquire(
+                acquire_connection(pipeline_name),
+                timeout_s=self._database_timeout_s,
+                operation="exclusive PostgreSQL controller lock acquisition",
+            ) as connection:
                 yield connection
             return
         acquire = getattr(self._lock, "acquire", None)
@@ -532,7 +772,11 @@ class AsyncDeploymentController:
             raise ControllerCompatibilityError(
                 "exclusive controller lock must be a native async context factory"
             )
-        async with _shield_after_acquire(acquire(pipeline_name)):
+        async with _shield_after_acquire(
+            acquire(pipeline_name),
+            timeout_s=self._database_timeout_s,
+            operation="exclusive controller lock acquisition",
+        ):
             yield None
 
     def _ledger_admit(
@@ -621,6 +865,99 @@ class AsyncDeploymentController:
             ),
         )
 
+    async def _ledger_begin_transition(
+        self,
+        connection: Any | None,
+        pipeline_name: str,
+        phase: DeploymentPhase,
+        target_generation: int,
+        target_manifest_hash: str,
+        **options: Any,
+    ) -> DeploymentTransition:
+        method_name = "begin_transition" if connection is None else "begin_transition_on_connection"
+        method = getattr(self._ledger, method_name, None)
+        if not callable(method) or not _is_native_async_callable(method):
+            raise ControllerCompatibilityError(
+                "deployment ledger transition admission must be native async"
+            )
+        args = (
+            (pipeline_name, phase, target_generation, target_manifest_hash)
+            if connection is None
+            else (connection, pipeline_name, phase, target_generation, target_manifest_hash)
+        )
+        result = await method(*args, **options)
+        if not isinstance(result, DeploymentTransition):
+            raise ControllerDriftError("deployment ledger returned an invalid transition authority")
+        return result
+
+    async def _ledger_inspect_completion(
+        self,
+        connection: Any | None,
+        operation_id: str,
+    ) -> DeploymentCompletionReceipt | None:
+        method_name = (
+            "inspect_completion" if connection is None else "inspect_completion_on_connection"
+        )
+        method = getattr(self._ledger, method_name, None)
+        if not callable(method) or not _is_native_async_callable(method):
+            raise ControllerCompatibilityError("deployment receipt inspection must be native async")
+        args = (operation_id,) if connection is None else (connection, operation_id)
+        result = await method(*args)
+        if result is not None and not isinstance(result, DeploymentCompletionReceipt):
+            raise DeploymentLedgerError("deployment receipt has an unsupported type")
+        return result
+
+    async def _ledger_advance_transition(
+        self,
+        connection: Any | None,
+        pipeline_name: str,
+        operation_id: str,
+        checkpoint: DeploymentCheckpoint,
+        **options: Any,
+    ) -> DeploymentTransition:
+        method_name = (
+            "advance_transition" if connection is None else "advance_transition_on_connection"
+        )
+        method = getattr(self._ledger, method_name, None)
+        if not callable(method) or not _is_native_async_callable(method):
+            raise ControllerCompatibilityError(
+                "deployment ledger checkpoint update must be native async"
+            )
+        args = (
+            (pipeline_name, operation_id, checkpoint)
+            if connection is None
+            else (connection, pipeline_name, operation_id, checkpoint)
+        )
+        result = await method(*args, **options)
+        if not isinstance(result, DeploymentTransition):
+            raise ControllerDriftError("deployment ledger returned an invalid checkpoint")
+        return result
+
+    async def _ledger_poison_transition(
+        self,
+        connection: Any | None,
+        pipeline_name: str,
+        operation_id: str,
+        **options: Any,
+    ) -> DeploymentTransition:
+        method_name = (
+            "poison_transition" if connection is None else "poison_transition_on_connection"
+        )
+        method = getattr(self._ledger, method_name, None)
+        if not callable(method) or not _is_native_async_callable(method):
+            raise ControllerCompatibilityError(
+                "deployment ledger poison update must be native async"
+            )
+        args = (
+            (pipeline_name, operation_id)
+            if connection is None
+            else (connection, pipeline_name, operation_id)
+        )
+        result = await method(*args, **options)
+        if not isinstance(result, DeploymentTransition):
+            raise ControllerDriftError("deployment ledger returned an invalid poison state")
+        return result
+
     async def _ledger_is_decommissioned(
         self,
         connection: Any | None,
@@ -629,6 +966,7 @@ class AsyncDeploymentController:
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...],
+        allow_in_progress: bool = False,
     ) -> bool:
         if connection is None:
             is_decommissioned = getattr(self._ledger, "is_decommissioned", None)
@@ -643,6 +981,7 @@ class AsyncDeploymentController:
                     generation,
                     manifest_hash,
                     postgres_pipeline_ids=postgres_pipeline_ids,
+                    allow_in_progress=allow_in_progress,
                 ),
             )
         method = getattr(
@@ -663,6 +1002,7 @@ class AsyncDeploymentController:
                 generation,
                 manifest_hash,
                 postgres_pipeline_ids=postgres_pipeline_ids,
+                allow_in_progress=allow_in_progress,
             ),
         )
 
@@ -674,6 +1014,10 @@ class AsyncDeploymentController:
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...],
+        operation_id: str,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+        result: DeletionResult,
     ) -> AbstractAsyncContextManager[None]:
         if connection is None:
             release = getattr(self._ledger, "release", None)
@@ -688,6 +1032,10 @@ class AsyncDeploymentController:
                     generation,
                     manifest_hash,
                     postgres_pipeline_ids=postgres_pipeline_ids,
+                    operation_id=operation_id,
+                    expected_owner_epoch=expected_owner_epoch,
+                    expected_state_epoch=expected_state_epoch,
+                    result=result,
                 ),
             )
         release_on_connection = getattr(
@@ -710,6 +1058,10 @@ class AsyncDeploymentController:
                 generation,
                 manifest_hash,
                 postgres_pipeline_ids=postgres_pipeline_ids,
+                operation_id=operation_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_state_epoch=expected_state_epoch,
+                result=result,
             ),
         )
 
@@ -787,16 +1139,31 @@ class AsyncDeploymentController:
         *,
         control_connection: Any | None,
     ) -> str:
-        try:
+        async def inspect_source() -> str:
             async with self._control_connection_read(control_connection):
                 return await self._source_schema_inspector(
                     manifest,
                     control_connection,
                 )
+
+        try:
+            return await run_async_call_with_deadline(
+                inspect_source,
+                timeout_s=self._database_timeout_s,
+                operation="PostgreSQL source schema inspection",
+            )
+        except AsyncExecutionTimeoutError:
+            raise
         except Exception:
             _raise_detached_controller_error(ControllerCompatibilityError(message))
 
-    async def _validate_live_runtime(self, manifest: DeploymentManifest) -> None:
+    async def _validate_live_runtime(
+        self,
+        manifest: DeploymentManifest,
+        *,
+        observation: bool = False,
+    ) -> None:
+        backend_call = self._backend_observation_call if observation else self._backend_call
         observed_identity: RuntimeIdentity
         if manifest.requires_native_postgres_cdc:
             if not callable(getattr(self._backend, "capabilities", None)):
@@ -808,7 +1175,7 @@ class AsyncDeploymentController:
                     details={"capability": _NATIVE_CDC_PROBE_SCOPE, "state": "unknown"},
                 )
             try:
-                report = await self._backend_call("capabilities")
+                report = await backend_call("capabilities")
             except BackendAuthenticationError:
                 _raise_detached_controller_error(
                     BackendAuthenticationError(
@@ -857,7 +1224,7 @@ class AsyncDeploymentController:
                 raise ControllerCompatibilityError(
                     "backend cannot report the runtime identity required by the manifest"
                 )
-            observed_identity = await self._backend_call("runtime_identity")
+            observed_identity = await backend_call("runtime_identity")
 
         if not runtime_identity_matches(manifest.runtime_identity, observed_identity):
             raise ControllerCompatibilityError(
@@ -870,11 +1237,7 @@ class AsyncDeploymentController:
         self._validate_manifest_structure(manifest)
         self._validate_live_source_requirements(manifest)
 
-        async def dispatched(mark_dispatched: Callable[[], None]) -> None:
-            mark_dispatched()
-            await self._validate_live_runtime(manifest)
-
-        await _run_dispatched(dispatched)
+        await self._validate_live_runtime(manifest, observation=True)
 
     async def _revalidate_postgres_preflight(
         self,
@@ -896,7 +1259,10 @@ class AsyncDeploymentController:
             manifest.postgres_preflight_evidence,
             strict=True,
         ):
-            try:
+
+            async def observe_preflight(
+                binding: Any = binding,
+            ) -> PostgresPreflightEvidence:
                 connectable = self._reuse_control_connection(
                     await resolver(binding.config),
                     control_connection,
@@ -908,13 +1274,23 @@ class AsyncDeploymentController:
                         connectable,
                         binding.config,
                         raise_on_error=True,
+                        timeout_s=self._database_timeout_s,
                     )
-                observed = PostgresPreflightEvidence.from_report(
+                return PostgresPreflightEvidence.from_report(
                     source_name=binding.identity.source_name,
                     connector_name=binding.identity.connector_name,
                     config=binding.config,
                     report=report,
                 )
+
+            try:
+                observed = await run_async_call_with_deadline(
+                    observe_preflight,
+                    timeout_s=self._database_timeout_s,
+                    operation="PostgreSQL preflight resolution and validation",
+                )
+            except AsyncExecutionTimeoutError:
+                raise
             except Exception:
                 _raise_detached_controller_error(
                     ControllerCompatibilityError(
@@ -928,18 +1304,12 @@ class AsyncDeploymentController:
                 )
 
     async def status(self, pipeline_name: str) -> PipelineStatus:
-        """Return backend status through the bounded synchronous runner."""
+        """Return bounded backend status without consuming mutation capacity."""
 
-        async def dispatched(
-            mark_dispatched: Callable[[], None],
-        ) -> PipelineStatus:
-            mark_dispatched()
-            return cast(
-                PipelineStatus,
-                await self._backend_call("status", pipeline_name),
-            )
-
-        return await _run_dispatched(dispatched)
+        return cast(
+            PipelineStatus,
+            await self._backend_observation_call("status", pipeline_name),
+        )
 
     @asynccontextmanager
     async def _admit_applied_manifest(
@@ -1007,36 +1377,55 @@ class AsyncDeploymentController:
                 )
 
     async def status_for_manifest(self, manifest: DeploymentManifest) -> PipelineStatus:
-        """Return status only while ledger and backend match an exact manifest."""
+        """Return authenticated status without locking across SDK I/O."""
 
-        async def dispatched(
-            mark_acquired: Callable[[], None],
-        ) -> PipelineStatus:
-            async with self._admit_read_manifest(
-                manifest,
-                require_usable_backend=False,
-                mark_acquired=mark_acquired,
-            ) as fence:
-                return fence.status
+        self._validate_manifest_structure(manifest)
+        identity = await self._verify_read_ledger(manifest)
+        status = await self._verify_backend_identity(
+            manifest,
+            expected_backend_identity=identity,
+            require_usable=False,
+            observation=True,
+        )
+        if await self._verify_read_ledger(manifest) != identity:
+            raise ControllerDriftError(
+                "deployment ledger changed during backend observation (details redacted)"
+            )
+        return status
 
-        return await _run_dispatched(dispatched)
-
-    @asynccontextmanager
-    async def _admit_read_manifest(
+    async def _verify_read_ledger(
         self,
         manifest: DeploymentManifest,
-        *,
-        require_usable_backend: bool,
-        mark_acquired: Callable[[], None] | None = None,
-    ) -> AsyncIterator[_AsyncManifestBackendFence]:
-        self._validate_manifest_structure(manifest)
+    ) -> BackendPipelineIdentity:
+        """Verify one exact durable identity under a short shared lease."""
+
+        identity = await self._call_read_ledger(
+            "verify",
+            manifest.program.name,
+            manifest.generation,
+            manifest.manifest_hash,
+            postgres_pipeline_ids=_manifest_postgres_pipeline_ids(manifest),
+        )
+        if not isinstance(identity, BackendPipelineIdentity):
+            raise ControllerDriftError("deployment ledger has no trusted backend id/version")
+        return identity
+
+    async def _call_read_ledger(
+        self,
+        method_name: str,
+        pipeline_name: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Run one bounded ledger read under a short native-async shared lease."""
+
         shared_lock = getattr(self._lock, "acquire_shared", None)
-        ledger_verify = getattr(self._ledger, "verify", None)
+        ledger_method = getattr(self._ledger, method_name, None)
         if (
             not callable(shared_lock)
             or not _is_native_async_context_factory(shared_lock)
-            or not callable(ledger_verify)
-            or not _is_native_async_callable(ledger_verify)
+            or not callable(ledger_method)
+            or not _is_native_async_callable(ledger_method)
         ):
             raise ControllerCompatibilityError(
                 "prepared reads require native-async shared controller locks "
@@ -1048,71 +1437,72 @@ class AsyncDeploymentController:
             "acquire_shared_connection",
             None,
         )
-        verify_on_connection = getattr(
+        bound_ledger_method = getattr(
             self._ledger,
-            "verify_on_connection",
+            f"{method_name}_on_connection",
             None,
         )
         lock_connectable = getattr(self._lock, "connectable", None)
         ledger_connectable = getattr(self._ledger, "connectable", None)
-        pipeline_ids = _manifest_postgres_pipeline_ids(manifest)
-        if lock_connectable is not None and lock_connectable is ledger_connectable:
-            if (
-                not callable(shared_connection_lock)
-                or not _is_native_async_context_factory(shared_connection_lock)
-                or not callable(verify_on_connection)
-                or not _is_native_async_callable(verify_on_connection)
-            ):
-                raise ControllerCompatibilityError(
-                    "same-connectable prepared reads require native-async "
-                    "connection-bound locking and ledger verification"
-                )
-            async with _shield_after_acquire(
-                shared_connection_lock(manifest.program.name)
-            ) as connection:
-                if mark_acquired is not None:
-                    mark_acquired()
-                identity = await verify_on_connection(
-                    connection,
-                    manifest.program.name,
-                    manifest.generation,
-                    manifest.manifest_hash,
-                    postgres_pipeline_ids=pipeline_ids,
-                )
-                if not isinstance(identity, BackendPipelineIdentity):
-                    raise ControllerDriftError(
-                        "deployment ledger has no trusted backend id/version"
-                    )
-                yield _AsyncManifestBackendFence(
-                    status=await self._verify_backend_identity(
-                        manifest,
-                        expected_backend_identity=identity,
-                        require_usable=require_usable_backend,
-                    ),
-                    backend_identity=identity,
-                    control_connection=connection,
-                )
-            return
+        same_connectable = lock_connectable is not None and lock_connectable is ledger_connectable
+        if same_connectable and (
+            not callable(shared_connection_lock)
+            or not _is_native_async_context_factory(shared_connection_lock)
+            or not callable(bound_ledger_method)
+            or not _is_native_async_callable(bound_ledger_method)
+        ):
+            raise ControllerCompatibilityError(
+                "same-connectable prepared reads require native-async "
+                "connection-bound locking and ledger verification"
+            )
 
-        async with _shield_after_acquire(shared_lock(manifest.program.name)):
-            if mark_acquired is not None:
-                mark_acquired()
-            identity = await ledger_verify(
-                manifest.program.name,
-                manifest.generation,
-                manifest.manifest_hash,
-                postgres_pipeline_ids=pipeline_ids,
+        async def read_once() -> Any:
+            if same_connectable:
+                assert callable(shared_connection_lock)
+                assert callable(bound_ledger_method)
+                async with _cleanup_after_acquire(
+                    shared_connection_lock(pipeline_name)
+                ) as connection:
+                    return await bound_ledger_method(
+                        connection,
+                        pipeline_name,
+                        *args,
+                        **kwargs,
+                    )
+
+            async with _cleanup_after_acquire(shared_lock(pipeline_name)):
+                return await ledger_method(pipeline_name, *args, **kwargs)
+
+        return await run_async_call_with_deadline(
+            read_once,
+            timeout_s=self._database_timeout_s,
+            operation="PostgreSQL deployment ledger read fence",
+        )
+
+    async def inspect_transition(
+        self,
+        pipeline_name: str,
+    ) -> DeploymentTransition | None:
+        """Return read-only recovery authority for one active durable operation."""
+
+        if (
+            not isinstance(pipeline_name, str)
+            or not pipeline_name.strip()
+            or len(pipeline_name) > 255
+            or any(ord(character) < 32 for character in pipeline_name)
+        ):
+            raise ControllerCompatibilityError(
+                "pipeline_name must be 1..255 characters without control characters"
             )
-            if not isinstance(identity, BackendPipelineIdentity):
-                raise ControllerDriftError("deployment ledger has no trusted backend id/version")
-            yield _AsyncManifestBackendFence(
-                status=await self._verify_backend_identity(
-                    manifest,
-                    expected_backend_identity=identity,
-                    require_usable=require_usable_backend,
-                ),
-                backend_identity=identity,
-            )
+        transition = await self._call_read_ledger(
+            "inspect_transition",
+            pipeline_name,
+        )
+        if transition is None:
+            return None
+        if not isinstance(transition, DeploymentTransition) or not transition.active:
+            raise ControllerDriftError("deployment ledger returned invalid recovery authority")
+        return transition
 
     async def execute_for_manifest(
         self,
@@ -1124,51 +1514,44 @@ class AsyncDeploymentController:
         if inspect.iscoroutinefunction(operation):
             raise TypeError("execute_for_manifest requires a synchronous callback")
 
-        def invoke() -> T:
-            result = operation()
-            if inspect.isawaitable(result):
-                close = getattr(result, "close", None)
-                if callable(close):
-                    close()
-                else:
-                    cancel = getattr(result, "cancel", None)
-                    if callable(cancel):
-                        cancel()
-                raise TypeError("execute_for_manifest callback returned an awaitable")
-            return result
-
-        async def dispatched(mark_acquired: Callable[[], None]) -> T:
-            async with self._admit_read_manifest(
-                manifest,
-                require_usable_backend=True,
-                mark_acquired=mark_acquired,
-            ) as fence:
-                if fence.status.state not in {
-                    PipelineState.RUNNING,
-                    PipelineState.PAUSED,
-                }:
-                    raise InvalidPipelineStateError(
-                        "pipeline must be running or paused to execute a prepared read",
-                        operation="query",
-                        pipeline_name=manifest.program.name,
-                        details={"state": fence.status.state.value},
-                    )
-                result = await self._runner.run(invoke)
-                post_status = await self._verify_backend_identity(
-                    manifest,
-                    expected_backend_identity=fence.backend_identity,
-                    require_usable=True,
-                )
-                if post_status.state not in {
-                    PipelineState.RUNNING,
-                    PipelineState.PAUSED,
-                }:
-                    raise ControllerDriftError(
-                        "backend serving state changed during a prepared read (details redacted)"
-                    )
-                return result
-
-        return await _run_dispatched(dispatched)
+        self._validate_manifest_structure(manifest)
+        identity = await self._verify_read_ledger(manifest)
+        status = await self._verify_backend_identity(
+            manifest,
+            expected_backend_identity=identity,
+            require_usable=True,
+            observation=True,
+        )
+        if status.state not in {PipelineState.RUNNING, PipelineState.PAUSED}:
+            raise InvalidPipelineStateError(
+                "pipeline must be running or paused to execute a prepared read",
+                operation="query",
+                pipeline_name=manifest.program.name,
+                details={"state": status.state.value},
+            )
+        result = await self._observation_runner.run_observation(
+            operation,
+            timeout_s=self._backend_observation_timeout_s,
+            operation="prepared read callback",
+        )
+        post_status = await self._verify_backend_identity(
+            manifest,
+            expected_backend_identity=identity,
+            require_usable=True,
+            observation=True,
+        )
+        if post_status.state not in {
+            PipelineState.RUNNING,
+            PipelineState.PAUSED,
+        }:
+            raise ControllerDriftError(
+                "backend serving state changed during a prepared read (details redacted)"
+            )
+        if await self._verify_read_ledger(manifest) != identity:
+            raise ControllerDriftError(
+                "deployment ledger changed during a prepared read (details redacted)"
+            )
+        return result
 
     async def _postgres_state_groups_for_configs(
         self,
@@ -1195,15 +1578,22 @@ class AsyncDeploymentController:
         try:
             for key in sorted(grouped):
                 group = tuple(grouped[key])
+                connectable = await run_async_call_with_deadline(
+                    partial(resolver, group[0]),
+                    timeout_s=self._database_timeout_s,
+                    operation="PostgreSQL connector-state connection resolution",
+                )
                 resolved.append(
                     (
                         self._reuse_control_connection(
-                            await resolver(group[0]),
+                            connectable,
                             control_connection,
                         ),
                         group,
                     )
                 )
+        except AsyncExecutionTimeoutError:
+            raise
         except Exception:
             _raise_detached_controller_error(
                 ControllerCompatibilityError(
@@ -1231,11 +1621,12 @@ class AsyncDeploymentController:
                     is_reset = await postgres_cdc_state_is_reset_async(
                         connectable,
                         grouped_configs,
+                        timeout_s=self._database_timeout_s,
                     )
                 if not is_reset:
                     raise RuntimeError("connector state remains")
                 pipeline_ids.extend(postgres_cdc_pipeline_id(config) for config in grouped_configs)
-        except ControllerCompatibilityError:
+        except (AsyncExecutionTimeoutError, ControllerCompatibilityError):
             raise
         except Exception:
             _raise_detached_controller_error(
@@ -1262,12 +1653,22 @@ class AsyncDeploymentController:
         *,
         target_manifest: DeploymentManifest,
         destructive_acknowledged: Literal[True],
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> PostgresResnapshotToken:
         """Reset one exact stopped native-CDC transition asynchronously."""
 
         if destructive_acknowledged is not True:
             raise ControllerCompatibilityError(
                 "connector reset requires destructive_acknowledged=True"
+            )
+        if operation_id is not None:
+            operation_id = _validated_operation_id(operation_id)
+        if operation_id is not None and resume_operation_id is not None:
+            raise ControllerCompatibilityError(
+                "resnapshot first-dispatch UUID cannot also be recovery authority"
             )
         if prior_manifest.program.name != target_manifest.program.name:
             raise ControllerCompatibilityError(
@@ -1298,53 +1699,113 @@ class AsyncDeploymentController:
         self._validate_live_source_requirements(target_manifest)
         self._validate_manifest_structure(prior_manifest)
         self._validate_live_source_requirements(prior_manifest)
-        if not callable(getattr(self._ledger, "verify", None)):
+        if not all(
+            callable(method) and _is_native_async_callable(method)
+            for method in (
+                getattr(self._ledger, "begin_transition", None),
+                getattr(self._ledger, "advance_transition", None),
+                getattr(self._ledger, "poison_transition", None),
+            )
+        ):
             raise ControllerCompatibilityError(
-                "connector reset requires read-only ledger verification"
+                "connector reset requires durable transition ledger support"
             )
 
         async def locked_reset(connection: Any | None) -> PostgresResnapshotToken:
+            expected_prior_ids = _manifest_postgres_pipeline_ids(prior_manifest)
+            expected_target_ids = _manifest_postgres_pipeline_ids(target_manifest)
+            if operation_id is not None:
+                receipt = await self._ledger_inspect_completion(connection, operation_id)
+                if receipt is not None:
+                    if (
+                        not receipt.matches_intent(
+                            pipeline_name=prior_manifest.program.name,
+                            operation_kind=DeploymentOperationKind.RESNAPSHOT,
+                            source_generation=prior_manifest.generation,
+                            source_manifest_hash=prior_manifest.manifest_hash,
+                            source_postgres_pipeline_ids=expected_prior_ids,
+                            target_generation=target_manifest.generation,
+                            target_manifest_hash=target_manifest.manifest_hash,
+                            target_postgres_pipeline_ids=expected_target_ids,
+                        )
+                        or receipt.deployment_result is None
+                    ):
+                        raise DeploymentGenerationConflictError(
+                            "resnapshot operation UUID was reused with a conflicting intent"
+                        )
+                    return PostgresResnapshotToken(
+                        operation_id=operation_id,
+                        owner_epoch=receipt.terminal_owner_epoch,
+                        state_epoch=receipt.terminal_state_epoch,
+                        pipeline_name=prior_manifest.program.name,
+                        prior_generation=prior_manifest.generation,
+                        prior_manifest_hash=prior_manifest.manifest_hash,
+                        prior_pipeline_ids=expected_prior_ids,
+                        prior_program_identity=prior_manifest.program_identity,
+                        prior_program=prior_manifest.program,
+                        target_generation=target_manifest.generation,
+                        target_manifest_hash=target_manifest.manifest_hash,
+                        target_pipeline_ids=expected_target_ids,
+                        target_program_identity=target_manifest.program_identity,
+                        _authentication_key=self._security_core._deployment_identity_key,
+                        _authority=_RESNAPSHOT_TOKEN_AUTHORITY,
+                    )
+                method_name = (
+                    "inspect_transition"
+                    if connection is None
+                    else "inspect_transition_on_connection"
+                )
+                inspect_transition = getattr(self._ledger, method_name, None)
+                if not callable(inspect_transition) or not _is_native_async_callable(
+                    inspect_transition
+                ):
+                    raise ControllerCompatibilityError(
+                        "resnapshot retry requires native-async transition inspection"
+                    )
+                args = (
+                    (prior_manifest.program.name,)
+                    if connection is None
+                    else (connection, prior_manifest.program.name)
+                )
+                existing = await inspect_transition(*args)
+                if existing is not None and existing.operation_id == operation_id:
+                    if (
+                        not isinstance(existing, DeploymentTransition)
+                        or existing.operation_kind is not DeploymentOperationKind.RESNAPSHOT
+                        or existing.phase is not DeploymentPhase.APPLYING
+                        or existing.checkpoint is not DeploymentCheckpoint.RESET_VERIFIED
+                        or existing.owner_epoch is None
+                        or existing.state_epoch is None
+                        or existing.source_backend_identity is None
+                        or existing.source_generation != prior_manifest.generation
+                        or existing.source_manifest_hash != prior_manifest.manifest_hash
+                        or existing.source_postgres_pipeline_ids != expected_prior_ids
+                        or existing.target_generation != target_manifest.generation
+                        or existing.target_manifest_hash != target_manifest.manifest_hash
+                        or existing.target_postgres_pipeline_ids != expected_target_ids
+                    ):
+                        raise DeploymentGenerationConflictError(
+                            "resnapshot operation UUID was reused with a conflicting intent"
+                        )
+                    return PostgresResnapshotToken(
+                        operation_id=operation_id,
+                        owner_epoch=existing.owner_epoch,
+                        state_epoch=existing.state_epoch,
+                        pipeline_name=prior_manifest.program.name,
+                        prior_generation=prior_manifest.generation,
+                        prior_manifest_hash=prior_manifest.manifest_hash,
+                        prior_pipeline_ids=expected_prior_ids,
+                        prior_program_identity=prior_manifest.program_identity,
+                        prior_program=prior_manifest.program,
+                        target_generation=target_manifest.generation,
+                        target_manifest_hash=target_manifest.manifest_hash,
+                        target_pipeline_ids=expected_target_ids,
+                        target_program_identity=target_manifest.program_identity,
+                        _authentication_key=self._security_core._deployment_identity_key,
+                        _authority=_RESNAPSHOT_TOKEN_AUTHORITY,
+                    )
             await self._validate_live_runtime(target_manifest)
             prior_ids = _manifest_postgres_pipeline_ids(prior_manifest)
-            durable_identity = await self._ledger_verify(
-                connection,
-                prior_manifest.program.name,
-                prior_manifest.generation,
-                prior_manifest.manifest_hash,
-                postgres_pipeline_ids=prior_ids,
-            )
-            if not isinstance(durable_identity, BackendPipelineIdentity):
-                raise ControllerDriftError("deployment ledger has no trusted backend id/version")
-            status, deployed_hash, observed_identity = await self._observe_backend_deployment(
-                prior_manifest.program.name,
-                expected_deployments={
-                    prior_manifest.program_identity: prior_manifest.program,
-                    target_manifest.program_identity: target_manifest.program,
-                },
-            )
-            if status is None:
-                raise ControllerDriftError("connector reset observed a missing backend deployment")
-            allowed_hashes = {
-                prior_manifest.program_identity,
-                target_manifest.program_identity,
-            }
-            if status.state is not PipelineState.STOPPED or deployed_hash not in allowed_hashes:
-                raise ControllerCompatibilityError(
-                    "connector reset requires a stopped prior or pending target deployment"
-                )
-            if (
-                deployed_hash == prior_manifest.program_identity
-                and observed_identity != durable_identity
-            ):
-                raise ControllerDriftError("connector reset observed backend id/version drift")
-            if deployed_hash == target_manifest.program_identity and (
-                observed_identity is None
-                or observed_identity.pipeline_id != durable_identity.pipeline_id
-            ):
-                raise ControllerDriftError(
-                    "connector reset observed a different pending target object"
-                )
-
             observed_prior = await self._inspect_source_schema(
                 prior_manifest,
                 "prior source schema could not be re-observed before connector reset",
@@ -1372,6 +1833,90 @@ class AsyncDeploymentController:
                 control_connection=connection,
             )
 
+            transition = await self._ledger_begin_transition(
+                connection,
+                prior_manifest.program.name,
+                DeploymentPhase.RESETTING,
+                target_manifest.generation,
+                target_manifest.manifest_hash,
+                source_generation=prior_manifest.generation,
+                source_manifest_hash=prior_manifest.manifest_hash,
+                source_postgres_pipeline_ids=prior_ids,
+                target_postgres_pipeline_ids=_manifest_postgres_pipeline_ids(target_manifest),
+                operation_kind=DeploymentOperationKind.RESNAPSHOT,
+                resume_operation_id=resume_operation_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_state_epoch=expected_state_epoch,
+                **({} if operation_id is None else {"operation_id": operation_id}),
+            )
+            if (
+                transition.operation_id is None
+                or transition.owner_epoch is None
+                or transition.state_epoch is None
+                or transition.source_backend_identity is None
+            ):
+                raise ControllerDriftError(
+                    "connector reset did not acquire exact durable transition authority"
+                )
+            durable_identity = transition.source_backend_identity
+            status, deployed_hash, observed_identity = await self._observe_backend_deployment(
+                prior_manifest.program.name,
+                expected_deployments={
+                    prior_manifest.program_identity: prior_manifest.program,
+                    target_manifest.program_identity: target_manifest.program,
+                },
+            )
+            if status is None:
+                await self._ledger_poison_transition(
+                    connection,
+                    prior_manifest.program.name,
+                    transition.operation_id,
+                    expected_owner_epoch=transition.owner_epoch,
+                    expected_state_epoch=transition.state_epoch,
+                )
+                raise ControllerDriftError("connector reset observed a missing backend deployment")
+            allowed_hashes = {
+                prior_manifest.program_identity,
+                target_manifest.program_identity,
+            }
+            if status.state is not PipelineState.STOPPED or deployed_hash not in allowed_hashes:
+                await self._ledger_poison_transition(
+                    connection,
+                    prior_manifest.program.name,
+                    transition.operation_id,
+                    expected_owner_epoch=transition.owner_epoch,
+                    expected_state_epoch=transition.state_epoch,
+                )
+                raise ControllerCompatibilityError(
+                    "connector reset requires a stopped prior or pending target deployment"
+                )
+            if (
+                deployed_hash == prior_manifest.program_identity
+                and observed_identity != durable_identity
+            ):
+                await self._ledger_poison_transition(
+                    connection,
+                    prior_manifest.program.name,
+                    transition.operation_id,
+                    expected_owner_epoch=transition.owner_epoch,
+                    expected_state_epoch=transition.state_epoch,
+                )
+                raise ControllerDriftError("connector reset observed backend id/version drift")
+            if deployed_hash == target_manifest.program_identity and (
+                observed_identity is None
+                or observed_identity.pipeline_id != durable_identity.pipeline_id
+            ):
+                await self._ledger_poison_transition(
+                    connection,
+                    prior_manifest.program.name,
+                    transition.operation_id,
+                    expected_owner_epoch=transition.owner_epoch,
+                    expected_state_epoch=transition.state_epoch,
+                )
+                raise ControllerDriftError(
+                    "connector reset observed a different pending target object"
+                )
+
             transition_configs = self._security_core._transition_reset_configs(
                 prior_manifest,
                 target_manifest,
@@ -1389,6 +1934,7 @@ class AsyncDeploymentController:
                         is_reset = await postgres_cdc_state_is_reset_async(
                             connectable,
                             configs,
+                            timeout_s=self._database_timeout_s,
                         )
                     if is_reset:
                         reset_ids.extend(postgres_cdc_pipeline_id(config) for config in configs)
@@ -1400,9 +1946,10 @@ class AsyncDeploymentController:
                                 connectable,
                                 configs,
                                 destructive_acknowledged=True,
+                                timeout_s=self._database_timeout_s,
                             )
                         reset_ids.extend(reset_result)
-            except ControllerCompatibilityError:
+            except (AsyncExecutionTimeoutError, ControllerCompatibilityError):
                 raise
             except Exception:
                 _raise_detached_controller_error(
@@ -1415,6 +1962,13 @@ class AsyncDeploymentController:
                 control_connection=connection,
             )
             if observed_prior_ids != tuple(sorted(set(reset_ids))):
+                await self._ledger_poison_transition(
+                    connection,
+                    prior_manifest.program.name,
+                    transition.operation_id,
+                    expected_owner_epoch=transition.owner_epoch,
+                    expected_state_epoch=transition.state_epoch,
+                )
                 raise ControllerCompatibilityError(
                     "PostgreSQL CDC state reset identity verification failed"
                 )
@@ -1422,7 +1976,24 @@ class AsyncDeploymentController:
                 target_manifest,
                 control_connection=connection,
             )
+            transition = await self._ledger_advance_transition(
+                connection,
+                prior_manifest.program.name,
+                transition.operation_id,
+                DeploymentCheckpoint.RESET_VERIFIED,
+                expected_owner_epoch=transition.owner_epoch,
+                expected_state_epoch=transition.state_epoch,
+            )
+            if (
+                transition.operation_id is None
+                or transition.owner_epoch is None
+                or transition.state_epoch is None
+            ):
+                raise ControllerDriftError("reset checkpoint lost durable transition authority")
             return PostgresResnapshotToken(
+                operation_id=transition.operation_id,
+                owner_epoch=transition.owner_epoch,
+                state_epoch=transition.state_epoch,
                 pipeline_name=prior_manifest.program.name,
                 prior_generation=prior_manifest.generation,
                 prior_manifest_hash=prior_manifest.manifest_hash,
@@ -1691,6 +2262,10 @@ class AsyncDeploymentController:
         manifest: DeploymentManifest,
         *,
         destructive_acknowledged: Literal[True],
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> DeletionResult:
         """Delete an exact stopped backend and release native-CDC ownership."""
 
@@ -1698,15 +2273,17 @@ class AsyncDeploymentController:
             raise ControllerCompatibilityError(
                 "decommission requires destructive_acknowledged=True"
             )
+        if operation_id is not None:
+            operation_id = _validated_operation_id(operation_id)
+        if operation_id is not None and resume_operation_id is not None:
+            raise ControllerCompatibilityError(
+                "decommission first-dispatch UUID cannot also be recovery authority"
+            )
         self._validate_manifest_structure(manifest)
         self._validate_live_source_requirements(manifest)
         if not callable(getattr(self._ledger, "release", None)):
             raise ControllerCompatibilityError(
                 "decommission requires an exact atomic ledger release"
-            )
-        if not callable(getattr(self._ledger, "verify", None)):
-            raise ControllerCompatibilityError(
-                "decommission requires read-only ledger verification"
             )
         if not callable(getattr(self._ledger, "is_decommissioned", None)):
             raise ControllerCompatibilityError(
@@ -1715,13 +2292,38 @@ class AsyncDeploymentController:
         pipeline_ids = _manifest_postgres_pipeline_ids(manifest)
 
         async def locked_decommission(connection: Any | None) -> DeletionResult:
+            if operation_id is not None:
+                receipt = await self._ledger_inspect_completion(connection, operation_id)
+                if receipt is not None:
+                    if (
+                        not receipt.matches_intent(
+                            pipeline_name=manifest.program.name,
+                            operation_kind=DeploymentOperationKind.DECOMMISSION,
+                            source_generation=manifest.generation,
+                            source_manifest_hash=manifest.manifest_hash,
+                            source_postgres_pipeline_ids=pipeline_ids,
+                            target_generation=manifest.generation,
+                            target_manifest_hash=manifest.manifest_hash,
+                            target_postgres_pipeline_ids=(),
+                        )
+                        or receipt.deletion_result is None
+                    ):
+                        raise DeploymentGenerationConflictError(
+                            "deployment operation UUID was reused with a conflicting intent"
+                        )
+                    return receipt.deletion_result
             if await self._ledger_is_decommissioned(
                 connection,
                 manifest.program.name,
                 manifest.generation,
                 manifest.manifest_hash,
                 postgres_pipeline_ids=pipeline_ids,
+                allow_in_progress=True,
             ):
+                if operation_id is not None:
+                    raise StaleDeploymentGenerationError(
+                        "decommission caller UUID has no immutable completion receipt"
+                    )
                 status, deployed_hash, _ = await self._observe_backend_deployment(
                     manifest.program.name,
                     expected_deployments={manifest.program_identity: manifest.program},
@@ -1733,6 +2335,7 @@ class AsyncDeploymentController:
                     )
                 return DeletionResult(
                     pipeline_name=manifest.program.name,
+                    operation_id=operation_id,
                     existed=False,
                     storage_cleared=False,
                 )
@@ -1751,15 +2354,31 @@ class AsyncDeploymentController:
                 manifest,
                 control_connection=connection,
             )
-            durable_identity = await self._ledger_verify(
+            transition = await self._ledger_begin_transition(
                 connection,
                 manifest.program.name,
+                DeploymentPhase.DECOMMISSIONING,
                 manifest.generation,
                 manifest.manifest_hash,
-                postgres_pipeline_ids=pipeline_ids,
+                source_generation=manifest.generation,
+                source_manifest_hash=manifest.manifest_hash,
+                source_postgres_pipeline_ids=pipeline_ids,
+                operation_kind=DeploymentOperationKind.DECOMMISSION,
+                resume_operation_id=resume_operation_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_state_epoch=expected_state_epoch,
+                **({} if operation_id is None else {"operation_id": operation_id}),
             )
-            if not isinstance(durable_identity, BackendPipelineIdentity):
-                raise ControllerDriftError("deployment ledger has no trusted backend id/version")
+            if (
+                transition.operation_id is None
+                or transition.owner_epoch is None
+                or transition.state_epoch is None
+                or transition.source_backend_identity is None
+            ):
+                raise ControllerDriftError(
+                    "decommission did not acquire exact durable transition authority"
+                )
+            durable_identity = transition.source_backend_identity
             status, deployed_hash, observed_identity = await self._observe_backend_deployment(
                 manifest.program.name,
                 expected_deployments={manifest.program_identity: manifest.program},
@@ -1769,6 +2388,13 @@ class AsyncDeploymentController:
                 or deployed_hash != manifest.program_identity
                 or observed_identity != durable_identity
             ):
+                await self._ledger_poison_transition(
+                    connection,
+                    manifest.program.name,
+                    transition.operation_id,
+                    expected_owner_epoch=transition.owner_epoch,
+                    expected_state_epoch=transition.state_epoch,
+                )
                 raise ControllerDriftError(
                     "decommission requires the exact stopped backend deployment (details redacted)"
                 )
@@ -1790,6 +2416,7 @@ class AsyncDeploymentController:
                             is_reset = await postgres_cdc_state_is_reset_async(
                                 connectable,
                                 grouped_configs,
+                                timeout_s=self._database_timeout_s,
                             )
                         if is_reset:
                             reset_ids.extend(
@@ -1803,9 +2430,26 @@ class AsyncDeploymentController:
                                     connectable,
                                     grouped_configs,
                                     destructive_acknowledged=True,
+                                    timeout_s=self._database_timeout_s,
                                 )
                             reset_ids.extend(reset_result)
+                except AsyncExecutionTimeoutError:
+                    await self._ledger_poison_transition(
+                        connection,
+                        manifest.program.name,
+                        transition.operation_id,
+                        expected_owner_epoch=transition.owner_epoch,
+                        expected_state_epoch=transition.state_epoch,
+                    )
+                    raise
                 except Exception:
+                    await self._ledger_poison_transition(
+                        connection,
+                        manifest.program.name,
+                        transition.operation_id,
+                        expected_owner_epoch=transition.owner_epoch,
+                        expected_state_epoch=transition.state_epoch,
+                    )
                     _raise_detached_controller_error(
                         ControllerCompatibilityError(
                             "decommission could not reset PostgreSQL CDC state (details redacted)"
@@ -1816,30 +2460,101 @@ class AsyncDeploymentController:
                     control_connection=connection,
                 )
                 if observed_ids != tuple(sorted(reset_ids)):
+                    await self._ledger_poison_transition(
+                        connection,
+                        manifest.program.name,
+                        transition.operation_id,
+                        expected_owner_epoch=transition.owner_epoch,
+                        expected_state_epoch=transition.state_epoch,
+                    )
                     raise ControllerCompatibilityError(
                         "decommission connector-state identity verification failed"
                     )
 
-            result = (
-                DeletionResult(
-                    pipeline_name=manifest.program.name,
-                    existed=False,
-                    storage_cleared=False,
-                )
-                if status is None
-                else await self._backend_call(
-                    "delete",
-                    manifest.program.name,
-                    clear_storage=True,
-                    missing_ok=False,
-                )
+            transition = await self._ledger_advance_transition(
+                connection,
+                manifest.program.name,
+                transition.operation_id,
+                DeploymentCheckpoint.RESET_VERIFIED,
+                expected_owner_epoch=transition.owner_epoch,
+                expected_state_epoch=transition.state_epoch,
             )
+            if (
+                transition.operation_id is None
+                or transition.owner_epoch is None
+                or transition.state_epoch is None
+            ):
+                raise ControllerDriftError(
+                    "decommission reset checkpoint lost transition authority"
+                )
+            try:
+                result = (
+                    DeletionResult(
+                        pipeline_name=manifest.program.name,
+                        operation_id=transition.operation_id,
+                        existed=False,
+                        storage_cleared=False,
+                    )
+                    if status is None
+                    else await self._backend_call(
+                        "delete_exact",
+                        manifest.program.name,
+                        expected_backend_identity=durable_identity,
+                        clear_storage=True,
+                    )
+                )
+                if not isinstance(result, DeletionResult):
+                    raise ControllerDriftError("backend delete returned an unsupported result")
+                result = result.model_copy(update={"operation_id": transition.operation_id})
+                (
+                    remaining_status,
+                    remaining_hash,
+                    remaining_identity,
+                ) = await self._observe_backend_deployment(
+                    manifest.program.name,
+                    expected_deployments={manifest.program_identity: manifest.program},
+                )
+                if (
+                    remaining_status is not None
+                    or remaining_hash is not None
+                    or remaining_identity is not None
+                ):
+                    raise ControllerDriftError("decommission backend deletion postcondition failed")
+            except BaseException:
+                await self._ledger_poison_transition(
+                    connection,
+                    manifest.program.name,
+                    transition.operation_id,
+                    expected_owner_epoch=transition.owner_epoch,
+                    expected_state_epoch=transition.state_epoch,
+                )
+                raise
+            transition = await self._ledger_advance_transition(
+                connection,
+                manifest.program.name,
+                transition.operation_id,
+                DeploymentCheckpoint.BACKEND_VERIFIED,
+                expected_owner_epoch=transition.owner_epoch,
+                expected_state_epoch=transition.state_epoch,
+            )
+            if (
+                transition.operation_id is None
+                or transition.owner_epoch is None
+                or transition.state_epoch is None
+            ):
+                raise ControllerDriftError(
+                    "decommission backend checkpoint lost transition authority"
+                )
             async with self._ledger_release(
                 connection,
                 manifest.program.name,
                 manifest.generation,
                 manifest.manifest_hash,
                 postgres_pipeline_ids=pipeline_ids,
+                operation_id=transition.operation_id,
+                expected_owner_epoch=transition.owner_epoch,
+                expected_state_epoch=transition.state_epoch,
+                result=result,
             ):
                 pass
             return result
@@ -1859,17 +2574,21 @@ class AsyncDeploymentController:
         *,
         expected_backend_identity: BackendPipelineIdentity,
         require_usable: bool,
+        observation: bool = False,
     ) -> PipelineStatus:
+        backend_call = self._backend_observation_call if observation else self._backend_call
         try:
-            status = await self._backend_call("status", manifest.program.name)
+            status = await backend_call("status", manifest.program.name)
             if not callable(getattr(self._backend, "deployed_program_observation", None)):
                 raise RuntimeError("backend atomic content observation is unavailable")
-            observed_identity = await self._backend_call(
+            observed_identity = await backend_call(
                 "deployed_program_observation",
                 manifest.program.name,
                 manifest.program,
                 deployment_identity=manifest.program_identity,
             )
+        except AsyncExecutionTimeoutError:
+            raise
         except Exception:
             _raise_detached_controller_error(
                 ControllerDriftError("deployment ledger/backend drift detected (details redacted)")
@@ -2093,17 +2812,63 @@ class AsyncDeploymentController:
         replace: bool = True,
         wait: bool = True,
         resnapshot_token: PostgresResnapshotToken | None = None,
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
     ) -> DeploymentResult:
-        """Validate and deploy one exact manifest under async ownership."""
+        """Validate, deploy, or explicitly resume one exact async APPLY."""
 
         if replace is not True or wait is not True:
             raise ControllerCompatibilityError(
                 "deployment controller requires replace=True and wait=True"
             )
+        recovery_values = (
+            resume_operation_id,
+            expected_owner_epoch,
+            expected_state_epoch,
+        )
+        if operation_id is not None:
+            operation_id = _validated_operation_id(operation_id)
+        if operation_id is not None and resume_operation_id is not None:
+            raise ControllerCompatibilityError(
+                "apply first-dispatch operation UUID cannot also be recovery authority"
+            )
+        if operation_id is not None and resnapshot_token is not None:
+            raise ControllerCompatibilityError(
+                "a resnapshot apply resumes the token operation rather than starting a new UUID"
+            )
+        if any(value is not None for value in recovery_values) and not all(
+            value is not None for value in recovery_values
+        ):
+            raise ControllerCompatibilityError(
+                "apply recovery requires operation UUID, owner epoch, and state epoch"
+            )
         self._validate_manifest_structure(manifest)
         self._validate_live_source_requirements(manifest)
 
         async def locked_apply(connection: Any | None) -> DeploymentResult:
+            if operation_id is not None:
+                receipt = await self._ledger_inspect_completion(connection, operation_id)
+                if receipt is not None:
+                    target_ids = _manifest_postgres_pipeline_ids(manifest)
+                    if (
+                        not receipt.matches_intent(
+                            pipeline_name=manifest.program.name,
+                            operation_kind=DeploymentOperationKind.APPLY,
+                            source_generation=receipt.source_generation,
+                            source_manifest_hash=receipt.source_manifest_hash,
+                            source_postgres_pipeline_ids=receipt.source_postgres_pipeline_ids,
+                            target_generation=manifest.generation,
+                            target_manifest_hash=manifest.manifest_hash,
+                            target_postgres_pipeline_ids=target_ids,
+                        )
+                        or receipt.deployment_result is None
+                    ):
+                        raise DeploymentGenerationConflictError(
+                            "deployment operation UUID was reused with a conflicting intent"
+                        )
+                    return receipt.deployment_result
             await self._validate_live_runtime(manifest)
             observed_schema = await self._inspect_source_schema(
                 manifest,
@@ -2126,6 +2891,117 @@ class AsyncDeploymentController:
                 if manifest.requires_native_postgres_cdc
                 else ()
             )
+            target_ids = _manifest_postgres_pipeline_ids(manifest)
+            takeover_token: _ValidatedResnapshotToken | None = None
+            if (
+                manifest.requires_native_postgres_cdc
+                and manifest.generation > 1
+                and resnapshot_token is None
+            ):
+                try:
+                    await self._ledger_verify(
+                        connection,
+                        manifest.program.name,
+                        manifest.generation,
+                        manifest.manifest_hash,
+                        postgres_pipeline_ids=target_ids,
+                    )
+                except StaleDeploymentGenerationError:
+                    raise
+                except (ControllerDriftError, DeploymentLedgerError):
+                    self._validate_resnapshot_token(
+                        None,
+                        pipeline_name=manifest.program.name,
+                        target_generation=manifest.generation,
+                        target_manifest_hash=manifest.manifest_hash,
+                        target_program_identity=manifest.program_identity,
+                    )
+            if resnapshot_token is not None:
+                takeover_token = self._validate_resnapshot_token(
+                    resnapshot_token,
+                    pipeline_name=manifest.program.name,
+                    target_generation=manifest.generation,
+                    target_manifest_hash=manifest.manifest_hash,
+                    target_program_identity=manifest.program_identity,
+                )
+                completion_name = (
+                    "inspect_completion"
+                    if connection is None
+                    else "inspect_completion_on_connection"
+                )
+                completion_method = getattr(self._ledger, completion_name, None)
+                if callable(completion_method) and _is_native_async_callable(completion_method):
+                    receipt = await self._ledger_inspect_completion(
+                        connection,
+                        takeover_token._operation_id,
+                    )
+                    if receipt is not None:
+                        if (
+                            not receipt.matches_intent(
+                                pipeline_name=manifest.program.name,
+                                operation_kind=DeploymentOperationKind.RESNAPSHOT,
+                                source_generation=takeover_token._prior_generation,
+                                source_manifest_hash=takeover_token._prior_manifest_hash,
+                                source_postgres_pipeline_ids=takeover_token._prior_pipeline_ids,
+                                target_generation=manifest.generation,
+                                target_manifest_hash=manifest.manifest_hash,
+                                target_postgres_pipeline_ids=target_ids,
+                            )
+                            or receipt.deployment_result is None
+                        ):
+                            raise DeploymentGenerationConflictError(
+                                "resnapshot operation UUID has a conflicting completion"
+                            )
+                        return receipt.deployment_result
+            if (
+                takeover_token is not None
+                and resume_operation_id is not None
+                and resume_operation_id != takeover_token._operation_id
+            ):
+                raise ControllerCompatibilityError(
+                    "apply recovery operation does not match the resnapshot proof"
+                )
+            transition_operation_id = (
+                takeover_token._operation_id
+                if resume_operation_id is None and takeover_token is not None
+                else resume_operation_id
+            )
+            transition_owner_epoch = (
+                takeover_token._owner_epoch
+                if expected_owner_epoch is None and takeover_token is not None
+                else expected_owner_epoch
+            )
+            transition_state_epoch = (
+                takeover_token._state_epoch
+                if expected_state_epoch is None and takeover_token is not None
+                else expected_state_epoch
+            )
+            durable_transition = await self._ledger_begin_transition(
+                connection,
+                manifest.program.name,
+                DeploymentPhase.APPLYING,
+                manifest.generation,
+                manifest.manifest_hash,
+                source_generation=(
+                    None if takeover_token is None else takeover_token._prior_generation
+                ),
+                source_manifest_hash=(
+                    None if takeover_token is None else takeover_token._prior_manifest_hash
+                ),
+                source_postgres_pipeline_ids=(
+                    () if takeover_token is None else takeover_token._prior_pipeline_ids
+                ),
+                target_postgres_pipeline_ids=target_ids,
+                operation_kind=(
+                    DeploymentOperationKind.APPLY
+                    if takeover_token is None
+                    else DeploymentOperationKind.RESNAPSHOT
+                ),
+                resume_operation_id=transition_operation_id,
+                expected_owner_epoch=transition_owner_epoch,
+                expected_state_epoch=transition_state_epoch,
+                **({} if operation_id is None else {"operation_id": operation_id}),
+            )
             async with self._ledger_admit(
                 connection,
                 manifest.program.name,
@@ -2133,6 +3009,13 @@ class AsyncDeploymentController:
                 manifest.manifest_hash,
                 postgres_pipeline_ids=_manifest_postgres_pipeline_ids(manifest),
             ) as admission:
+                if (
+                    admission.apply_required
+                    and admission.operation_id != durable_transition.operation_id
+                ):
+                    raise ControllerDriftError(
+                        "deployment apply operation identity changed under its ledger fence"
+                    )
                 if not admission.apply_required:
                     backend_identity = admission.current_backend_identity
                     if backend_identity is None:
@@ -2143,8 +3026,9 @@ class AsyncDeploymentController:
                         manifest,
                         backend_identity,
                     )
-                    return DeploymentResult(
+                    idempotent_result = DeploymentResult(
                         pipeline_name=manifest.program.name,
+                        operation_id=durable_transition.operation_id,
                         deployment_identity=manifest.program_identity,
                         backend_pipeline_id=backend_identity.pipeline_id,
                         backend_pipeline_version=backend_identity.pipeline_version,
@@ -2153,8 +3037,13 @@ class AsyncDeploymentController:
                         generation=manifest.generation,
                         status=status,
                     )
+                    if durable_transition.operation_id is not None:
+                        admission.record_idempotent_terminal_result(
+                            durable_transition,
+                            idempotent_result,
+                        )
+                    return idempotent_result
 
-                target_ids = _manifest_postgres_pipeline_ids(manifest)
                 is_native_transition = bool(admission.current_postgres_pipeline_ids or target_ids)
                 pending_status: PipelineStatus | None = None
                 if admission.current_generation is None:
@@ -2169,19 +3058,29 @@ class AsyncDeploymentController:
                                 "PostgreSQL CDC state identity verification failed"
                             )
                 elif is_native_transition:
-                    if manifest.generation != admission.current_generation + 1:
+                    if manifest.generation not in {
+                        admission.current_generation,
+                        admission.current_generation + 1,
+                    }:
                         raise ControllerCompatibilityError(
                             "native PostgreSQL CDC generations must advance exactly once"
                         )
-                    token = self._validate_resnapshot_token(
-                        resnapshot_token,
-                        pipeline_name=manifest.program.name,
-                        target_generation=manifest.generation,
-                        target_manifest_hash=manifest.manifest_hash,
-                        target_program_identity=manifest.program_identity,
-                        prior_generation=admission.current_generation,
-                        prior_manifest_hash=admission.current_manifest_hash,
-                    )
+                    token = takeover_token
+                    if token is None:
+                        raise ControllerCompatibilityError(
+                            "native transition lacks resnapshot takeover authority"
+                        )
+                    if (
+                        token._prior_generation != admission.current_generation
+                        or token._prior_manifest_hash != admission.current_manifest_hash
+                    ):
+                        raise ControllerCompatibilityError(
+                            "resnapshot token does not match prior ledger admission"
+                        )
+                    if token._operation_id != admission.operation_id:
+                        raise ControllerCompatibilityError(
+                            "resnapshot token does not match the durable operation identity"
+                        )
                     if token._prior_pipeline_ids != admission.current_postgres_pipeline_ids:
                         raise ControllerCompatibilityError(
                             "resnapshot token does not match prior connector ownership"
@@ -2205,6 +3104,7 @@ class AsyncDeploymentController:
                     )
 
                 replacing = admission.current_generation is not None or pending_status is not None
+                admission.poison_if_aborted()
                 result = await self._backend_call(
                     "deploy",
                     manifest.program,
@@ -2226,16 +3126,20 @@ class AsyncDeploymentController:
                     raise ControllerDriftError(
                         "backend deploy returned no causal id/version (details redacted)"
                     ) from None
-                verified_status = await self._verify_backend_identity(
-                    manifest,
-                    expected_backend_identity=backend_identity,
-                    require_usable=True,
-                )
+                try:
+                    verified_status = await self._verify_backend_identity(
+                        manifest,
+                        expected_backend_identity=backend_identity,
+                        require_usable=True,
+                    )
+                except ControllerDriftError:
+                    raise
                 admission.record_backend_identity(backend_identity)
-                return cast(
+                terminal_result = cast(
                     DeploymentResult,
                     result.model_copy(
                         update={
+                            "operation_id": admission.operation_id,
                             "deployment_identity": manifest.program_identity,
                             "applied": True,
                             "generation": manifest.generation,
@@ -2243,6 +3147,8 @@ class AsyncDeploymentController:
                         }
                     ),
                 )
+                admission.record_terminal_result(terminal_result)
+                return terminal_result
 
         async def dispatched(
             mark_acquired: Callable[[], None],

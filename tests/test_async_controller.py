@@ -5,14 +5,17 @@ import inspect
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import anyio
 import pytest
 
 import pgviewkit.async_controller as async_controller_module
+from pgviewkit._async import AsyncExecutionTimeoutError, BoundedSyncRunner
 from pgviewkit.async_controller import AsyncDeploymentController
 from pgviewkit.backend import BackendPipelineIdentity
 from pgviewkit.capabilities import (
@@ -26,9 +29,14 @@ from pgviewkit.controller import (
     ControllerDriftError,
     ControllerOwnershipError,
     DeploymentAdmission,
+    DeploymentCheckpoint,
+    DeploymentCompletionReceipt,
     DeploymentGenerationConflictError,
     DeploymentLedgerError,
     DeploymentManifest,
+    DeploymentOperationKind,
+    DeploymentPhase,
+    DeploymentTransition,
     PostgresPreflightEvidence,
     StaleDeploymentGenerationError,
 )
@@ -99,7 +107,45 @@ def _healthy_preflight_row() -> dict[str, object]:
         "timeline_id": 1,
         "database_oid": 16_384,
         "source_table_oid": 16_385,
+        "source_relfilenode": 24_576,
+        "source_reltablespace": 0,
+        "source_relpersistence": "p",
         "publication_oid": 16_386,
+        "publication_membership_oid": 16_387,
+        "truncate_guard_source_owner_oid": 10_001,
+        "truncate_guard_trigger_oid": 16_388,
+        "truncate_guard_trigger_relid": 16_385,
+        "truncate_guard_trigger_name": "pgviewkit_no_truncate_86a1f739f809",
+        "truncate_guard_trigger_function_oid": 16_389,
+        "truncate_guard_trigger_type": 34,
+        "truncate_guard_trigger_enabled": "A",
+        "truncate_guard_trigger_is_internal": False,
+        "truncate_guard_trigger_argument_count": 0,
+        "truncate_guard_trigger_qualifier": None,
+        "truncate_guard_trigger_definition": "CREATE TRIGGER exact_guard",
+        "truncate_guard_trigger_exact_shape": True,
+        "truncate_guard_trigger_function_dependency_count": 1,
+        "truncate_guard_function_oid": 16_389,
+        "truncate_guard_function_namespace_oid": 2_200,
+        "truncate_guard_function_owner_oid": 10_001,
+        "truncate_guard_function_namespace": "public",
+        "truncate_guard_function_name": "pgviewkit_forbid_truncate_86a1f739f809",
+        "truncate_guard_function_identity_arguments": "",
+        "truncate_guard_function_result_type": "trigger",
+        "truncate_guard_function_language": "plpgsql",
+        "truncate_guard_function_security_definer": False,
+        "truncate_guard_function_config": ["search_path=pg_catalog"],
+        "truncate_guard_function_body": (
+            "BEGIN\n"
+            "    RAISE EXCEPTION 'TRUNCATE is forbidden for a pgviewkit CDC source'\n"
+            "        USING ERRCODE = 'object_not_in_prerequisite_state';\n"
+            "END"
+        ),
+        "truncate_guard_function_definition": "CREATE OR REPLACE FUNCTION exact_guard",
+        "truncate_guard_function_exact_shape": True,
+        "truncate_guard_function_dependent_trigger_count": 1,
+        "truncate_guard_function_same_name_count": 1,
+        "truncate_guard_function_extension_dependency_count": 0,
         "server_version_num": 170005,
         "wal_level": "logical",
         "max_replication_slots": 10,
@@ -125,6 +171,7 @@ def _healthy_preflight_row() -> dict[str, object]:
         "publishes_insert": True,
         "publishes_update": True,
         "publishes_delete": True,
+        "publishes_truncate": False,
     }
 
 
@@ -247,6 +294,28 @@ class _AsyncLock:
 
 
 @dataclass
+class _SerialAsyncLock(_AsyncLock):
+    """Test lock that queues competing mutations like a real advisory lock."""
+
+    _mutex: anyio.Lock = field(default_factory=anyio.Lock)
+
+    @asynccontextmanager
+    async def acquire(self, pipeline_name: str) -> AsyncIterator[None]:
+        self.acquired.append(pipeline_name)
+        async with self._mutex:
+            if self.fail:
+                raise ControllerOwnershipError("already owned")
+            assert not self.active
+            assert self.shared_active == 0
+            self.active = True
+            try:
+                yield
+            finally:
+                self.active = False
+                self.cleanup_count += 1
+
+
+@dataclass
 class _AsyncLedger:
     lock: _AsyncLock
     records: dict[str, tuple[int, str]] = field(default_factory=dict)
@@ -259,6 +328,183 @@ class _AsyncLedger:
     rollbacks: int = 0
     verifications: int = 0
     releases: int = 0
+    transitions: dict[str, DeploymentTransition] = field(default_factory=dict)
+    receipts: dict[str, DeploymentCompletionReceipt] = field(default_factory=dict)
+
+    async def inspect_transition(
+        self,
+        pipeline_name: str,
+    ) -> DeploymentTransition | None:
+        assert self.lock.active or self.lock.shared_active == 1
+        transition = self.transitions.get(pipeline_name)
+        return transition if transition is not None and transition.active else None
+
+    async def inspect_completion(
+        self,
+        operation_id: str,
+    ) -> DeploymentCompletionReceipt | None:
+        assert self.lock.active or self.lock.shared_active == 1
+        return self.receipts.get(operation_id)
+
+    async def begin_transition(
+        self,
+        pipeline_name: str,
+        phase: DeploymentPhase,
+        target_generation: int,
+        target_manifest_hash: str,
+        *,
+        source_generation: int | None = None,
+        source_manifest_hash: str | None = None,
+        source_postgres_pipeline_ids: tuple[int, ...] = (),
+        target_postgres_pipeline_ids: tuple[int, ...] = (),
+        operation_kind: DeploymentOperationKind | None = None,
+        operation_id: str | None = None,
+        resume_operation_id: str | None = None,
+        expected_owner_epoch: int | None = None,
+        expected_state_epoch: int | None = None,
+    ) -> DeploymentTransition:
+        assert self.lock.active
+        current = self.records.get(pipeline_name)
+        current_identity = self.identities.get(pipeline_name)
+        current_ids = self.postgres_ids.get(pipeline_name, ())
+        if operation_id is not None and operation_id in self.receipts:
+            raise DeploymentGenerationConflictError("test operation has a completion receipt")
+        if (
+            current == (target_generation, target_manifest_hash)
+            and resume_operation_id is None
+            and phase is DeploymentPhase.APPLYING
+            and operation_kind is DeploymentOperationKind.APPLY
+        ):
+            transition = DeploymentTransition(
+                operation_kind=(None if operation_id is None else operation_kind),
+                phase=DeploymentPhase.SERVING,
+                checkpoint=None,
+                operation_id=operation_id,
+                owner_epoch=None if operation_id is None else 1,
+                state_epoch=1,
+                source_generation=target_generation,
+                source_manifest_hash=target_manifest_hash,
+                source_postgres_pipeline_ids=current_ids,
+                target_generation=target_generation,
+                target_manifest_hash=target_manifest_hash,
+                target_postgres_pipeline_ids=current_ids,
+                source_backend_identity=current_identity,
+                target_backend_identity=current_identity,
+            )
+            self.transitions[pipeline_name] = transition
+            return transition
+
+        existing = self.transitions.get(pipeline_name)
+        if resume_operation_id is not None:
+            if (
+                existing is None
+                or existing.operation_id != resume_operation_id
+                or existing.owner_epoch != expected_owner_epoch
+                or existing.state_epoch != expected_state_epoch
+            ):
+                raise DeploymentLedgerError("transition resume authority mismatch")
+            transition = replace(
+                existing,
+                phase=phase,
+                target_generation=target_generation,
+                target_manifest_hash=target_manifest_hash,
+                target_postgres_pipeline_ids=tuple(sorted(target_postgres_pipeline_ids)),
+                state_epoch=existing.state_epoch + 1,
+            )
+            self.transitions[pipeline_name] = transition
+            return transition
+
+        if existing is not None and existing.operation_id is not None:
+            raise ControllerDriftError("test operation requires explicit takeover")
+
+        transition = DeploymentTransition(
+            operation_kind=operation_kind,
+            phase=phase,
+            checkpoint=DeploymentCheckpoint.INTENT_RECORDED,
+            operation_id=operation_id or str(uuid4()),
+            owner_epoch=1
+            if existing is None or existing.owner_epoch is None
+            else existing.owner_epoch + 1,
+            state_epoch=1,
+            source_generation=current[0]
+            if source_generation is None and current
+            else source_generation,
+            source_manifest_hash=(
+                current[1] if source_manifest_hash is None and current else source_manifest_hash
+            ),
+            source_postgres_pipeline_ids=(
+                current_ids
+                if not source_postgres_pipeline_ids and current is not None
+                else tuple(sorted(source_postgres_pipeline_ids))
+            ),
+            target_generation=target_generation,
+            target_manifest_hash=target_manifest_hash,
+            target_postgres_pipeline_ids=tuple(sorted(target_postgres_pipeline_ids)),
+            source_backend_identity=current_identity,
+        )
+        self.transitions[pipeline_name] = transition
+        return transition
+
+    async def advance_transition(
+        self,
+        pipeline_name: str,
+        operation_id: str,
+        checkpoint: DeploymentCheckpoint,
+        *,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+        target_backend_identity: BackendPipelineIdentity | None = None,
+    ) -> DeploymentTransition:
+        assert self.lock.active
+        transition = self.transitions[pipeline_name]
+        if (
+            transition.operation_id != operation_id
+            or transition.owner_epoch != expected_owner_epoch
+            or transition.state_epoch != expected_state_epoch
+        ):
+            raise DeploymentLedgerError("transition checkpoint authority mismatch")
+        transition = replace(
+            transition,
+            phase=(
+                DeploymentPhase.APPLYING
+                if transition.operation_kind is DeploymentOperationKind.RESNAPSHOT
+                and checkpoint is DeploymentCheckpoint.RESET_VERIFIED
+                else transition.phase
+            ),
+            checkpoint=checkpoint,
+            state_epoch=expected_state_epoch + 1,
+            target_backend_identity=(
+                transition.target_backend_identity
+                if target_backend_identity is None
+                else target_backend_identity
+            ),
+        )
+        self.transitions[pipeline_name] = transition
+        return transition
+
+    async def poison_transition(
+        self,
+        pipeline_name: str,
+        operation_id: str,
+        *,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+    ) -> DeploymentTransition:
+        assert self.lock.active
+        transition = self.transitions[pipeline_name]
+        if (
+            transition.operation_id != operation_id
+            or transition.owner_epoch != expected_owner_epoch
+            or transition.state_epoch != expected_state_epoch
+        ):
+            raise DeploymentLedgerError("transition poison authority mismatch")
+        transition = replace(
+            transition,
+            phase=DeploymentPhase.POISONED,
+            state_epoch=expected_state_epoch + 1,
+        )
+        self.transitions[pipeline_name] = transition
+        return transition
 
     @asynccontextmanager
     async def admit(
@@ -268,7 +514,9 @@ class _AsyncLedger:
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...] = (),
+        allow_in_progress: bool = False,
     ) -> AsyncIterator[DeploymentAdmission]:
+        del allow_in_progress
         assert self.lock.active
         self.admissions += 1
         target_ids = tuple(sorted(postgres_pipeline_ids))
@@ -284,12 +532,17 @@ class _AsyncLedger:
         if current is not None and generation == current[0] and manifest_hash != current[1]:
             raise DeploymentGenerationConflictError("generation conflict")
         current_ids = self.postgres_ids.get(pipeline_name, ())
+        transition = self.transitions.get(pipeline_name)
         admission = DeploymentAdmission(
             apply_required=current is None or generation != current[0],
             current_generation=None if current is None else current[0],
             current_manifest_hash=None if current is None else current[1],
             current_postgres_pipeline_ids=current_ids,
             current_backend_identity=(None if current is None else self.identities[pipeline_name]),
+            operation_id=None if transition is None else transition.operation_id,
+            operation_kind=None if transition is None else transition.operation_kind,
+            owner_epoch=None if transition is None else transition.owner_epoch,
+            state_epoch=None if transition is None else transition.state_epoch,
         )
         try:
             yield admission
@@ -299,6 +552,12 @@ class _AsyncLedger:
         else:
             await anyio.lowlevel.checkpoint()
             if admission.apply_required:
+                assert transition is not None
+                assert transition.operation_id is not None
+                assert transition.operation_kind is not None
+                assert transition.owner_epoch is not None
+                assert transition.state_epoch is not None
+                assert admission.terminal_result is not None
                 assert admission.target_backend_identity is not None
                 for pipeline_id in current_ids:
                     if pipeline_id not in target_ids:
@@ -308,7 +567,70 @@ class _AsyncLedger:
                 self.records[pipeline_name] = (generation, manifest_hash)
                 self.identities[pipeline_name] = admission.target_backend_identity
                 self.postgres_ids[pipeline_name] = target_ids
+                self.receipts[transition.operation_id] = DeploymentCompletionReceipt(
+                    operation_id=transition.operation_id,
+                    operation_kind=transition.operation_kind,
+                    pipeline_name=pipeline_name,
+                    source_generation=transition.source_generation,
+                    source_manifest_hash=transition.source_manifest_hash,
+                    source_postgres_pipeline_ids=transition.source_postgres_pipeline_ids,
+                    source_backend_identity=transition.source_backend_identity,
+                    target_generation=transition.target_generation,
+                    target_manifest_hash=transition.target_manifest_hash,
+                    target_postgres_pipeline_ids=transition.target_postgres_pipeline_ids,
+                    target_backend_identity=admission.target_backend_identity,
+                    terminal_owner_epoch=transition.owner_epoch,
+                    terminal_state_epoch=transition.state_epoch + 1,
+                    terminal_phase=DeploymentPhase.SERVING,
+                    completed_at=datetime.now(UTC),
+                    deployment_result=admission.terminal_result,
+                )
+                self.transitions[pipeline_name] = DeploymentTransition(
+                    operation_kind=None,
+                    phase=DeploymentPhase.SERVING,
+                    checkpoint=None,
+                    operation_id=None,
+                    owner_epoch=None,
+                    state_epoch=None,
+                    source_generation=generation,
+                    source_manifest_hash=manifest_hash,
+                    source_postgres_pipeline_ids=target_ids,
+                    target_generation=generation,
+                    target_manifest_hash=manifest_hash,
+                    target_postgres_pipeline_ids=target_ids,
+                    source_backend_identity=admission.target_backend_identity,
+                    target_backend_identity=admission.target_backend_identity,
+                )
                 self.commits += 1
+            elif admission.terminal_result is not None:
+                idempotent_transition = admission.idempotent_transition
+                assert idempotent_transition is not None
+                assert idempotent_transition.operation_id is not None
+                assert idempotent_transition.operation_kind is DeploymentOperationKind.APPLY
+                assert idempotent_transition.owner_epoch is not None
+                assert idempotent_transition.state_epoch is not None
+                self.receipts[idempotent_transition.operation_id] = DeploymentCompletionReceipt(
+                    operation_id=idempotent_transition.operation_id,
+                    operation_kind=idempotent_transition.operation_kind,
+                    pipeline_name=pipeline_name,
+                    source_generation=idempotent_transition.source_generation,
+                    source_manifest_hash=idempotent_transition.source_manifest_hash,
+                    source_postgres_pipeline_ids=(
+                        idempotent_transition.source_postgres_pipeline_ids
+                    ),
+                    source_backend_identity=(idempotent_transition.source_backend_identity),
+                    target_generation=idempotent_transition.target_generation,
+                    target_manifest_hash=idempotent_transition.target_manifest_hash,
+                    target_postgres_pipeline_ids=(
+                        idempotent_transition.target_postgres_pipeline_ids
+                    ),
+                    target_backend_identity=admission.current_backend_identity,
+                    terminal_owner_epoch=idempotent_transition.owner_epoch,
+                    terminal_state_epoch=idempotent_transition.state_epoch,
+                    terminal_phase=DeploymentPhase.SERVING,
+                    completed_at=datetime.now(UTC),
+                    deployment_result=admission.terminal_result,
+                )
 
     async def verify(
         self,
@@ -335,7 +657,9 @@ class _AsyncLedger:
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...] = (),
+        allow_in_progress: bool = False,
     ) -> bool:
+        del allow_in_progress
         assert self.lock.active
         if self.records.get(pipeline_name) != (generation, manifest_hash):
             raise DeploymentLedgerError("tombstone mismatch")
@@ -354,8 +678,20 @@ class _AsyncLedger:
         manifest_hash: str,
         *,
         postgres_pipeline_ids: tuple[int, ...] = (),
+        operation_id: str,
+        expected_owner_epoch: int,
+        expected_state_epoch: int,
+        result: DeletionResult,
     ) -> AsyncIterator[None]:
         assert self.lock.active
+        assert result.operation_id == operation_id
+        transition = self.transitions[pipeline_name]
+        if (
+            transition.operation_id != operation_id
+            or transition.owner_epoch != expected_owner_epoch
+            or transition.state_epoch != expected_state_epoch
+        ):
+            raise DeploymentLedgerError("transition release authority mismatch")
         target_ids = tuple(sorted(postgres_pipeline_ids))
         if self.records.get(pipeline_name) != (generation, manifest_hash):
             raise DeploymentLedgerError("release mismatch")
@@ -369,7 +705,68 @@ class _AsyncLedger:
             for pipeline_id in target_ids:
                 self.owners.pop(pipeline_id, None)
             self.decommissioned.add(pipeline_name)
+            self.receipts[operation_id] = DeploymentCompletionReceipt(
+                operation_id=operation_id,
+                operation_kind=DeploymentOperationKind.DECOMMISSION,
+                pipeline_name=pipeline_name,
+                source_generation=transition.source_generation,
+                source_manifest_hash=transition.source_manifest_hash,
+                source_postgres_pipeline_ids=transition.source_postgres_pipeline_ids,
+                source_backend_identity=transition.source_backend_identity,
+                target_generation=transition.target_generation,
+                target_manifest_hash=transition.target_manifest_hash,
+                target_postgres_pipeline_ids=transition.target_postgres_pipeline_ids,
+                target_backend_identity=None,
+                terminal_owner_epoch=expected_owner_epoch,
+                terminal_state_epoch=expected_state_epoch + 1,
+                terminal_phase=DeploymentPhase.DECOMMISSIONED,
+                completed_at=datetime.now(UTC),
+                deletion_result=result,
+            )
+            self.transitions[pipeline_name] = replace(
+                transition,
+                phase=DeploymentPhase.DECOMMISSIONED,
+                state_epoch=expected_state_epoch + 1,
+            )
             self.releases += 1
+
+    async def begin_transition_on_connection(
+        self,
+        _connection: object,
+        *args: Any,
+        **kwargs: Any,
+    ) -> DeploymentTransition:
+        return await self.begin_transition(*args, **kwargs)
+
+    async def inspect_transition_on_connection(
+        self,
+        _connection: object,
+        pipeline_name: str,
+    ) -> DeploymentTransition | None:
+        return await self.inspect_transition(pipeline_name)
+
+    async def inspect_completion_on_connection(
+        self,
+        _connection: object,
+        operation_id: str,
+    ) -> DeploymentCompletionReceipt | None:
+        return await self.inspect_completion(operation_id)
+
+    async def advance_transition_on_connection(
+        self,
+        _connection: object,
+        *args: Any,
+        **kwargs: Any,
+    ) -> DeploymentTransition:
+        return await self.advance_transition(*args, **kwargs)
+
+    async def poison_transition_on_connection(
+        self,
+        _connection: object,
+        *args: Any,
+        **kwargs: Any,
+    ) -> DeploymentTransition:
+        return await self.poison_transition(*args, **kwargs)
 
     @asynccontextmanager
     async def admit_on_connection(
@@ -608,9 +1005,27 @@ class _Backend:
             storage_cleared=existed,
         )
 
+    def delete_exact(
+        self,
+        pipeline_name: str,
+        *,
+        expected_backend_identity: BackendPipelineIdentity,
+        clear_storage: bool,
+    ) -> DeletionResult:
+        assert expected_backend_identity == BackendPipelineIdentity(
+            self.pipeline_id,
+            self.version,
+        )
+        return self.delete(
+            pipeline_name,
+            clear_storage=clear_storage,
+            missing_ok=False,
+        )
+
     def query(self, pipeline_name: str, sql: str) -> QueryResult:
         self._thread()
-        assert self.lock.shared_active
+        assert not self.lock.active
+        assert not self.lock.shared_active
         return QueryResult(
             pipeline_name=pipeline_name,
             sql=sql,
@@ -628,6 +1043,13 @@ async def _source_schema(
     return manifest.program.source_schema_fingerprint
 
 
+def _runner_pair(max_concurrency: int = 2) -> dict[str, BoundedSyncRunner]:
+    return {
+        "runner": BoundedSyncRunner(max_concurrency),
+        "observation_runner": BoundedSyncRunner(max_concurrency),
+    }
+
+
 def _controller(
     backend: _Backend,
     lock: _AsyncLock,
@@ -638,6 +1060,9 @@ def _controller(
         [DeploymentManifest, Any | None],
         Any,
     ] = _source_schema,
+    max_backend_concurrency: int = 2,
+    backend_observation_timeout_s: float = 30.0,
+    database_timeout_s: float = 30.0,
 ) -> AsyncDeploymentController:
     resolved_resolver: Callable[[PostgresCDCConfig], Any] | None = None
     if resolver is not None:
@@ -658,7 +1083,9 @@ def _controller(
         deployment_identity_key=_IDENTITY_KEY,
         source_schema_inspector=source_schema_inspector,
         postgres_preflight_connection_resolver=resolved_resolver,
-        max_backend_concurrency=2,
+        backend_observation_timeout_s=backend_observation_timeout_s,
+        database_timeout_s=database_timeout_s,
+        **_runner_pair(max_backend_concurrency),
     )
 
 
@@ -681,6 +1108,51 @@ async def test_apply_is_idempotent_and_all_backend_work_is_offloaded() -> None:
     assert backend.worker_threads
     assert event_loop_thread not in backend.worker_threads
     assert not lock.active
+
+
+@pytest.mark.asyncio
+async def test_async_caller_keyed_apply_and_decommission_retries_use_receipts() -> None:
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    controller = _controller(backend, lock, ledger)
+    manifest = _manifest()
+    apply_operation_id = "00000000-0000-0000-0000-000000000881"
+    delete_operation_id = "00000000-0000-0000-0000-000000000882"
+
+    first = await controller.apply(manifest, operation_id=apply_operation_id)
+    backend_calls = (backend.deploy_calls, backend.status_calls)
+    repeated = await controller.apply(manifest, operation_id=apply_operation_id)
+
+    assert repeated == first
+    assert repeated.operation_id == apply_operation_id
+    assert (backend.deploy_calls, backend.status_calls) == backend_calls
+    with pytest.raises(DeploymentGenerationConflictError, match="conflicting intent"):
+        await controller.apply(
+            _manifest(generation=2),
+            operation_id=apply_operation_id,
+        )
+
+    deleted = await controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+        operation_id=delete_operation_id,
+    )
+    backend_calls = (backend.delete_calls, backend.status_calls)
+    repeated_delete = await controller.decommission(
+        manifest,
+        destructive_acknowledged=True,
+        operation_id=delete_operation_id,
+    )
+    assert repeated_delete == deleted
+    assert repeated_delete.operation_id == delete_operation_id
+    assert (backend.delete_calls, backend.status_calls) == backend_calls
+    with pytest.raises(StaleDeploymentGenerationError, match="no immutable completion"):
+        await controller.decommission(
+            manifest,
+            destructive_acknowledged=True,
+            operation_id="00000000-0000-0000-0000-000000000883",
+        )
 
 
 @pytest.mark.asyncio
@@ -712,7 +1184,7 @@ async def test_slow_backend_status_does_not_starve_event_loop_heartbeat() -> Non
 
 
 @pytest.mark.asyncio
-async def test_execute_for_manifest_holds_shared_fence_and_postverifies() -> None:
+async def test_execute_for_manifest_uses_short_shared_fences_and_postverifies() -> None:
     lock = _AsyncLock()
     ledger = _AsyncLedger(lock)
     backend = _Backend(lock)
@@ -728,8 +1200,164 @@ async def test_execute_for_manifest_holds_shared_fence_and_postverifies() -> Non
 
     assert result.rows == ({"value": 1},)
     assert backend.observation_calls >= 3
-    assert lock.shared_acquired == ["orders"]
+    assert lock.shared_acquired == ["orders", "orders"]
     assert not lock.shared_active
+
+
+@pytest.mark.parametrize("fused", (False, True))
+@pytest.mark.asyncio
+async def test_read_ledger_deadline_releases_shared_lock_before_backend_io(
+    fused: bool,
+) -> None:
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    if fused:
+        connectable = object()
+        lock.connectable = connectable
+        ledger.connectable = connectable
+    backend = _Backend(lock)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        database_timeout_s=0.01,
+    )
+    manifest = _manifest()
+    await controller.apply(manifest)
+    observations_before = backend.observation_calls
+
+    async def never_verify(*_args: Any, **_kwargs: Any) -> BackendPipelineIdentity:
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+    if fused:
+        ledger.verify_on_connection = never_verify  # type: ignore[method-assign]
+    else:
+        ledger.verify = never_verify  # type: ignore[method-assign]
+
+    with pytest.raises(
+        AsyncExecutionTimeoutError,
+        match="deployment ledger read fence",
+    ):
+        await controller.status_for_manifest(manifest)
+
+    assert lock.shared_active == 0
+    assert lock.cleanup_count >= 2
+    assert backend.observation_calls == observations_before
+
+
+@pytest.mark.asyncio
+async def test_source_inspector_deadline_remains_typed_and_releases_exclusive_lock() -> None:
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+
+    async def never_inspect(
+        _manifest: DeploymentManifest,
+        _connection: Any | None,
+    ) -> str:
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        source_schema_inspector=never_inspect,
+        database_timeout_s=0.01,
+    )
+
+    with pytest.raises(AsyncExecutionTimeoutError, match="source schema inspection"):
+        await controller.apply(_manifest())
+
+    assert lock.active is False
+    assert lock.cleanup_count == 1
+    assert backend.deploy_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_exclusive_lock_acquisition_has_a_cleanup_first_database_deadline() -> None:
+    class NeverAcquiredLock(_AsyncLock):
+        @asynccontextmanager
+        async def acquire(self, _pipeline_name: str) -> AsyncIterator[None]:
+            await anyio.sleep_forever()
+            yield
+
+    lock = NeverAcquiredLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        database_timeout_s=0.01,
+    )
+
+    with pytest.raises(AsyncExecutionTimeoutError, match="exclusive controller lock"):
+        await controller.apply(_manifest())
+
+    assert lock.active is False
+    assert backend.worker_threads == set()
+
+
+@pytest.mark.asyncio
+async def test_late_lock_acquisition_is_released_before_timeout_is_reported() -> None:
+    class CancellationSuppressingLock(_AsyncLock):
+        @asynccontextmanager
+        async def acquire(self, _pipeline_name: str) -> AsyncIterator[None]:
+            with suppress(BaseException):
+                await anyio.sleep_forever()
+            # Model a faulty driver/context manager that catches the deadline
+            # and nevertheless hands ownership to the caller.
+            self.active = True
+            try:
+                yield
+            finally:
+                self.active = False
+                self.cleanup_count += 1
+
+    lock = CancellationSuppressingLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        database_timeout_s=0.01,
+    )
+
+    with pytest.raises(AsyncExecutionTimeoutError, match="exclusive controller lock"):
+        await controller.apply(_manifest())
+
+    assert lock.active is False
+    assert lock.cleanup_count == 1
+    assert backend.deploy_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_preflight_resolver_deadline_remains_typed_and_never_deploys() -> None:
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+
+    async def never_resolve(_config: PostgresCDCConfig) -> Any:
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        resolver=never_resolve,
+        database_timeout_s=0.01,
+    )
+
+    with pytest.raises(AsyncExecutionTimeoutError, match="preflight resolution"):
+        await controller.apply(_manifest(program=_native_program()))
+
+    assert lock.active is False
+    assert lock.cleanup_count == 1
+    assert backend.deploy_calls == 0
 
 
 @pytest.mark.asyncio
@@ -854,6 +1482,118 @@ async def test_direct_asyncio_cancel_waits_for_dispatched_backend_and_commit() -
     )
     assert ledger.commits == 1
     assert lock.cleanup_count == 1
+    assert not lock.active
+
+
+@pytest.mark.asyncio
+async def test_cancelled_mutation_with_blocked_identity_cannot_be_overtaken() -> None:
+    lock = _SerialAsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    controller = _controller(
+        backend,
+        lock,
+        ledger,
+        max_backend_concurrency=1,
+    )
+    manifest = _manifest()
+    await controller.apply(manifest)
+    await controller.start(manifest, resnapshot_acknowledged=True)
+
+    identity_started = threading.Event()
+    identity_release = threading.Event()
+    backend_order: list[str] = []
+    block_next_identity = True
+    original_observation = backend.deployed_program_observation
+    original_pause = backend.pause
+    original_shutdown = backend.shutdown
+
+    def blocking_identity(
+        pipeline_name: str,
+        program: Any,
+        *,
+        deployment_identity: str | None = None,
+    ) -> BackendPipelineIdentity | None:
+        nonlocal block_next_identity
+        result = original_observation(
+            pipeline_name,
+            program,
+            deployment_identity=deployment_identity,
+        )
+        if block_next_identity:
+            block_next_identity = False
+            backend_order.append("identity-start")
+            identity_started.set()
+            assert identity_release.wait(timeout=5)
+            backend_order.append("identity-finish")
+        return result
+
+    def ordered_pause(
+        pipeline_name: str,
+        *,
+        wait: bool,
+        timeout_s: float | None,
+    ) -> LifecycleResult:
+        backend_order.append("pause")
+        return original_pause(
+            pipeline_name,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+
+    def ordered_shutdown(
+        pipeline_name: str,
+        *,
+        force: bool,
+        wait: bool,
+        timeout_s: float | None,
+    ) -> LifecycleResult:
+        backend_order.append("shutdown")
+        return original_shutdown(
+            pipeline_name,
+            force=force,
+            wait=wait,
+            timeout_s=timeout_s,
+        )
+
+    backend.deployed_program_observation = blocking_identity  # type: ignore[method-assign]
+    backend.pause = ordered_pause  # type: ignore[method-assign]
+    backend.shutdown = ordered_shutdown  # type: ignore[method-assign]
+
+    pause_task = asyncio.create_task(controller.pause(manifest))
+    assert await anyio.to_thread.run_sync(identity_started.wait, 2)
+    pause_task.cancel()
+    await anyio.lowlevel.checkpoint()
+    assert not pause_task.done()
+    assert lock.active
+
+    shutdown_task = asyncio.create_task(controller.shutdown(manifest))
+    with anyio.fail_after(2):
+        while len(lock.acquired) < 4:
+            await anyio.lowlevel.checkpoint()
+
+    assert not shutdown_task.done()
+    assert backend_order == ["identity-start"]
+    assert backend.lifecycle_calls == [LifecycleAction.START]
+
+    identity_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pause_task
+    stopped = await shutdown_task
+
+    assert stopped.state is PipelineState.STOPPED
+    assert backend_order == [
+        "identity-start",
+        "identity-finish",
+        "pause",
+        "shutdown",
+    ]
+    assert backend.lifecycle_calls == [
+        LifecycleAction.START,
+        LifecycleAction.PAUSE,
+        LifecycleAction.STOP,
+    ]
+    assert lock.cleanup_count == 4
     assert not lock.active
 
 
@@ -1029,16 +1769,21 @@ async def test_native_reset_transition_and_decommission_are_async_and_idempotent
         _config: PostgresCDCConfig,
         *,
         raise_on_error: bool,
+        timeout_s: float,
     ) -> Any:
         assert raise_on_error
+        assert timeout_s == 30.0
         await anyio.lowlevel.checkpoint()
         return preflight_report
 
     async def is_reset_async(
         _connectable: object,
         _configs: tuple[PostgresCDCConfig, ...],
+        *,
+        timeout_s: float,
     ) -> bool:
         nonlocal state_checks
+        assert timeout_s == 30.0
         state_checks += 1
         await anyio.lowlevel.checkpoint()
         return state_reset
@@ -1048,9 +1793,11 @@ async def test_native_reset_transition_and_decommission_are_async_and_idempotent
         configs: tuple[PostgresCDCConfig, ...],
         *,
         destructive_acknowledged: bool,
+        timeout_s: float,
     ) -> tuple[int, ...]:
         nonlocal state_reset, state_resets
         assert destructive_acknowledged
+        assert timeout_s == 30.0
         state_resets += 1
         state_reset = True
         await anyio.lowlevel.checkpoint()
@@ -1083,13 +1830,35 @@ async def test_native_reset_transition_and_decommission_are_async_and_idempotent
     await controller.apply(prior)
     target = _manifest(generation=2, program=program)
     state_reset = False
+    operation_id = "00000000-0000-0000-0000-000000000884"
 
     token = await controller.reset_for_resnapshot(
         prior,
         target_manifest=target,
         destructive_acknowledged=True,
+        operation_id=operation_id,
     )
-    await controller.apply(target, resnapshot_token=token)
+    active_retry_counts = (state_resets, backend.deploy_calls, backend.status_calls)
+    active_retry_token = await controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+        operation_id=operation_id,
+    )
+    assert active_retry_token._operation_id == token._operation_id
+    assert (state_resets, backend.deploy_calls, backend.status_calls) == active_retry_counts
+    applied = await controller.apply(target, resnapshot_token=active_retry_token)
+    receipt_retry_counts = (state_resets, backend.deploy_calls, backend.status_calls)
+    repeated_token = await controller.reset_for_resnapshot(
+        prior,
+        target_manifest=target,
+        destructive_acknowledged=True,
+        operation_id=operation_id,
+    )
+    repeated_apply = await controller.apply(target, resnapshot_token=repeated_token)
+    assert repeated_apply == applied
+    assert repeated_apply.operation_id == operation_id
+    assert (state_resets, backend.deploy_calls, backend.status_calls) == receipt_retry_counts
     await controller.start(
         target,
         resnapshot_acknowledged=True,
@@ -1209,6 +1978,7 @@ async def test_source_and_preflight_failures_are_redacted(
         expected_sdk_version="0.324.0",
         deployment_identity_key=_IDENTITY_KEY,
         source_schema_inspector=schema_failure,
+        **_runner_pair(),
     )
     with pytest.raises(
         ControllerCompatibilityError,
@@ -1293,8 +2063,8 @@ async def test_fused_shared_connection_keeps_lock_and_ledger_on_one_session() ->
     status = await controller.status_for_manifest(manifest)
 
     assert status.state is PipelineState.STOPPED
-    assert lock.connection_acquisitions == 1
-    assert ledger.connection_verifications == 1
+    assert lock.connection_acquisitions == 2
+    assert ledger.connection_verifications == 2
 
 
 @pytest.mark.asyncio
@@ -1441,10 +2211,12 @@ async def test_fused_exclusive_control_plane_never_borrows_a_second_connection(
         _config: PostgresCDCConfig,
         *,
         raise_on_error: bool,
+        timeout_s: float,
     ) -> Any:
         nonlocal source_connection_observations
         assert observed_connection is connection
         assert raise_on_error
+        assert timeout_s == 30.0
         connection.begin_implicit_read()
         source_connection_observations += 1
         return preflight_report
@@ -1452,9 +2224,12 @@ async def test_fused_exclusive_control_plane_never_borrows_a_second_connection(
     async def state_on_lock_connection(
         observed_connection: object,
         _configs: tuple[PostgresCDCConfig, ...],
+        *,
+        timeout_s: float,
     ) -> bool:
         nonlocal source_connection_observations
         assert observed_connection is connection
+        assert timeout_s == 30.0
         connection.begin_implicit_read()
         source_connection_observations += 1
         return state_reset
@@ -1464,10 +2239,12 @@ async def test_fused_exclusive_control_plane_never_borrows_a_second_connection(
         configs: tuple[PostgresCDCConfig, ...],
         *,
         destructive_acknowledged: bool,
+        timeout_s: float,
     ) -> tuple[int, ...]:
         nonlocal source_connection_observations, state_reset, state_resets
         assert observed_connection is connection
         assert destructive_acknowledged
+        assert timeout_s == 30.0
         assert not connection.in_transaction()
         state_reset = True
         state_resets += 1
@@ -1525,7 +2302,9 @@ async def test_fused_exclusive_control_plane_never_borrows_a_second_connection(
 
     assert lock.connection_acquisitions == 4
     assert len(ledger.admit_connections) == 4
-    assert len(ledger.verify_connections) == 1
+    # Mutations are authorized by their epoch-fenced transition/admission,
+    # while read-only verification remains reserved for prepared reads.
+    assert len(ledger.verify_connections) == 0
     assert len(ledger.tombstone_connections) == 1
     assert len(ledger.release_connections) == 1
     assert state_resets == 1
@@ -1618,7 +2397,10 @@ async def test_postgres_grouping_and_reset_failures_stay_native_async(
     async def not_reset(
         _connectable: object,
         _configs: tuple[PostgresCDCConfig, ...],
+        *,
+        timeout_s: float,
     ) -> bool:
+        assert timeout_s == 30.0
         return False
 
     monkeypatch.setattr(
@@ -1699,6 +2481,7 @@ def test_constructor_rejects_one_argument_schema_inspector_before_io() -> None:
             expected_sdk_version="0.324.0",
             deployment_identity_key=_IDENTITY_KEY,
             source_schema_inspector=lambda _manifest: "unused",  # type: ignore[arg-type]
+            **_runner_pair(),
         )
 
     with pytest.raises(TypeError, match=r"inspector.*native async"):
@@ -1709,6 +2492,7 @@ def test_constructor_rejects_one_argument_schema_inspector_before_io() -> None:
             expected_sdk_version="0.324.0",
             deployment_identity_key=_IDENTITY_KEY,
             source_schema_inspector=lambda _manifest, _connection: "unused",  # type: ignore[arg-type]
+            **_runner_pair(),
         )
 
     async def schema(
@@ -1726,6 +2510,7 @@ def test_constructor_rejects_one_argument_schema_inspector_before_io() -> None:
             deployment_identity_key=_IDENTITY_KEY,
             source_schema_inspector=schema,
             postgres_preflight_connection_resolver=lambda _config: object(),  # type: ignore[arg-type]
+            **_runner_pair(),
         )
 
     assert not lock.acquired
@@ -1741,6 +2526,11 @@ def test_constructor_rejects_one_argument_schema_inspector_before_io() -> None:
         ("ledger", "release"),
         ("ledger", "verify"),
         ("ledger", "is_decommissioned"),
+        ("ledger", "inspect_transition"),
+        ("ledger", "inspect_completion"),
+        ("ledger", "begin_transition"),
+        ("ledger", "advance_transition"),
+        ("ledger", "poison_transition"),
     ),
 )
 def test_constructor_rejects_sync_control_protocol_before_invocation(
@@ -1768,6 +2558,7 @@ def test_constructor_rejects_sync_control_protocol_before_invocation(
             expected_sdk_version="0.324.0",
             deployment_identity_key=_IDENTITY_KEY,
             source_schema_inspector=_source_schema,
+            **_runner_pair(),
         )
 
     assert calls == 0
@@ -1784,6 +2575,11 @@ def test_constructor_rejects_sync_control_protocol_before_invocation(
         ("ledger", "release_on_connection"),
         ("ledger", "verify_on_connection"),
         ("ledger", "is_decommissioned_on_connection"),
+        ("ledger", "inspect_transition_on_connection"),
+        ("ledger", "inspect_completion_on_connection"),
+        ("ledger", "begin_transition_on_connection"),
+        ("ledger", "advance_transition_on_connection"),
+        ("ledger", "poison_transition_on_connection"),
     ),
 )
 def test_constructor_rejects_sync_connection_bound_protocol_before_invocation(
@@ -1814,6 +2610,7 @@ def test_constructor_rejects_sync_connection_bound_protocol_before_invocation(
             expected_sdk_version="0.324.0",
             deployment_identity_key=_IDENTITY_KEY,
             source_schema_inspector=_source_schema,
+            **_runner_pair(),
         )
 
     assert calls == 0
@@ -1874,6 +2671,7 @@ def test_constructor_rejects_nonidentical_connectables_on_same_pool_before_io() 
                 expected_sdk_version="0.324.0",
                 deployment_identity_key=_IDENTITY_KEY,
                 source_schema_inspector=schema,
+                **_runner_pair(),
             )
 
     assert engine.connect_calls == 0
@@ -1976,6 +2774,77 @@ async def test_first_create_retry_is_reasserted_and_untracked_backend_is_refused
 
 
 @pytest.mark.asyncio
+async def test_async_apply_explicitly_takes_over_pre_dispatch_failure() -> None:
+    manifest = _manifest()
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    backend.hashes[manifest.program.name] = "f" * 64
+    backend.state = PipelineState.STOPPED
+    controller = _controller(backend, lock, ledger)
+
+    with pytest.raises(ControllerDriftError, match="untracked"):
+        await controller.apply(manifest)
+
+    transition = ledger.transitions[manifest.program.name]
+    assert transition.operation_id is not None
+    assert transition.owner_epoch is not None
+    assert transition.state_epoch is not None
+    with pytest.raises(ControllerDriftError, match="explicit takeover"):
+        await controller.apply(manifest)
+
+    backend.hashes.clear()
+    result = await controller.apply(
+        manifest,
+        resume_operation_id=transition.operation_id,
+        expected_owner_epoch=transition.owner_epoch,
+        expected_state_epoch=transition.state_epoch,
+    )
+
+    assert result.applied is True
+    assert backend.deploy_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_async_recreated_controller_can_inspect_exact_recovery_authority() -> None:
+    manifest = _manifest()
+    lock = _AsyncLock()
+    ledger = _AsyncLedger(lock)
+    backend = _Backend(lock)
+    backend.hashes[manifest.program.name] = "f" * 64
+    backend.state = PipelineState.STOPPED
+    first = _controller(backend, lock, ledger)
+
+    with pytest.raises(ControllerDriftError, match="untracked"):
+        await first.apply(manifest)
+
+    recreated = _controller(backend, lock, ledger)
+    authority = await recreated.inspect_transition(manifest.program.name)
+
+    assert authority == ledger.transitions[manifest.program.name]
+    assert authority is not None
+    assert authority.operation_id is not None
+    assert authority.owner_epoch is not None
+    assert authority.state_epoch is not None
+    assert lock.shared_active == 0
+    with pytest.raises(ControllerCompatibilityError, match="pipeline_name"):
+        await recreated.inspect_transition("bad\x00name")
+
+
+@pytest.mark.asyncio
+async def test_async_apply_recovery_authority_is_all_or_none() -> None:
+    lock = _AsyncLock()
+    controller = _controller(_Backend(lock), lock, _AsyncLedger(lock))
+
+    with pytest.raises(ControllerCompatibilityError, match="operation UUID"):
+        await controller.apply(
+            _manifest(),
+            expected_owner_epoch=1,
+            expected_state_epoch=1,
+        )
+
+
+@pytest.mark.asyncio
 async def test_normal_generation_transition_and_decommission_without_backend() -> None:
     lock = _AsyncLock()
     ledger = _AsyncLedger(lock)
@@ -2047,7 +2916,10 @@ async def test_preflight_fingerprint_and_lifecycle_schema_drift_are_rejected(
     async def is_reset(
         _connectable: object,
         _configs: tuple[PostgresCDCConfig, ...],
+        *,
+        timeout_s: float,
     ) -> bool:
+        assert timeout_s == 30.0
         return True
 
     monkeypatch.setattr(
@@ -2086,6 +2958,7 @@ async def test_preflight_fingerprint_and_lifecycle_schema_drift_are_rejected(
         expected_sdk_version="0.324.0",
         deployment_identity_key=_IDENTITY_KEY,
         source_schema_inspector=wrong_schema,
+        **_runner_pair(),
     )
     with pytest.raises(ControllerCompatibilityError, match="source schema"):
         await drift_controller.resume(manifest)
@@ -2186,8 +3059,8 @@ async def test_reset_same_generation_conflict_and_missing_verify_are_rejected() 
             destructive_acknowledged=True,
         )
 
-    ledger.verify = None  # type: ignore[method-assign]
-    with pytest.raises(ControllerCompatibilityError, match="ledger verification"):
+    ledger.begin_transition = None  # type: ignore[method-assign]
+    with pytest.raises(ControllerCompatibilityError, match="durable transition"):
         await controller.reset_for_resnapshot(
             native,
             target_manifest=native,
@@ -2200,7 +3073,6 @@ async def test_decommission_capability_source_and_backend_drift_guards() -> None
     manifest = _manifest()
     for missing_method, message in (
         ("release", "atomic ledger release"),
-        ("verify", "ledger verification"),
         ("is_decommissioned", "tombstone recovery"),
     ):
         lock = _AsyncLock()
@@ -2233,6 +3105,7 @@ async def test_decommission_capability_source_and_backend_drift_guards() -> None
         expected_sdk_version="0.324.0",
         deployment_identity_key=_IDENTITY_KEY,
         source_schema_inspector=wrong_schema,
+        **_runner_pair(),
     )
     with pytest.raises(ControllerCompatibilityError, match="source schema"):
         await source_drift_controller.decommission(
@@ -2350,6 +3223,7 @@ async def test_apply_schema_missing_identity_and_backend_result_guards() -> None
         expected_sdk_version="0.324.0",
         deployment_identity_key=_IDENTITY_KEY,
         source_schema_inspector=wrong_schema,
+        **_runner_pair(),
     )
     with pytest.raises(ControllerCompatibilityError, match="source schema"):
         await controller.apply(manifest)

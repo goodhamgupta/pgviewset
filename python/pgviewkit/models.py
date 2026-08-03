@@ -1249,6 +1249,13 @@ class DeploymentResult(FrozenModel):
     """Successful creation or replacement of a compiled program."""
 
     pipeline_name: str
+    operation_id: str | None = Field(
+        default=None,
+        pattern=(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+            r"[0-9a-f]{4}-[0-9a-f]{12}$"
+        ),
+    )
     deployment_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     backend_pipeline_id: str | None = Field(
         default=None,
@@ -1275,6 +1282,13 @@ class DeletionResult(FrozenModel):
     """Successful, idempotence-aware pipeline deletion."""
 
     pipeline_name: str
+    operation_id: str | None = Field(
+        default=None,
+        pattern=(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+            r"[0-9a-f]{4}-[0-9a-f]{12}$"
+        ),
+    )
     existed: bool
     storage_cleared: bool
 
