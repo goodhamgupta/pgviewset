@@ -43,10 +43,20 @@ a waiver.
 
 The first six-shard run at commit `84127d0` completed all shards and exact
 18-file assembly successfully in 17 minutes 12 seconds. The isolated tutorial
-09 and tutorial 11 cases passed, so their earlier failures are not deterministic
-on fresh stacks. This is consistent with shared-state or resource interference
-but does not prove a root cause or erase the recorded combined-workload
-liveness failure. No retry was counted as replacement evidence.
+09 and tutorial 11 cases passed, showing that their earlier failures were not
+deterministic. That single pass did not prove a root cause or erase the recorded
+combined-workload liveness failure. No retry was counted as replacement
+evidence.
+
+A subsequent six-shard run at commit `3e3daac` reused the same immutable image
+on six fresh stacks and finished in 18 minutes 22 seconds. Chinook, the safe
+subset, and tutorials 10, 11, and 12 passed. Tutorial 09 independently failed
+after 2,500 committed inputs: `t02_record_count` remained at 2,000 for 267.64
+seconds across 734 observations. Its test took 616.23 seconds and its complete
+shard job took 12 minutes 50 seconds. The assembler rejected the incomplete
+five-of-six result, as required. This fresh-stack recurrence means retained
+prior-test state is not a sufficient explanation for the liveness defect; the
+overlay remains known broken and no retry substitutes for the failed evidence.
 
 The maintained stock-profile E2E case
 `test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows`
