@@ -1654,17 +1654,35 @@ prevents overlapping logical pipelines.
 
 An application can expose a dependency provider that returns the
 lifespan-owned service. Native async SQLAlchemy work remains on the event loop;
-only synchronous Feldera SDK calls enter bounded workers. Request cancellation
-cannot forcibly interrupt an already-running SDK call. The runner dispatches a
-child, retains its limiter token until the child actually returns, completion-
-shields post-verification and cleanup, and surfaces cancellation only after
-that protocol finishes. `abandon_on_cancel=false` is necessary but not by
-itself sufficient because a direct `asyncio.Task.cancel()` can otherwise strike
-the next awaited ledger commit or unlock. Subscription calls likewise retain
-their dedicated limiter token until the SDK read and public close operations
-return. Operators therefore MUST configure SDK and reverse-proxy read
-timeouts; a silent upstream transport has no stronger in-process cancellation
-bound. Timeout errors remain differentiated from backend unavailability.
+only synchronous Feldera SDK calls enter bounded workers. Every unary status,
+query, and pre/post deployment probe has one positive finite service
+observation deadline. The deadline includes waiting for bounded worker
+capacity. Deadline or request cancellation abandons the read waiter, not the
+live synchronous SDK thread: that worker retains its limiter token until it
+actually returns. A silent transport can therefore consume only the configured
+finite worker capacity; later observations fail at their own deadline instead
+of creating unbounded threads. A timed-out result is discarded, its SDK details
+are not attached to the public exception, and FastAPI maps the stable timeout
+to 504 rather than backend unavailability.
+
+Resource-owning calls have a different cancellation contract. Subscription
+construction, blocking `next()`, iterator close, controller mutation, ledger
+finalization, and lock release use cleanup-safe execution and cannot be
+detached after ownership is acquired. Subscription SDK calls retain their
+dedicated limiter token until read/close returns. Native-async verifier and
+read-fence callbacks receive cooperative cleanup-first cancellation at the
+same observation deadline; a prepared controller MUST consequently dispatch
+its synchronous read-only SDK observations in abandonable observation mode,
+not through its mutation-safe runner. No outer async deadline may detach a
+callback while it holds a database session or shared deployment lock. Direct
+`asyncio.Task.cancel()` and AnyIO cancellation may release an observation
+waiter, while mutation and resource cleanup remain completion-shielded.
+
+Operators MUST still configure SDK, reverse-proxy, and subscription transport
+timeouts. Service `drain` and `aclose` accept either `None` or a positive finite
+deadline and reject booleans, NaN, infinities, zero, and negative values before
+changing lifecycle state. Timeout errors remain differentiated from backend
+unavailability.
 
 ### 10.3 Suggested HTTP mapping
 

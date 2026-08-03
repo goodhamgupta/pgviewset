@@ -9,15 +9,181 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
-from functools import partial
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from enum import StrEnum
 from math import inf
+from threading import Lock
 from types import TracebackType
 from typing import Any, TypeVar, cast
 
 import anyio
 
 T = TypeVar("T")
+_UNSET = object()
+
+
+class AsyncExecutionState(StrEnum):
+    """Monotonic lifecycle for a bounded synchronous execution budget."""
+
+    OPEN = "open"
+    DRAINING = "draining"
+    CLOSED = "closed"
+
+
+class AsyncExecutionClosedError(RuntimeError):
+    """A draining or closed execution budget rejected new work."""
+
+    def __init__(self, state: AsyncExecutionState) -> None:
+        super().__init__(f"async execution resource is {state.value}")
+        self.state = state
+
+
+class AsyncExecutionTimeoutError(TimeoutError):
+    """An observation or runner close exceeded its finite deadline."""
+
+    def __init__(
+        self,
+        *,
+        operation: str,
+        timeout_s: float,
+        active_workers: int,
+        active_operations: int = 0,
+    ) -> None:
+        super().__init__(
+            f"{operation} exceeded its {timeout_s:g}s deadline "
+            f"with {active_workers} live worker(s) and "
+            f"{active_operations} admitted operation(s)"
+        )
+        self.operation = operation
+        self.timeout_s = timeout_s
+        self.active_workers = active_workers
+        self.active_operations = active_operations
+
+
+def _positive_finite_timeout(value: Any, *, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive finite number")
+    try:
+        normalized = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label} must be a positive finite number") from None
+    if not 0 < normalized < inf:
+        raise ValueError(f"{label} must be a positive finite number")
+    return normalized
+
+
+class _RunnerWorkerLease:
+    """Atomically transfer one runner admission to a worker thread."""
+
+    __slots__ = ("_lock", "_state")
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._state = "admitted"
+
+    def start(self) -> bool:
+        """Return false when cancellation released the admission first."""
+
+        with self._lock:
+            if self._state == "released":
+                return False
+            if self._state != "admitted":  # pragma: no cover - internal invariant
+                raise RuntimeError("bounded runner worker started more than once")
+            self._state = "active"
+            return True
+
+    def release_before_start(self) -> bool:
+        """Claim release ownership only while no worker has started."""
+
+        with self._lock:
+            if self._state != "admitted":
+                return False
+            self._state = "released"
+            return True
+
+    def finish(self) -> bool:
+        """Claim release ownership after a worker finishes."""
+
+        with self._lock:
+            if self._state == "released":
+                return False
+            if self._state != "active":  # pragma: no cover - internal invariant
+                raise RuntimeError("bounded runner worker finished before starting")
+            self._state = "released"
+            return True
+
+
+class AsyncOperationGate:
+    """Prevent close from interrupting an admitted multi-step async protocol."""
+
+    __slots__ = ("_active_operations", "_idle_event", "_state", "_state_lock")
+
+    def __init__(self) -> None:
+        self._state = AsyncExecutionState.OPEN
+        self._state_lock = Lock()
+        self._active_operations = 0
+        self._idle_event: anyio.Event | None = None
+
+    @property
+    def state(self) -> AsyncExecutionState:
+        with self._state_lock:
+            return self._state
+
+    @property
+    def active_operations(self) -> int:
+        with self._state_lock:
+            return self._active_operations
+
+    def ensure_open(self) -> None:
+        with self._state_lock:
+            state = self._state
+        if state is not AsyncExecutionState.OPEN:
+            raise AsyncExecutionClosedError(state)
+
+    def _enter(self) -> None:
+        with self._state_lock:
+            if self._state is not AsyncExecutionState.OPEN:
+                raise AsyncExecutionClosedError(self._state)
+            if self._active_operations == 0:
+                self._idle_event = anyio.Event()
+            self._active_operations += 1
+
+    def _leave(self) -> None:
+        idle_event: anyio.Event | None = None
+        with self._state_lock:
+            if self._active_operations < 1:  # pragma: no cover - internal invariant
+                raise RuntimeError("async operation gate accounting underflow")
+            self._active_operations -= 1
+            if self._active_operations == 0:
+                idle_event = self._idle_event
+        if idle_event is not None:
+            idle_event.set()
+
+    @asynccontextmanager
+    async def admit(self) -> AsyncIterator[None]:
+        """Admit one whole public protocol, or reject after close starts."""
+
+        self._enter()
+        try:
+            yield
+        finally:
+            self._leave()
+
+    def begin_draining(self) -> tuple[int, anyio.Event | None]:
+        """Reject new protocols and return the current idle generation."""
+
+        with self._state_lock:
+            if self._state is AsyncExecutionState.CLOSED:
+                return 0, None
+            self._state = AsyncExecutionState.DRAINING
+            return self._active_operations, self._idle_event
+
+    def mark_closed(self) -> None:
+        with self._state_lock:
+            if self._active_operations:
+                raise RuntimeError("cannot close an async operation gate with active protocols")
+            self._state = AsyncExecutionState.CLOSED
 
 
 async def complete_async_call(function: Callable[[], Awaitable[T]]) -> T:
@@ -92,6 +258,38 @@ async def complete_async_call(function: Callable[[], Awaitable[T]]) -> T:
         raise caller_cancel
 
 
+async def run_async_call_with_deadline(
+    function: Callable[[], Awaitable[T]],
+    *,
+    timeout_s: float,
+    operation: str,
+) -> T:
+    """Cancel a native-async observation at a finite cleanup-first deadline.
+
+    The observed coroutine owns its database/session cleanup. A deadline sends
+    cooperative cancellation through that coroutine and raises the typed error
+    only after its cancellation-safe cleanup has returned. Unlike a synchronous
+    worker observation, no task is abandoned in the background.
+    """
+
+    deadline = _positive_finite_timeout(timeout_s, label="timeout_s")
+    if not isinstance(operation, str) or not operation.strip():
+        raise ValueError("operation must be a non-empty string")
+    scope = anyio.move_on_after(deadline)
+    result: T | object = _UNSET
+    with scope:
+        result = await function()
+    if scope.cancel_called:
+        raise AsyncExecutionTimeoutError(
+            operation=operation.strip(),
+            timeout_s=deadline,
+            active_workers=0,
+        ) from None
+    if result is _UNSET:  # pragma: no cover - defensive AnyIO invariant
+        raise RuntimeError("native-async observation exited without a result or deadline")
+    return cast(T, result)
+
+
 class BoundedSyncRunner:
     """Run synchronous calls without abandoning live worker threads.
 
@@ -102,20 +300,116 @@ class BoundedSyncRunner:
     async database verification and cleanup.
     """
 
-    __slots__ = ("_limiter", "_thread_limiter")
+    __slots__ = (
+        "_active_workers",
+        "_idle_event",
+        "_limiter",
+        "_max_concurrency",
+        "_state",
+        "_state_lock",
+        "_thread_limiter",
+    )
 
     def __init__(self, max_concurrency: int) -> None:
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int):
+            raise TypeError("max_concurrency must be an integer")
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be positive")
-        self._limiter = anyio.CapacityLimiter(max_concurrency)
-        # Capacity is acquired by the calling task before dispatch.  The
-        # worker-owning child task therefore needs a non-contending limiter
-        # instead of trying to acquire the same token a second time.
+        self._max_concurrency = max_concurrency
+        # Semaphore permits are deliberately not task-owned. An observation
+        # waiter may time out or be cancelled while its worker continues; the
+        # worker releases the permit on the event-loop thread only when it has
+        # actually stopped touching caller-owned resources.
+        self._limiter = anyio.Semaphore(max_concurrency)
         self._thread_limiter = anyio.CapacityLimiter(inf)
+        self._state = AsyncExecutionState.OPEN
+        self._state_lock = Lock()
+        self._active_workers = 0
+        self._idle_event: anyio.Event | None = None
 
     @property
     def max_concurrency(self) -> int:
-        return int(self._limiter.total_tokens)
+        return self._max_concurrency
+
+    @property
+    def state(self) -> AsyncExecutionState:
+        with self._state_lock:
+            return self._state
+
+    @property
+    def active_workers(self) -> int:
+        with self._state_lock:
+            return self._active_workers
+
+    async def _admit(self) -> _RunnerWorkerLease:
+        with self._state_lock:
+            state = self._state
+        if state is not AsyncExecutionState.OPEN:
+            raise AsyncExecutionClosedError(state)
+
+        await self._limiter.acquire()
+        with self._state_lock:
+            if self._state is not AsyncExecutionState.OPEN:
+                state = self._state
+                self._limiter.release()
+                raise AsyncExecutionClosedError(state)
+            if self._active_workers == 0:
+                # AnyIO events are one-shot. Allocate a new idle generation
+                # when the first worker of a new generation is admitted.
+                self._idle_event = anyio.Event()
+            self._active_workers += 1
+        return _RunnerWorkerLease()
+
+    def _worker_finished(self) -> None:
+        """Release one live-worker permit on the event-loop thread."""
+
+        idle_event: anyio.Event | None = None
+        with self._state_lock:
+            if self._active_workers < 1:
+                raise RuntimeError("bounded runner worker accounting underflow")
+            self._active_workers -= 1
+            if self._active_workers == 0:
+                idle_event = self._idle_event
+        self._limiter.release()
+        if idle_event is not None:
+            idle_event.set()
+
+    def _begin_draining(self) -> tuple[int, anyio.Event | None]:
+        """Reject new calls and return the current idle generation."""
+
+        with self._state_lock:
+            if self._state is AsyncExecutionState.CLOSED:
+                return 0, None
+            self._state = AsyncExecutionState.DRAINING
+            return self._active_workers, self._idle_event
+
+    def _invoke_worker(
+        self,
+        lease: _RunnerWorkerLease,
+        function: Callable[..., T],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> T:
+        if not lease.start():
+            # The waiter was cancelled before the worker began. Do not execute
+            # caller code after its bounded admission was released.
+            raise AsyncExecutionClosedError(AsyncExecutionState.DRAINING)
+        try:
+            result = function(*args, **kwargs)
+            if inspect.isawaitable(result):
+                close = getattr(result, "close", None)
+                cancel = getattr(result, "cancel", None)
+                if callable(close):
+                    close()
+                elif callable(cancel):
+                    cancel()
+                raise TypeError("a bounded synchronous call returned an awaitable")
+            return result
+        finally:
+            # This callback is synchronous and therefore cannot be interrupted
+            # halfway through releasing capacity and notifying close waiters.
+            if lease.finish():
+                anyio.from_thread.run_sync(self._worker_finished)
 
     async def run(
         self,
@@ -126,30 +420,122 @@ class BoundedSyncRunner:
     ) -> T:
         # Waiting for bounded capacity remains cancellable. Once dispatched, a
         # child owns the worker call across AnyIO and repeated direct asyncio
-        # cancellation.
-        await self._limiter.acquire()
+        # cancellation. This is the mutation-safe execution mode.
+        lease = await self._admit()
 
         async def invoke() -> T:
-            return await anyio.to_thread.run_sync(
-                partial(function, *args, **kwargs),
-                limiter=self._thread_limiter,
-                abandon_on_cancel=False,
-            )
+            try:
+                return await anyio.to_thread.run_sync(
+                    self._invoke_worker,
+                    lease,
+                    function,
+                    args,
+                    kwargs,
+                    limiter=self._thread_limiter,
+                    abandon_on_cancel=False,
+                )
+            finally:
+                if lease.release_before_start():
+                    self._worker_finished()
 
         try:
-            result = await complete_async_call(invoke)
+            return await complete_async_call(invoke)
         finally:
-            self._limiter.release()
+            # Covers cancellation before ``complete_async_call`` starts its
+            # child. The lease arbitration prevents double release if the
+            # worker won the handoff concurrently.
+            if lease.release_before_start():
+                self._worker_finished()
 
-        if inspect.isawaitable(result):
-            close = getattr(result, "close", None)
-            cancel = getattr(result, "cancel", None)
-            if callable(close):
-                close()
-            elif callable(cancel):
-                cancel()
-            raise TypeError("a bounded synchronous call returned an awaitable")
-        return result
+    async def run_observation(
+        self,
+        function: Callable[..., T],
+        /,
+        *args: Any,
+        timeout_s: float,
+        operation: str = "observation",
+        **kwargs: Any,
+    ) -> T:
+        """Run a read-only call with a finite caller deadline.
+
+        Deadline or caller cancellation abandons only the awaiter. The worker
+        keeps its permit until ``function`` really returns, so a blackholed
+        transport cannot create unbounded background work or consume a mutation
+        runner's independent capacity budget.
+        """
+
+        deadline = _positive_finite_timeout(timeout_s, label="timeout_s")
+        if not isinstance(operation, str) or not operation.strip():
+            raise ValueError("operation must be a non-empty string")
+
+        scope = anyio.move_on_after(deadline)
+        lease: _RunnerWorkerLease | None = None
+        result: T | object = _UNSET
+        with scope:
+            lease = await self._admit()
+            try:
+                result = await anyio.to_thread.run_sync(
+                    self._invoke_worker,
+                    lease,
+                    function,
+                    args,
+                    kwargs,
+                    limiter=self._thread_limiter,
+                    abandon_on_cancel=True,
+                )
+            finally:
+                if lease.release_before_start():
+                    self._worker_finished()
+        if scope.cancel_called:
+            raise AsyncExecutionTimeoutError(
+                operation=operation.strip(),
+                timeout_s=deadline,
+                active_workers=self.active_workers,
+            ) from None
+        if result is _UNSET:  # pragma: no cover - defensive AnyIO invariant
+            raise RuntimeError("observation exited without a result or deadline")
+        return cast(T, result)
+
+    async def aclose(self, *, timeout_s: float = 30.0) -> None:
+        """Reject new calls and close only after every live worker exits.
+
+        A timeout leaves the runner in ``DRAINING``. It does not release live
+        permits, cancel threads, or report a false ``CLOSED`` state. Calling
+        ``aclose`` again after the worker returns completes the transition.
+        """
+
+        deadline = _positive_finite_timeout(timeout_s, label="timeout_s")
+        active, idle_event = self._begin_draining()
+        with self._state_lock:
+            if self._state is AsyncExecutionState.CLOSED:
+                return
+            if active == 0:
+                self._state = AsyncExecutionState.CLOSED
+                return
+        if idle_event is None:  # pragma: no cover - guarded by active accounting
+            raise RuntimeError("bounded runner has active workers without an idle event")
+
+        scope = anyio.move_on_after(deadline)
+        with scope:
+            await idle_event.wait()
+        if scope.cancel_called:
+            raise AsyncExecutionTimeoutError(
+                operation="close",
+                timeout_s=deadline,
+                active_workers=self.active_workers,
+            ) from None
+        with self._state_lock:
+            if self._active_workers:
+                raise RuntimeError("bounded runner close lost its idle invariant")
+            self._state = AsyncExecutionState.CLOSED
 
 
-__all__ = ["BoundedSyncRunner", "complete_async_call"]
+__all__ = [
+    "AsyncExecutionClosedError",
+    "AsyncExecutionState",
+    "AsyncExecutionTimeoutError",
+    "AsyncOperationGate",
+    "BoundedSyncRunner",
+    "complete_async_call",
+    "run_async_call_with_deadline",
+]

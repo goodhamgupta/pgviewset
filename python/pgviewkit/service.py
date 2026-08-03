@@ -28,10 +28,16 @@ from uuid import UUID
 
 import anyio
 
-from ._async import BoundedSyncRunner, complete_async_call
+from ._async import (
+    AsyncExecutionTimeoutError,
+    BoundedSyncRunner,
+    complete_async_call,
+    run_async_call_with_deadline,
+)
 from .backend import Backend
 from .compiler import quote_identifier, quote_sql_string
 from .errors import (
+    BackendTimeoutError,
     InvalidPipelineStateError,
     ServiceLifecycleError,
     StreamingWorkerOwnershipError,
@@ -162,6 +168,30 @@ def _invoke_sync(
         function(*args, **kwargs),
         operation="synchronous service operation",
     )
+
+
+def _positive_finite_timeout(value: Any, *, label: str) -> float:
+    """Normalize a public timeout without accepting booleans or infinities."""
+
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive finite number")
+    try:
+        normalized = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label} must be a positive finite number") from None
+    if not math.isfinite(normalized) or normalized <= 0:
+        raise ValueError(f"{label} must be a positive finite number")
+    return normalized
+
+
+def _optional_positive_finite_timeout(
+    value: Any | None,
+    *,
+    label: str,
+) -> float | None:
+    if value is None:
+        return None
+    return _positive_finite_timeout(value, label=label)
 
 
 class PGViewServiceState(StrEnum):
@@ -465,6 +495,7 @@ class PGViewService:
         view_names: set[str] | frozenset[str] | tuple[str, ...],
         max_concurrency: int = 16,
         max_subscription_concurrency: int = 16,
+        observation_timeout_s: float = 30.0,
         subscription_queue_capacity: int = 64,
         subscription_backpressure_timeout_s: float | None = 30.0,
         streaming_worker_ownership: StreamingWorkerOwnership | None = None,
@@ -482,11 +513,14 @@ class PGViewService:
             raise ValueError("max_subscription_concurrency must be positive")
         if subscription_queue_capacity < 2:
             raise ValueError("subscription_queue_capacity must be at least 2")
-        if (
-            subscription_backpressure_timeout_s is not None
-            and subscription_backpressure_timeout_s <= 0
-        ):
-            raise ValueError("subscription_backpressure_timeout_s must be positive")
+        observation_timeout_s = _positive_finite_timeout(
+            observation_timeout_s,
+            label="observation_timeout_s",
+        )
+        subscription_backpressure_timeout_s = _optional_positive_finite_timeout(
+            subscription_backpressure_timeout_s,
+            label="subscription_backpressure_timeout_s",
+        )
         if streaming_worker_ownership is not None and not isinstance(
             streaming_worker_ownership, StreamingWorkerOwnership
         ):
@@ -546,6 +580,7 @@ class PGViewService:
         self._async_deployment_verifier = async_deployment_verifier
         self._async_deployment_executor = async_deployment_executor
         self._runner = BoundedSyncRunner(max_concurrency)
+        self._observation_timeout_s = observation_timeout_s
         # A subscription permit spans the complete iterator lifetime, including
         # backend construction and close. A semaphore is deliberately used
         # here because an async generator may be resumed or closed by a task
@@ -638,8 +673,7 @@ class PGViewService:
     async def drain(self, *, timeout_s: float | None = None) -> None:
         """Reject new work, signal streams, and await admitted operations."""
 
-        if timeout_s is not None and timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
+        timeout_s = _optional_positive_finite_timeout(timeout_s, label="timeout_s")
         async with self._lifecycle_condition:
             if self._lifecycle is PGViewServiceState.CLOSED:
                 return
@@ -666,8 +700,7 @@ class PGViewService:
         database resources are never closed by this service.
         """
 
-        if timeout_s is not None and timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
+        timeout_s = _optional_positive_finite_timeout(timeout_s, label="timeout_s")
         started_at = anyio.current_time()
         async with self._lifecycle_condition:
             if self._lifecycle is PGViewServiceState.CLOSED:
@@ -722,8 +755,87 @@ class PGViewService:
         await complete_async_call(finish_close)
 
     async def _call(self, function: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        """Run a resource-owning synchronous call through cleanup-safe cancellation."""
+
         operation = partial(_invoke_sync, function, args, kwargs)
         return await self._runner.run(operation)
+
+    def _observation_timeout_error(self, *, operation: str) -> BackendTimeoutError:
+        """Return a stable timeout without retaining SDK or callback details."""
+
+        error = BackendTimeoutError(
+            "backend observation exceeded its deadline (details redacted)",
+            operation=operation,
+            pipeline_name=self.program.name,
+            retryable=True,
+        )
+        error.__cause__ = None
+        error.__context__ = None
+        error.__suppress_context__ = True
+        return error
+
+    async def _observation_call_with_runner(
+        self,
+        runner: BoundedSyncRunner,
+        function: Callable[..., T],
+        /,
+        *args: Any,
+        operation: str,
+        **kwargs: Any,
+    ) -> T:
+        """Run one abandonable read while retaining live-worker capacity."""
+
+        timed_out = False
+        try:
+            return await runner.run_observation(
+                function,
+                *args,
+                timeout_s=self._observation_timeout_s,
+                operation=operation,
+                **kwargs,
+            )
+        except AsyncExecutionTimeoutError:
+            timed_out = True
+        if not timed_out:  # pragma: no cover - exception control-flow invariant
+            raise RuntimeError("observation timeout normalization lost its failure")
+        raise self._observation_timeout_error(operation=operation) from None
+
+    async def _observation_call(
+        self,
+        function: Callable[..., T],
+        /,
+        *args: Any,
+        operation: str,
+        **kwargs: Any,
+    ) -> T:
+        return await self._observation_call_with_runner(
+            self._runner,
+            function,
+            *args,
+            operation=operation,
+            **kwargs,
+        )
+
+    async def _async_observation_call(
+        self,
+        function: Callable[[], Awaitable[T]],
+        *,
+        operation: str,
+    ) -> T:
+        """Bound a native-async read, allowing its cancellation cleanup to finish."""
+
+        timed_out = False
+        try:
+            return await run_async_call_with_deadline(
+                function,
+                timeout_s=self._observation_timeout_s,
+                operation=operation,
+            )
+        except AsyncExecutionTimeoutError:
+            timed_out = True
+        if not timed_out:  # pragma: no cover - exception control-flow invariant
+            raise RuntimeError("async observation timeout normalization lost its failure")
+        raise self._observation_timeout_error(operation=operation) from None
 
     async def _subscription_call(
         self,
@@ -761,15 +873,36 @@ class PGViewService:
         /,
         *args: Any,
         subscription: bool = False,
+        observation_operation: str | None = None,
         **kwargs: Any,
     ) -> T:
         operation = partial(function, *args, **kwargs)
-        if self._async_deployment_executor is not None:
-            return _require_sync_result(
-                cast(T, await self._async_deployment_executor(operation)),
-                operation="async_deployment_executor",
-            )
+        async_executor = self._async_deployment_executor
+        if async_executor is not None:
+
+            async def execute() -> T:
+                return _require_sync_result(
+                    cast(T, await async_executor(operation)),
+                    operation="async_deployment_executor",
+                )
+
+            if observation_operation is not None:
+                return await self._async_observation_call(
+                    execute,
+                    operation=observation_operation,
+                )
+            return await execute()
         runner = self._subscription_call if subscription else self._call
+        if observation_operation is not None:
+            selected_runner = self._subscription_runner if subscription else self._runner
+            return await self._observation_call_with_runner(
+                selected_runner,
+                self._guarded_sync_call,
+                function,
+                *args,
+                operation=observation_operation,
+                **kwargs,
+            )
         return await runner(self._guarded_sync_call, function, *args, **kwargs)
 
     async def _guarded_subscription_probe(self) -> PipelineStatus:
@@ -794,6 +927,7 @@ class PGViewService:
             self.backend.status,
             self.program.name,
             subscription=subscription,
+            observation_operation=operation,
         )
         if status.state not in allowed_states:
             raise InvalidPipelineStateError(
@@ -1225,15 +1359,31 @@ class PGViewService:
                 pipeline_name=self.program.name,
                 action=OperationAction.STATUS,
             ) as span:
-                if self._async_deployment_verifier is not None:
-                    result = _require_sync_result(
-                        await self._async_deployment_verifier(),
-                        operation="async_deployment_verifier",
+                result: PipelineStatus
+                async_verifier = self._async_deployment_verifier
+                if async_verifier is not None:
+
+                    async def verify() -> PipelineStatus:
+                        return _require_sync_result(
+                            await async_verifier(),
+                            operation="async_deployment_verifier",
+                        )
+
+                    result = await self._async_observation_call(
+                        verify,
+                        operation="status",
                     )
                 elif self._deployment_verifier is not None:
-                    result = await self._call(self._deployment_verifier)
+                    result = await self._observation_call(
+                        self._deployment_verifier,
+                        operation="status",
+                    )
                 else:
-                    result = await self._call(self.backend.status, self.program.name)
+                    result = await self._observation_call(
+                        self.backend.status,
+                        self.program.name,
+                        operation="status",
+                    )
                 span.annotate(state=result.state.value)
                 return result
 
@@ -1301,10 +1451,11 @@ class PGViewService:
                 )
                 result = cast(
                     QueryResult,
-                    await self._call(
+                    await self._observation_call(
                         self.backend.query,
                         self.program.name,
                         sql,
+                        operation="query",
                     ),
                 )
                 await self._guarded_read_probe(
@@ -1354,8 +1505,7 @@ class PGViewService:
         ``overflow`` and ``resync_required`` records and terminates that client.
         """
 
-        if timeout_s is not None and timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
+        timeout_s = _optional_positive_finite_timeout(timeout_s, label="timeout_s")
         if max_batches is not None and max_batches <= 0:
             raise ValueError("max_batches must be positive")
         self._require_streaming_worker_owner()

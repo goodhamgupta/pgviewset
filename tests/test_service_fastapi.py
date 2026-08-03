@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocketDisconnect
 
-from pgviewkit._async import AsyncExecutionState
+from pgviewkit._async import AsyncExecutionState, BoundedSyncRunner
 from pgviewkit.compiler import compile_pipeline
 from pgviewkit.controller import (
     ControllerCompatibilityError,
@@ -283,6 +283,36 @@ class _BlockingStatusBackend(_Backend):
                 self.active_status_calls -= 1
 
 
+@dataclass
+class _BlockingQueryObservationBackend(_Backend):
+    query_entered: threading.Event = field(default_factory=threading.Event)
+    query_release: threading.Event = field(default_factory=threading.Event)
+    query_invocations: int = 0
+
+    def query(self, pipeline_name: str, sql: str) -> QueryResult:
+        self.query_invocations += 1
+        self.query_entered.set()
+        if not self.query_release.wait(timeout=5):
+            raise RuntimeError("test query observation was not released")
+        return super().query(pipeline_name, sql)
+
+
+@dataclass
+class _BlockingProbeBackend(_Backend):
+    block_status_call: int = 1
+    status_entered: threading.Event = field(default_factory=threading.Event)
+    status_release: threading.Event = field(default_factory=threading.Event)
+    status_calls: int = 0
+
+    def status(self, pipeline_name: str) -> PipelineStatus:
+        self.status_calls += 1
+        if self.status_calls == self.block_status_call:
+            self.status_entered.set()
+            if not self.status_release.wait(timeout=5):
+                raise RuntimeError("test guarded probe was not released")
+        return super().status(pipeline_name)
+
+
 class _BlockingCloseIterator(Iterator[SubscriptionBatch]):
     def __init__(self) -> None:
         self._remaining = 1
@@ -367,6 +397,7 @@ def _service(
     deployment_executor: Callable[[Callable[[], Any]], Any] | None = None,
     async_deployment_verifier: Callable[[], Awaitable[PipelineStatus]] | None = None,
     async_deployment_executor: (Callable[[Callable[[], Any]], Awaitable[Any]] | None) = None,
+    observation_timeout_s: float = 30.0,
     subscription_queue_capacity: int = 64,
     subscription_backpressure_timeout_s: float | None = 30.0,
     streaming_worker_ownership: StreamingWorkerOwnership | None = _STREAM_OWNER,
@@ -377,6 +408,7 @@ def _service(
         view_names={"artist_sales", 'odd"name'},
         max_concurrency=2,
         max_subscription_concurrency=2,
+        observation_timeout_s=observation_timeout_s,
         subscription_queue_capacity=subscription_queue_capacity,
         subscription_backpressure_timeout_s=subscription_backpressure_timeout_s,
         streaming_worker_ownership=streaming_worker_ownership,
@@ -828,6 +860,30 @@ def test_service_construction_validates_bounded_worker_and_allowlist() -> None:
     assert not hasattr(service, "delete")
 
 
+@pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan"), True])
+def test_service_rejects_invalid_default_observation_deadline(timeout_s: float) -> None:
+    with pytest.raises(ValueError, match=r"observation_timeout_s.*positive finite"):
+        _service(observation_timeout_s=timeout_s)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+@pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan"), True])
+async def test_drain_and_close_reject_invalid_deadlines_before_state_change(
+    anyio_backend: str,
+    timeout_s: float,
+) -> None:
+    service = _service()
+
+    with pytest.raises(ValueError, match=r"timeout_s.*positive finite"):
+        await service.drain(timeout_s=timeout_s)
+    with pytest.raises(ValueError, match=r"timeout_s.*positive finite"):
+        await service.aclose(timeout_s=timeout_s)
+
+    assert service.state is PGViewServiceState.OPEN
+    await service.aclose(timeout_s=1)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "ownership",
@@ -921,6 +977,17 @@ async def test_dynamic_sync_callback_mode_errors_close_returned_coroutines(
     with pytest.raises(TypeError, match="returned an awaitable"):
         await _service(backend, deployment_verifier=disguised_verifier).status()
 
+    async def nested_async_verifier() -> Any:
+        result = accidental_async_result()
+        returned_coroutines.append(result)
+        return result
+
+    with pytest.raises(TypeError, match="returned an awaitable"):
+        await _service(
+            backend,
+            async_deployment_verifier=nested_async_verifier,
+        ).status()
+
     def disguised_executor(_operation: Callable[[], Any]) -> Any:
         result = accidental_async_result()
         returned_coroutines.append(result)
@@ -970,6 +1037,120 @@ async def test_async_deployment_callbacks_are_awaited_on_loop_and_sdk_stays_off_
     assert executor_threads == [loop_thread, loop_thread]
     assert backend.worker_threads
     assert all(thread != loop_thread for thread in backend.worker_threads)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_native_async_status_callback_has_cleanup_first_finite_deadline(
+    anyio_backend: str,
+) -> None:
+    verifier_entered = anyio.Event()
+    verifier_cleaned = anyio.Event()
+
+    async def verifier() -> PipelineStatus:
+        try:
+            verifier_entered.set()
+            await anyio.sleep_forever()
+        finally:
+            verifier_cleaned.set()
+
+    service = _service(
+        async_deployment_verifier=verifier,
+        observation_timeout_s=0.02,
+    )
+
+    with pytest.raises(BackendTimeoutError) as raised:
+        await service.status()
+
+    assert verifier_entered.is_set()
+    assert verifier_cleaned.is_set()
+    assert raised.value.operation == "status"
+    assert service.active_operations == 0
+    assert service._runner.active_workers == 0
+    await service.aclose(timeout_s=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_native_async_guarded_probe_has_query_deadline_before_sdk_query(
+    anyio_backend: str,
+) -> None:
+    backend = _Backend()
+    executor_entered = anyio.Event()
+    executor_cleaned = anyio.Event()
+
+    async def executor(_operation: Callable[[], Any]) -> Any:
+        try:
+            executor_entered.set()
+            await anyio.sleep_forever()
+        finally:
+            executor_cleaned.set()
+
+    service = _service(
+        backend,
+        async_deployment_executor=executor,
+        observation_timeout_s=0.02,
+    )
+
+    with pytest.raises(BackendTimeoutError) as raised:
+        await service.snapshot("artist_sales")
+
+    assert executor_entered.is_set()
+    assert executor_cleaned.is_set()
+    assert raised.value.operation == "query"
+    assert backend.query_calls == []
+    assert service.active_operations == 0
+    await service.aclose(timeout_s=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_outer_async_deadline_cannot_abandon_inner_mutation_safe_sdk_cleanup(
+    anyio_backend: str,
+) -> None:
+    """Document the prepared-controller wiring requirement for finite reads.
+
+    A callback that deliberately routes a read through mutation-safe ``run``
+    cannot be forcibly detached by the service's cooperative native-async
+    deadline. Prepared controllers must use observation mode for SDK reads.
+    """
+
+    backend = _BlockingStatusBackend()
+    inner_runner = BoundedSyncRunner(1)
+
+    async def mutation_safe_verifier() -> PipelineStatus:
+        return await inner_runner.run(backend.status, "chinook")
+
+    service = _service(
+        backend,
+        async_deployment_verifier=mutation_safe_verifier,
+        observation_timeout_s=0.02,
+    )
+    finished = anyio.Event()
+    failures: list[BackendTimeoutError] = []
+
+    async def observe() -> None:
+        try:
+            await service.status()
+        except BackendTimeoutError as exc:
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(observe)
+        assert await anyio.to_thread.run_sync(backend.status_entered.wait, 1)
+        await anyio.sleep(0.05)
+        assert finished.is_set() is False
+        assert inner_runner.active_workers == 1
+        backend.status_release.set()
+        with anyio.fail_after(1):
+            await finished.wait()
+
+    assert len(failures) == 1
+    assert failures[0].operation == "status"
+    await inner_runner.aclose(timeout_s=1)
+    await service.aclose(timeout_s=1)
 
 
 @pytest.mark.asyncio
@@ -1102,6 +1283,72 @@ async def test_blocked_subscription_read_does_not_retain_deployment_fence() -> N
 
     assert received == [_batch()]
     assert backend.stream_closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_blackholed_snapshot_query_has_finite_abandonable_deadline(
+    anyio_backend: str,
+) -> None:
+    backend = _BlockingQueryObservationBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_concurrency=1,
+        observation_timeout_s=0.02,
+    )
+
+    try:
+        with pytest.raises(BackendTimeoutError) as raised:
+            await service.snapshot("artist_sales")
+        assert backend.query_entered.is_set()
+        assert raised.value.operation == "query"
+        assert backend.query_invocations == 1
+        assert backend.query_calls == []
+        assert service.active_operations == 0
+        assert service._runner.active_workers == 1
+    finally:
+        backend.query_release.set()
+
+    with anyio.fail_after(1):
+        while service._runner.active_workers:
+            await anyio.lowlevel.checkpoint()
+    await service.aclose(timeout_s=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+@pytest.mark.parametrize("block_status_call", [1, 2])
+async def test_snapshot_pre_and_post_probes_share_the_query_observation_deadline(
+    anyio_backend: str,
+    block_status_call: int,
+) -> None:
+    backend = _BlockingProbeBackend(block_status_call=block_status_call)
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_concurrency=1,
+        observation_timeout_s=0.02,
+    )
+
+    try:
+        with pytest.raises(BackendTimeoutError) as raised:
+            await service.snapshot("artist_sales")
+        assert backend.status_entered.is_set()
+        assert raised.value.operation == "query"
+        assert backend.status_calls == block_status_call
+        assert len(backend.query_calls) == block_status_call - 1
+        assert service.active_operations == 0
+        assert service._runner.active_workers == 1
+    finally:
+        backend.status_release.set()
+
+    with anyio.fail_after(1):
+        while service._runner.active_workers:
+            await anyio.lowlevel.checkpoint()
+    await service.aclose(timeout_s=1)
 
 
 @pytest.mark.asyncio
@@ -1814,35 +2061,120 @@ async def test_repeated_cancellation_does_not_abandon_unary_worker_capacity() ->
     assert backend.active_status_calls == 0
 
 
-@pytest.mark.asyncio
-async def test_direct_task_cancellation_waits_for_unary_worker_and_drain() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_blackholed_status_deadline_retains_capacity_and_bounds_starvation(
+    anyio_backend: str,
+) -> None:
     backend = _BlockingStatusBackend()
     service = PGViewService(
         backend,  # type: ignore[arg-type]
         _program(),
         view_names={"artist_sales"},
         max_concurrency=1,
+        observation_timeout_s=0.02,
+    )
+
+    try:
+        with pytest.raises(BackendTimeoutError) as first:
+            await service.status()
+        assert backend.status_entered.is_set()
+        assert first.value.operation == "status"
+        assert first.value.pipeline_name == "chinook"
+        assert first.value.retryable is True
+        assert "secret" not in str(first.value)
+        assert first.value.__cause__ is None
+        assert first.value.__context__ is None
+        assert service.active_operations == 0
+        assert service._runner.active_workers == 1
+
+        # The second caller's same finite deadline includes waiting for bounded
+        # capacity. It must not dispatch a second thread behind the blackhole.
+        with pytest.raises(BackendTimeoutError) as second:
+            await service.status()
+        assert second.value.operation == "status"
+        assert backend.status_calls == 1
+        assert backend.max_active_status_calls == 1
+        assert service._runner.active_workers == 1
+    finally:
+        backend.status_release.set()
+
+    with anyio.fail_after(1):
+        while service._runner.active_workers:
+            await anyio.lowlevel.checkpoint()
+    await service.aclose(timeout_s=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_cancelling_blackholed_status_releases_waiter_not_worker_capacity(
+    anyio_backend: str,
+) -> None:
+    backend = _BlockingStatusBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_concurrency=1,
+        observation_timeout_s=0.02,
+    )
+    cancel_scope = anyio.CancelScope()
+    waiter_finished = anyio.Event()
+
+    async def read_status() -> None:
+        with cancel_scope:
+            await service.status()
+        waiter_finished.set()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(read_status)
+        assert await anyio.to_thread.run_sync(backend.status_entered.wait, 1)
+        cancel_scope.cancel()
+        with anyio.fail_after(1):
+            await waiter_finished.wait()
+
+        assert service.active_operations == 0
+        assert service._runner.active_workers == 1
+        with backend._status_lock:
+            assert backend.status_calls == 1
+            assert backend.active_status_calls == 1
+        backend.status_release.set()
+
+    with anyio.fail_after(1):
+        while service._runner.active_workers:
+            await anyio.lowlevel.checkpoint()
+    await service.aclose(timeout_s=1)
+
+
+@pytest.mark.asyncio
+async def test_direct_task_cancellation_abandons_read_waiter_but_close_tracks_worker() -> None:
+    backend = _BlockingStatusBackend()
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_concurrency=1,
+        observation_timeout_s=1,
     )
     status_task = asyncio.create_task(service.status())
 
     entered = await anyio.to_thread.run_sync(backend.status_entered.wait, 2)
     assert entered is True
     status_task.cancel()
-    await anyio.sleep(0.02)
-    status_task.cancel()
-    await anyio.sleep(0.02)
+    with pytest.raises(asyncio.CancelledError):
+        await status_task
 
-    assert status_task.done() is False
-    assert service.active_operations == 1
-    close_task = asyncio.create_task(service.aclose())
-    await anyio.sleep(0.02)
-    assert close_task.done() is False
+    assert service.active_operations == 0
+    assert service._runner.active_workers == 1
+    with pytest.raises(TimeoutError):
+        await service.aclose(timeout_s=0.02)
     assert service.state is PGViewServiceState.DRAINING
 
     backend.status_release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await status_task
-    await close_task
+    with anyio.fail_after(1):
+        while service._runner.active_workers:
+            await anyio.lowlevel.checkpoint()
+    await service.aclose(timeout_s=1)
 
     assert backend.active_status_calls == 0
     assert service.active_operations == 0
