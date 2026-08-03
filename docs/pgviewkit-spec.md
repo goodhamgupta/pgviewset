@@ -149,14 +149,18 @@ The authoritative control and data path is:
    relations;
 12. PgViewKit acquires a shared lease and verifies the exact generation,
    manifest identity, physical ownership, backend tag, one-observation
-   executable content, and state for each status call, snapshot call, and
-   subscription construction. Each iterator advance uses separate pre/post
-   probes under short shared leases while the blocking HTTP read holds none;
-   mutation may proceed and a failed post-probe discards the stale batch. It
-   exposes HMAC-authenticated deterministic keyset pages of one actual engine
-   prefix and bounded stream envelopes. One upstream listener is fanned out;
-   the internal service may backpressure a reliable subscription, while HTTP
-   SSE and WebSocket adapters are always best-effort.
+   executable content, and state for each status and snapshot boundary.
+   Subscription construction is bracketed by two such exact probes, while the
+   resource-producing SDK call itself runs on the service's dedicated
+   subscription runner and never on a controller mutation executor. Each
+   iterator advance likewise uses separate pre/post probes under short shared
+   leases while the blocking HTTP read holds none; mutation may proceed and a
+   failed construction post-probe closes the unpublished iterator, while a
+   failed read post-probe discards the stale batch. It exposes
+   HMAC-authenticated deterministic keyset pages of one actual engine prefix
+   and bounded stream envelopes. One upstream listener is fanned out; the
+   internal service may backpressure a reliable subscription, while HTTP SSE
+   and WebSocket adapters are always best-effort.
 
 An API query may therefore lag the newest PostgreSQL commit and may temporarily
 reflect only some tables changed by a cross-table transaction. Every response
@@ -968,16 +972,20 @@ MUST again be concretely `running` or `paused`. A stopped/transition/error state
 or content mismatch discards the buffered result even when the pre-check and
 keyed tags passed.
 
-Subscription construction receives its own shared lease. Every synchronous
-iterator `next()` has two separate fenced probes: the pre-read probe verifies
-the exact ledger, physical ownership, keyed tag, one-observation executable
-content, and normalized `running` state, then releases its lease; the SDK HTTP
-read occurs with no PostgreSQL advisory lease; and a post-read probe reacquires
-a shared lease and repeats every check before yielding the buffered batch.
-Exclusive mutation may complete during the blocking read. A failed post-read
-probe discards the batch and fails closed, so data from a stale generation is
-never yielded. Iterator close is not fenced. The service does not hold a lease
-for an entire async stream or multipage scan.
+Subscription construction has two separate fenced probes. The pre-construction
+probe verifies the exact ledger, physical ownership, keyed tag, one-observation
+executable content, and normalized `running` state, then releases its lease.
+The synchronous SDK constructor runs on the service's dedicated
+resource-owning subscription runner, never through a deployment/controller
+mutation executor. A post-construction probe repeats every exact check before
+the iterator is published; failure closes and discards that iterator first.
+Every synchronous iterator `next()` follows the same pre/read/post shape: the
+SDK HTTP read occurs with no PostgreSQL advisory lease, and the post-read probe
+must pass before yielding the buffered batch. Exclusive mutation may complete
+during either unfenced SDK call. A failed post-read probe discards the batch and
+fails closed, so data from a stale generation is never yielded. Iterator close
+is not fenced. The service does not hold a lease for an entire async stream or
+multipage scan.
 
 The Feldera SDK client MUST have finite positive HTTP connection and read
 timeouts; the pinned defaults are 10 and 30 seconds. `None`, zero, negative,
@@ -1046,12 +1054,12 @@ begin/commit/rollback, advisory locking, ledger reads/writes, schema
 revalidation, strict preflight, and connector-state inspection MUST execute on
 the event loop through awaited driver calls. None may run in an AnyIO worker
 thread. The synchronous Feldera SDK and bounded pure CPU work are the only
-synchronous island. Every SDK call uses one shared `BoundedSyncRunner` whose
-capacity is finite, whose token remains owned until the dispatched call
-actually returns, and whose result is never an awaitable. Deployment,
-inspection, service unary calls, and subscription construction share that
-runner; blocking subscription `next()` and close use a separately bounded
-subscription runner so a silent listener cannot consume every unary slot.
+synchronous island. Each bounded runner has finite capacity, retains its token
+until the dispatched call actually returns, and rejects awaitable results. The
+service owns a unary runner independently from controller execution.
+Subscription construction, blocking `next()`, and iterator close all use the
+service's separately bounded resource-owning subscription runner, so a silent
+constructor or listener cannot consume unary or controller-mutation capacity.
 
 Connection ownership is exact:
 
@@ -1669,10 +1677,12 @@ Resource-owning calls have a different cancellation contract. Subscription
 construction, blocking `next()`, iterator close, controller mutation, ledger
 finalization, and lock release use cleanup-safe execution and cannot be
 detached after ownership is acquired. Subscription SDK calls retain their
-dedicated limiter token until read/close returns. Native-async verifier and
-read-fence callbacks receive cooperative cleanup-first cancellation at the
-same observation deadline; a prepared controller MUST consequently dispatch
-its synchronous read-only SDK observations in abandonable observation mode,
+dedicated limiter token until construction/read/close returns. Construction is
+bracketed by exact verifier calls and an iterator whose post-probe fails is
+closed before the failure is published. Native-async verifier and read-fence
+callbacks receive cooperative cleanup-first cancellation at the same
+observation deadline; a prepared controller MUST consequently dispatch its
+synchronous read-only SDK observations in abandonable observation mode,
 not through its mutation-safe runner. No outer async deadline may detach a
 callback while it holds a database session or shared deployment lock. Direct
 `asyncio.Task.cancel()` and AnyIO cancellation may release an observation
@@ -1819,13 +1829,14 @@ session.
 Controller mutations use an exclusive per-name advisory lease. Prepared reads
 use its shared counterpart: concurrent shared calls coexist, while any shared
 lease excludes an exclusive mutation and vice versa. The lease is fail-fast and
-session-scoped. Status, each snapshot backend call, subscription construction,
-and the pre/post probes around each synchronous iterator advance independently
-verify the exact manifest against the ledger and backend while holding one
-shared lease. The blocking iterator/HTTP read between those probes holds no
-lease, so an exclusive mutation can proceed and make the post-probe discard the
-buffered stale batch. No read lease is held across an entire async stream or
-multipage scan. With the built-in
+session-scoped. Status, each snapshot backend boundary, and the pre/post probes
+around subscription construction and each synchronous iterator advance
+independently verify the exact manifest against the ledger and backend while
+holding one shared lease. The constructor and blocking iterator/HTTP read
+between those probes hold no lease, so an exclusive mutation can proceed and
+make the post-probe close an unpublished iterator or discard a buffered stale
+batch. No read lease is held across an entire async stream or multipage scan.
+With the built-in
 PostgreSQL lock and ledger on the identical connectable object, ledger
 verification uses the lock-owning session. A prepared read therefore performs
 one pool checkout; pool capacity bounds the number of simultaneous prepared

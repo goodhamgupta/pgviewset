@@ -220,6 +220,25 @@ class _BlockingSubscriptionBackend(_Backend):
         return stream()
 
 
+@dataclass
+class _BlockingConstructorBackend(_Backend):
+    constructor_entered: threading.Event = field(default_factory=threading.Event)
+    constructor_release: threading.Event = field(default_factory=threading.Event)
+    constructor_calls: int = 0
+
+    def subscribe(
+        self,
+        pipeline_name: str,
+        relation_name: str,
+        **kwargs: Any,
+    ) -> Iterator[SubscriptionBatch]:
+        self.constructor_calls += 1
+        self.constructor_entered.set()
+        if not self.constructor_release.wait(timeout=5):
+            raise RuntimeError("test subscription constructor was not released")
+        return super().subscribe(pipeline_name, relation_name, **kwargs)
+
+
 class _CloseFailingIterator(Iterator[SubscriptionBatch]):
     def __init__(
         self,
@@ -1033,8 +1052,11 @@ async def test_async_deployment_callbacks_are_awaited_on_loop_and_sdk_stays_off_
     assert (await service.status()).state is PipelineState.RUNNING
     assert (await service.snapshot("artist_sales")).row_count == 1
 
-    assert verifier_threads == [loop_thread]
-    assert executor_threads == [loop_thread, loop_thread]
+    # The exact verifier is the complete prepared read fence. Snapshot probes
+    # call it directly instead of nesting backend.status in the legacy
+    # deployment executor.
+    assert verifier_threads == [loop_thread, loop_thread, loop_thread]
+    assert executor_threads == []
     assert backend.worker_threads
     assert all(thread != loop_thread for thread in backend.worker_threads)
 
@@ -1172,7 +1194,7 @@ async def test_service_runs_sdk_calls_off_loop_and_quotes_only_allowlisted_views
 
 
 @pytest.mark.asyncio
-async def test_deployment_executor_fences_subscription_boundaries_not_network_reads() -> None:
+async def test_legacy_deployment_executor_fences_probes_not_subscription_resources() -> None:
     fence = {"active": False, "calls": 0}
     observed: list[str] = []
 
@@ -1203,7 +1225,7 @@ async def test_deployment_executor_fences_subscription_boundaries_not_network_re
             relation_name: str,
             **kwargs: Any,
         ) -> Iterator[SubscriptionBatch]:
-            assert fence["active"] is True
+            assert fence["active"] is False
             observed.append("subscribe")
             self.subscription_calls.append((pipeline_name, relation_name, kwargs))
             return FencedIterator()
@@ -1237,7 +1259,9 @@ async def test_deployment_executor_fences_subscription_boundaries_not_network_re
         "probe",
         "query",
         "probe",
+        "probe",
         "subscribe",
+        "probe",
         "probe",
         "next",
         "probe",
@@ -1245,7 +1269,141 @@ async def test_deployment_executor_fences_subscription_boundaries_not_network_re
         "next",
         "close",
     ]
-    assert fence == {"active": False, "calls": 6}
+    assert fence == {"active": False, "calls": 7}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_blackholed_subscription_constructor_uses_only_subscription_capacity(
+    anyio_backend: str,
+) -> None:
+    backend = _BlockingConstructorBackend()
+    executor_active = 0
+    executor_operations: list[str] = []
+    received: list[SubscriptionBatch] = []
+
+    async def execute(operation: Callable[[], Any]) -> Any:
+        nonlocal executor_active
+        function = getattr(operation, "func", None)
+        operation_name = getattr(function, "__name__", "unknown")
+        executor_operations.append(operation_name)
+        executor_active += 1
+        try:
+            if operation_name == "subscribe":
+                await anyio.sleep_forever()
+            return await anyio.to_thread.run_sync(operation)
+        finally:
+            executor_active -= 1
+
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_concurrency=1,
+        max_subscription_concurrency=1,
+        async_deployment_executor=execute,
+        streaming_worker_ownership=_STREAM_OWNER,
+    )
+    consumed = anyio.Event()
+
+    async def consume() -> None:
+        received.extend(
+            [
+                batch
+                async for batch in service.subscribe(
+                    "artist_sales",
+                    max_batches=1,
+                )
+            ]
+        )
+        consumed.set()
+
+    try:
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(consume)
+            assert await anyio.to_thread.run_sync(backend.constructor_entered.wait, 1)
+
+            assert backend.constructor_calls == 1
+            assert executor_active == 0
+            assert "subscribe" not in executor_operations
+            assert service._runner.active_workers == 0
+            assert service._subscription_runner.active_workers == 1
+
+            # Unary serving retains its independent capacity while iterator
+            # construction owns the dedicated resource runner.
+            assert (await service.status()).state is PipelineState.RUNNING
+            assert service._runner.active_workers == 0
+
+            backend.constructor_release.set()
+            with anyio.fail_after(1):
+                await consumed.wait()
+    finally:
+        backend.constructor_release.set()
+
+    assert received == [_batch()]
+    assert "subscribe" not in executor_operations
+    assert backend.stream_closed is True
+    await service.aclose(timeout_s=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+@pytest.mark.parametrize("verifier_mode", ["sync", "async"])
+async def test_subscription_post_construction_probe_closes_unpublished_iterator(
+    anyio_backend: str,
+    verifier_mode: str,
+) -> None:
+    backend = _Backend(status_error=AssertionError("backend.status must not be called"))
+    verifier_calls = 0
+
+    def result() -> PipelineStatus:
+        nonlocal verifier_calls
+        verifier_calls += 1
+        if verifier_calls == 2:
+            raise ControllerDriftError("deployment changed during construction")
+        return PipelineStatus(pipeline_name="chinook", state=PipelineState.RUNNING)
+
+    if verifier_mode == "sync":
+        service = _service(backend, deployment_verifier=result)
+    else:
+
+        async def async_result() -> PipelineStatus:
+            await anyio.lowlevel.checkpoint()
+            return result()
+
+        service = _service(backend, async_deployment_verifier=async_result)
+
+    subscription = service.subscribe("artist_sales")
+    with pytest.raises(ControllerDriftError, match="deployment changed"):
+        await anext(subscription)
+
+    assert verifier_calls == 2
+    assert len(backend.subscription_calls) == 1
+    assert backend.stream_closed is True
+    await service.aclose(timeout_s=1)
+
+
+@pytest.mark.asyncio
+async def test_unpublished_iterator_close_failure_never_masks_post_probe_failure() -> None:
+    backend = _CloseFailingBackend()
+    verifier_calls = 0
+
+    async def verifier() -> PipelineStatus:
+        nonlocal verifier_calls
+        verifier_calls += 1
+        if verifier_calls == 2:
+            raise ControllerDriftError("deployment changed during construction")
+        return PipelineStatus(pipeline_name="chinook", state=PipelineState.RUNNING)
+
+    service = _service(backend, async_deployment_verifier=verifier)
+    subscription = service.subscribe("artist_sales")
+
+    with pytest.raises(ControllerDriftError, match="deployment changed"):
+        await anext(subscription)
+
+    assert verifier_calls == 2
+    assert len(backend.subscription_calls) == 1
+    await service.aclose(timeout_s=1)
 
 
 @pytest.mark.asyncio
@@ -1790,7 +1948,8 @@ async def test_subscription_concurrency_bounds_complete_open_stream_lifetime() -
         with anyio.fail_after(1):
             while service.active_operations != 2:
                 await anyio.lowlevel.checkpoint()
-        assert len(backend.subscription_calls) == 1
+        # Construction cannot begin until its exact pre-probe completes.
+        assert backend.subscription_calls == []
         backend.first_probe_release.set()
         assert await anyio.to_thread.run_sync(backend.next_entered.wait, 2)
         backend.next_release.set()
@@ -2498,6 +2657,74 @@ async def test_aclose_after_subscription_probe_never_enters_blocking_next() -> N
     assert service.state is PGViewServiceState.CLOSED
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+async def test_aclose_race_finishes_admitted_constructor_post_probe_and_cleanup(
+    anyio_backend: str,
+) -> None:
+    backend = _BlockingConstructorBackend()
+    verifier_calls = 0
+    close_finished = anyio.Event()
+    consume_finished = anyio.Event()
+    received: list[SubscriptionBatch] = []
+
+    async def verifier() -> PipelineStatus:
+        nonlocal verifier_calls
+        verifier_calls += 1
+        await anyio.lowlevel.checkpoint()
+        return PipelineStatus(pipeline_name="chinook", state=PipelineState.RUNNING)
+
+    service = PGViewService(
+        backend,  # type: ignore[arg-type]
+        _program(),
+        view_names={"artist_sales"},
+        max_subscription_concurrency=1,
+        async_deployment_verifier=verifier,
+        streaming_worker_ownership=_STREAM_OWNER,
+    )
+
+    async def consume() -> None:
+        received.extend([batch async for batch in service.subscribe("artist_sales")])
+        consume_finished.set()
+
+    async def close() -> None:
+        await service.aclose(timeout_s=1)
+        close_finished.set()
+
+    try:
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(consume)
+            assert await anyio.to_thread.run_sync(backend.constructor_entered.wait, 1)
+            assert verifier_calls == 1
+
+            task_group.start_soon(close)
+            with anyio.fail_after(1):
+                while service.state is PGViewServiceState.OPEN:
+                    await anyio.lowlevel.checkpoint()
+
+            assert service.state is PGViewServiceState.DRAINING
+            assert close_finished.is_set() is False
+            assert service.active_operations == 1
+            assert service._runner.active_workers == 0
+            assert service._subscription_runner.active_workers == 1
+
+            backend.constructor_release.set()
+            with anyio.fail_after(1):
+                await consume_finished.wait()
+                await close_finished.wait()
+    finally:
+        backend.constructor_release.set()
+
+    # Draining rejects new admissions, but it does not invalidate the exact
+    # postcondition probe or cleanup of work admitted while the service was
+    # open.
+    assert verifier_calls == 2
+    assert received == []
+    assert backend.stream_closed is True
+    assert service.active_operations == 0
+    assert service.state is PGViewServiceState.CLOSED
+
+
 @pytest.mark.asyncio
 async def test_subscription_close_is_shielded_until_blocking_sdk_close_returns() -> None:
     backend = _BlockingCloseBackend()
@@ -3132,7 +3359,7 @@ def test_websocket_streams_best_effort_snapshot_batches() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_kind", ["send", "disconnect"])
-async def test_websocket_send_exit_closes_subscription_before_handler_completion(
+async def test_websocket_send_exit_cleans_subscription_before_handler_completion(
     failure_kind: str,
 ) -> None:
     backend = _Backend(batches=(_batch(sequence=1), _batch(sequence=2)))
@@ -3151,7 +3378,12 @@ async def test_websocket_send_exit_closes_subscription_before_handler_completion
     await endpoint(websocket=websocket, view_name="artist_sales")
 
     assert websocket.accepted is True
-    assert backend.stream_closed is True
+    # A lossy subscriber can fail on its immediate resync envelope before the
+    # fenced upstream constructor runs. If construction won that race, its
+    # iterator is closed before the handler returns; otherwise no iterator was
+    # created.
+    assert backend.stream_closed is bool(backend.subscription_calls)
+    assert service.active_upstream_listeners == 0
     assert service.active_operations == 0
     if failure_kind == "send":
         assert websocket.close_calls == [(1011, "subscription failed")]

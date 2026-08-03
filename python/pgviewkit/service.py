@@ -16,7 +16,7 @@ import os
 import secrets
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -872,7 +872,6 @@ class PGViewService:
         function: Callable[..., T],
         /,
         *args: Any,
-        subscription: bool = False,
         observation_operation: str | None = None,
         **kwargs: Any,
     ) -> T:
@@ -892,18 +891,16 @@ class PGViewService:
                     operation=observation_operation,
                 )
             return await execute()
-        runner = self._subscription_call if subscription else self._call
         if observation_operation is not None:
-            selected_runner = self._subscription_runner if subscription else self._runner
             return await self._observation_call_with_runner(
-                selected_runner,
+                self._runner,
                 self._guarded_sync_call,
                 function,
                 *args,
                 operation=observation_operation,
                 **kwargs,
             )
-        return await runner(self._guarded_sync_call, function, *args, **kwargs)
+        return await self._call(self._guarded_sync_call, function, *args, **kwargs)
 
     async def _guarded_subscription_probe(self) -> PipelineStatus:
         """Linearize one subscription boundary against the exact deployment."""
@@ -911,7 +908,6 @@ class PGViewService:
         return await self._guarded_read_probe(
             operation="subscribe",
             allowed_states=frozenset({PipelineState.RUNNING}),
-            subscription=True,
         )
 
     async def _guarded_read_probe(
@@ -919,16 +915,39 @@ class PGViewService:
         *,
         operation: str,
         allowed_states: frozenset[PipelineState],
-        subscription: bool = False,
     ) -> PipelineStatus:
         """Verify one short read boundary without spanning external I/O."""
 
-        status = await self._guarded_call(
-            self.backend.status,
-            self.program.name,
-            subscription=subscription,
-            observation_operation=operation,
-        )
+        # Prepared services supply a verifier that already performs the exact
+        # ledger/physical/content/state observation. Calling backend.status in
+        # addition would both weaken that single-observation contract and can
+        # recursively enter the controller's execution budget. Keep the
+        # executor-only branch for directly constructed legacy integrations.
+        async_verifier = self._async_deployment_verifier
+        if async_verifier is not None:
+
+            async def verify() -> PipelineStatus:
+                return _require_sync_result(
+                    await async_verifier(),
+                    operation="async_deployment_verifier",
+                )
+
+            status = await self._async_observation_call(
+                verify,
+                operation=operation,
+            )
+        elif self._deployment_verifier is not None:
+            status = await self._observation_call_with_runner(
+                self._runner,
+                self._deployment_verifier,
+                operation=operation,
+            )
+        else:
+            status = await self._guarded_call(
+                self.backend.status,
+                self.program.name,
+                observation_operation=operation,
+            )
         if status.state not in allowed_states:
             raise InvalidPipelineStateError(
                 f"pipeline state does not permit {operation}",
@@ -1113,6 +1132,45 @@ class PGViewService:
     ) -> bool:
         return not (batch.snapshot is True and not subscriber.include_snapshot)
 
+    async def _construct_upstream_iterator(
+        self,
+        upstream: _ViewUpstream,
+    ) -> Iterator[SubscriptionBatch] | None:
+        """Construct one iterator between exact probes on the owning runner.
+
+        Deployment executors can own mutation serialization and must never own
+        an iterator-producing SDK call. The service's subscription runner keeps
+        the returned resource reachable across cancellation and independently
+        bounded from unary/controller capacity. If the post-construction probe
+        fails, close the unpublished iterator before exposing that failure.
+        """
+
+        await self._guarded_subscription_probe()
+        if self._upstream_should_stop(upstream):
+            return None
+
+        iterator = await self._subscription_call(
+            self.backend.subscribe,
+            self.program.name,
+            upstream.view_name,
+            include_snapshot=upstream.include_snapshot,
+            backpressure=True,
+            timeout_s=upstream.timeout_s,
+            max_batches=None,
+        )
+        try:
+            await self._guarded_subscription_probe()
+        except BaseException:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                # The exact post-probe failure is primary. The iterator is no
+                # longer published or reachable by a consumer, and its close
+                # attempt completes before that failure escapes.
+                with suppress(BaseException):
+                    await complete_async_call(lambda: self._subscription_call(close))
+            raise
+        return iterator
+
     async def _fanout_batch(
         self,
         upstream: _ViewUpstream,
@@ -1209,16 +1267,9 @@ class PGViewService:
             # completion-safe worker can return an iterator after cancellation
             # while this task has lost the only reference capable of closing it.
             with anyio.CancelScope(shield=True):
-                iterator = await self._guarded_call(
-                    self.backend.subscribe,
-                    self.program.name,
-                    upstream.view_name,
-                    include_snapshot=upstream.include_snapshot,
-                    backpressure=True,
-                    timeout_s=upstream.timeout_s,
-                    max_batches=None,
-                    subscription=True,
-                )
+                iterator = await self._construct_upstream_iterator(upstream)
+                if iterator is None:
+                    return
                 upstream.iterator = iterator
             if self._upstream_should_stop(upstream):
                 return
