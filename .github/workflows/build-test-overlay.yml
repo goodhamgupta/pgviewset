@@ -13,11 +13,12 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
       LOCAL_IMAGE: localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
-      GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/pgviewkit-feldera-test:0.324.0-cdc-classifier-test-v1-arm64
+      GHCR_IMAGE: ghcr.io/goodhamgupta/pgviewkit-feldera-test:0.324.0-cdc-classifier-test-v1-arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -28,13 +29,6 @@ jobs:
           set -Eeuo pipefail
           test "$(uname -m)" = "aarch64"
           podman --version
-      - name: Authenticate to GHCR
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: >-
-          podman login ghcr.io
-          --username "${GITHUB_ACTOR}"
-          --password-stdin <<<"${GHCR_TOKEN}"
       - name: Build locked test-only image
         run: >-
           podman build
@@ -46,9 +40,25 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          # shellcheck disable=SC2016 # Podman expands these Go templates.
           test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{ index .Labels "io.pgviewkit.purpose" }}')" = test-only
+          # shellcheck disable=SC2016 # Podman expands these Go templates.
           test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{ index .Labels "io.pgviewkit.production-eligible" }}')" = false
+          # shellcheck disable=SC2016 # Podman expands these Go templates.
           test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{.Architecture}}')" = arm64
+          # shellcheck disable=SC2016 # Podman expands these Go templates.
+          test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{ index .Labels "org.opencontainers.image.source" }}')" = https://github.com/goodhamgupta/pgviewset
+          # shellcheck disable=SC2016 # Podman expands these Go templates.
+          test "$(podman image inspect "${LOCAL_IMAGE}" --format '{{ index .Labels "io.pgviewkit.feldera.upstream-source" }}')" = https://github.com/feldera/feldera
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          podman login ghcr.io \
+            --username "${GITHUB_ACTOR}" \
+            --password-stdin <<<"${GHCR_TOKEN}"
       - name: Push image and record immutable digest
         shell: bash
         run: |
@@ -58,7 +68,11 @@ jobs:
           digest="$(tr -d '\r\n' < ghcr-digest.txt)"
           [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf '%s@%s\n' "${GHCR_IMAGE%:*}" "${digest}" > ghcr-image-ref.txt
+          # shellcheck disable=SC2016 # Markdown backticks are intentionally literal.
           printf 'Set `PGVIEWKIT_TEST_OVERLAY_IMAGE` to `%s`.\n' "$(cat ghcr-image-ref.txt)" >> "${GITHUB_STEP_SUMMARY}"
+      - name: Log out from GHCR
+        if: always()
+        run: podman logout ghcr.io >/dev/null 2>&1 || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pgviewkit-test-overlay-arm64-reference

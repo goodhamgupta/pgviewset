@@ -110,7 +110,7 @@ def test_testpypi_publish_workflow_is_pinned_and_secret_isolated() -> None:
     assert "--no-config" in publish_job
     assert "upload.pypi.org" not in workflow
     assert "--download-dir testpypi-dist" in workflow
-    assert workflow.count("--default-index https://pypi.org/simple/") == 6
+    assert workflow.count("--default-index https://pypi.org/simple/") == 8
 
     action_references = re.findall(r"uses:\s+[^@\s]+@([^\s]+)", workflow)
     assert action_references
@@ -144,6 +144,20 @@ def test_testpypi_publish_workflow_releases_every_declared_version() -> None:
         assert f"dist/pgviewkit-{version}.tar.gz" in workflow
         assert wheel_sha256 in workflow
         assert sdist_sha256 in workflow
+
+    assert "version: 0.4.0a1" in workflow
+    assert "revision: current" in workflow
+    assert "matrix.revision == 'current' && github.sha || matrix.revision" in workflow
+    assert "dist/pgviewkit-0.4.0a1-py3-none-any.whl" in workflow
+    assert "dist/pgviewkit-0.4.0a1.tar.gz" in workflow
+    assert "len(entries) == 8" in workflow
+    assert (
+        re.search(
+            r"pgviewkit-0\.4\.0a1(?:-py3-none-any\.whl|\.tar\.gz)'\s*:\s*'[0-9a-f]{64}",
+            workflow,
+        )
+        is None
+    )
 
     assert workflow.count("if: github.ref == 'refs/heads/main'") == 3
     assert "persist-credentials: false" in workflow
@@ -226,9 +240,20 @@ def test_verified_positive_pulls_prebuilt_test_only_overlay() -> None:
     assert "podman build" not in workflow
     assert "max-parallel: 2" in workflow
     assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
-    assert "needs: verified_positive_shard" in workflow
+    assert "resolve-overlay:" in workflow
+    assert "needs: resolve-overlay" in workflow
+    assert "needs.resolve-overlay.outputs.image" in workflow
+    assert "scripts/verify_overlay_shards.py" in workflow
+    assert workflow.count(r"ghcr\.io/goodhamgupta/pgviewkit-feldera-test@sha256:[0-9a-f]{64}") == 1
+    assert "podman logout ghcr.io" in workflow
     assert "packages: write" in builder
-    assert "ghcr.io/${{ github.repository_owner }}/pgviewkit-feldera-test" in builder
+    assert "ghcr.io/goodhamgupta/pgviewkit-feldera-test" in builder
+    assert "if: github.ref == 'refs/heads/main'" in builder
     assert "podman build" in builder
     assert "podman push --digestfile" in builder
+    assert builder.index("Build locked test-only image") < builder.index("Authenticate to GHCR")
+    assert builder.index("Verify overlay labels before publication") < builder.index(
+        "Authenticate to GHCR"
+    )
+    assert builder.index("podman push --digestfile") < builder.index("podman logout ghcr.io")
     assert "io.pgviewkit.production-eligible" in builder

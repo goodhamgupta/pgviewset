@@ -518,16 +518,20 @@ def test_verified_workflow_keeps_identity_public_and_uploads_complete_evidence()
     assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
     assert "evidence/verified-positive-${{ matrix.shard }}.xml" in workflow
     assert "evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.cdx.json" in workflow
-    assert (
-        "evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.attestation.json"
-        in workflow
-    )
-    assert "needs: verified_positive_shard" in workflow
+    assert "evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.attestation.json" in workflow
+    assert "resolve-overlay:" in workflow
+    assert "needs: resolve-overlay" in workflow
+    assert "needs.resolve-overlay.outputs.image" in workflow
+    assert r"ghcr\.io/goodhamgupta/pgviewkit-feldera-test@sha256:[0-9a-f]{64}" in workflow
+    assert "podman logout ghcr.io" in workflow
+    assert "scripts/verify_overlay_shards.py" in workflow
+    assert "- verified_positive_shard" in workflow
     assert "merge-multiple: true" in workflow
     assert "evidence/verified-positive-chinook.xml" in workflow
     assert "evidence/verified-positive-dbsp-tutorial.xml" in workflow
     assert workflow.count("run: ./scripts/run_verified_overlay_e2e.sh") == 1
     assert "attest-overlay.py" not in workflow
+    assert "Upload shard failure diagnostics" in workflow
 
 
 def test_ci_workflow_is_least_privilege_and_stock_e2e_is_native_arm64() -> None:
@@ -558,13 +562,32 @@ def test_verified_runner_preserves_properties_and_validates_new_junit() -> None:
     assert "--require-passed" in runner
     assert 'readonly TEST_SHARD="${PGVIEWKIT_E2E_TEST_SHARD:-all}"' in runner
     assert (
-        "tests/e2e/test_chinook_cdc.py::"
-        "test_chinook_postgres_cdc_reaches_quiescent_batch_equality"
+        "tests/e2e/test_chinook_cdc.py::test_chinook_postgres_cdc_reaches_quiescent_batch_equality"
     ) in runner
     assert "TEST_TARGETS=(tests/e2e/test_dbsp_tutorial.py)" in runner
     assert 'pytest "${TEST_TARGETS[@]}" -m e2e' in runner
     assert "--durations=20" in runner
     assert "PGVIEWKIT_E2E_TEST_SHARD=${TEST_SHARD}" in runner
+    assert "verified-positive-${TEST_SHARD}.containers.log" in runner
+
+
+def test_overlay_labels_distinguish_package_source_from_upstream_source(
+    evidence_module: ModuleType,
+) -> None:
+    dockerfile = (
+        REPOSITORY_ROOT / "tests/infra/feldera-0.324.0-cdc-classifier/Dockerfile"
+    ).read_text(encoding="utf-8")
+
+    assert (
+        'org.opencontainers.image.source="https://github.com/goodhamgupta/pgviewset"' in dockerfile
+    )
+    assert 'io.pgviewkit.feldera.upstream-source="https://github.com/feldera/feldera"' in dockerfile
+    assert evidence_module.REQUIRED_LABELS["org.opencontainers.image.source"] == (
+        "https://github.com/goodhamgupta/pgviewset"
+    )
+    assert evidence_module.REQUIRED_LABELS["io.pgviewkit.feldera.upstream-source"] == (
+        "https://github.com/feldera/feldera"
+    )
 
 
 def test_verified_shards_cover_every_positive_e2e_module() -> None:

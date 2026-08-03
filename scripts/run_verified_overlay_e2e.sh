@@ -212,6 +212,12 @@ rm -f -- "${JUNIT_XML}" "${SBOM_JSON}" "${ATTESTATION_JSON}"
 
 cleanup() {
   local status=$?
+  if ((status != 0)); then
+    {
+      podman compose -f "${COMPOSE_FILE}" ps --all
+      podman compose -f "${COMPOSE_FILE}" logs --no-color
+    } >"${EVIDENCE_ROOT}/verified-positive-${TEST_SHARD}.containers.log" 2>&1 || true
+  fi
   if [[ "${PGVIEWKIT_KEEP_E2E_STACK:-0}" != "1" ]]; then
     podman compose -f "${COMPOSE_FILE}" down --volumes --remove-orphans || true
   fi

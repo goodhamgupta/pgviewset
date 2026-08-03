@@ -26,16 +26,25 @@ jobs:
             revision: 1a1bf5336a254581d258879ccaf58acbf5446a57
           - version: 0.3.0a1
             revision: 21b6e89b9ea0c5e6c74b688022d35513dcf25636
+          - version: 0.4.0a1
+            # The new release must be built from the workflow-triggering commit.
+            # Historical releases remain pinned to their original source commits.
+            revision: current
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ matrix.revision }}
+          ref: ${{ matrix.revision == 'current' && github.sha || matrix.revision }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
           version: "0.9.16"
           python-version: "3.13"
           enable-cache: true
+      - name: Verify checked-out release version
+        env:
+          EXPECTED_VERSION: ${{ matrix.version }}
+        run: >-
+          uv run --no-project --python 3.13 python -c "import os, tomllib; from pathlib import Path; actual = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; expected = os.environ['EXPECTED_VERSION']; assert actual == expected, (actual, expected)"
       - run: uv sync --locked --all-extras --dev
       - run: make release-build
       - name: Smoke-test wheel
@@ -66,7 +75,7 @@ jobs:
           merge-multiple: true
       - name: Validate complete release set and hashes
         run: >-
-          uv run --no-project --python 3.13 python -c "import hashlib; from pathlib import Path; expected = {'pgviewkit-0.1.0a1-py3-none-any.whl': '4d903f13a7bc1b1d798cd933487f39992ae8e8a79e0a9bb038ca6b7bad43fd38', 'pgviewkit-0.1.0a1.tar.gz': 'a83c113f51c549fb521d630f559981d918a3d565dbfe436a13718ba2ae478477', 'pgviewkit-0.2.0a1-py3-none-any.whl': '7773a97fe3195f8447c4685a0d9ed2b61c96e2e43af3377fc2888482ab6b3e89', 'pgviewkit-0.2.0a1.tar.gz': 'f823f64627425198ed4f188b2b1e0eca44d77ee09fb55abbffcd310237418012', 'pgviewkit-0.3.0a1-py3-none-any.whl': '4209e5ddc1cc47bbafbf532c39a72ca73e3c38143cae5fa8cc74cc43e2a0c1d3', 'pgviewkit-0.3.0a1.tar.gz': '9ebd4336969a9ed4c6f470f20a5a5090261e1083a8086a5c84c30c84205ddf73'}; entries = list(Path('dist').iterdir()); assert all(path.is_file() and not path.is_symlink() for path in entries); actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in entries}; assert actual == expected, (actual, expected)"
+          uv run --no-project --python 3.13 python -c "import hashlib; from pathlib import Path; historical = {'pgviewkit-0.1.0a1-py3-none-any.whl': '4d903f13a7bc1b1d798cd933487f39992ae8e8a79e0a9bb038ca6b7bad43fd38', 'pgviewkit-0.1.0a1.tar.gz': 'a83c113f51c549fb521d630f559981d918a3d565dbfe436a13718ba2ae478477', 'pgviewkit-0.2.0a1-py3-none-any.whl': '7773a97fe3195f8447c4685a0d9ed2b61c96e2e43af3377fc2888482ab6b3e89', 'pgviewkit-0.2.0a1.tar.gz': 'f823f64627425198ed4f188b2b1e0eca44d77ee09fb55abbffcd310237418012', 'pgviewkit-0.3.0a1-py3-none-any.whl': '4209e5ddc1cc47bbafbf532c39a72ca73e3c38143cae5fa8cc74cc43e2a0c1d3', 'pgviewkit-0.3.0a1.tar.gz': '9ebd4336969a9ed4c6f470f20a5a5090261e1083a8086a5c84c30c84205ddf73'}; expected_names = set(historical) | {'pgviewkit-0.4.0a1-py3-none-any.whl', 'pgviewkit-0.4.0a1.tar.gz'}; entries = list(Path('dist').iterdir()); assert len(entries) == 8, [path.name for path in entries]; assert all(path.is_file() and not path.is_symlink() and path.stat().st_size > 0 for path in entries); actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in entries}; assert set(actual) == expected_names, (set(actual), expected_names); assert all(actual[name] == digest for name, digest in historical.items()), actual"
       - name: Publish all distributions to TestPyPI
         env:
           UV_PUBLISH_TOKEN: ${{ secrets.TEST_PYPI_TOKEN }}
@@ -83,6 +92,8 @@ jobs:
           dist/pgviewkit-0.2.0a1.tar.gz
           dist/pgviewkit-0.3.0a1-py3-none-any.whl
           dist/pgviewkit-0.3.0a1.tar.gz
+          dist/pgviewkit-0.4.0a1-py3-none-any.whl
+          dist/pgviewkit-0.4.0a1.tar.gz
 
   verify:
     if: github.ref == 'refs/heads/main'
@@ -111,6 +122,7 @@ jobs:
           --version 0.1.0a1
           --version 0.2.0a1
           --version 0.3.0a1
+          --version 0.4.0a1
           --attempts 24
           --delay-seconds 5
           --download-dir testpypi-dist
@@ -122,3 +134,5 @@ jobs:
           uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.2.0a1.tar.gz python -c "import pgviewkit; assert pgviewkit.__version__ == '0.2.0a1'"
           uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.3.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.3.0a1'"
           uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.3.0a1.tar.gz python -c "import pgviewkit; assert pgviewkit.__version__ == '0.3.0a1'"
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.4.0a1-py3-none-any.whl python -c "import pgviewkit; assert pgviewkit.__version__ == '0.4.0a1'"
+          uv run --isolated --no-project --python 3.13 --default-index https://pypi.org/simple/ --with ./testpypi-dist/pgviewkit-0.4.0a1.tar.gz python -c "import pgviewkit; assert pgviewkit.__version__ == '0.4.0a1'"

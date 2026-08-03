@@ -59,6 +59,8 @@ REQUIRED_LABELS = {
     "io.pgviewkit.production-eligible": "false",
     "io.pgviewkit.official-feldera-image": "false",
     "io.pgviewkit.target-platform": "linux/arm64",
+    "org.opencontainers.image.source": "https://github.com/goodhamgupta/pgviewset",
+    "io.pgviewkit.feldera.upstream-source": "https://github.com/feldera/feldera",
     "org.opencontainers.image.base.name": ("images.feldera.com/feldera/pipeline-manager:0.324.0"),
     "org.opencontainers.image.base.digest": EXPECTED_BASE_DIGEST,
     "org.opencontainers.image.version": ("0.324.0+pgviewkit-test-postgres-cdc-classifier-v1"),

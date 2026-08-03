@@ -25,8 +25,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-overlay:
+    name: Resolve immutable test overlay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+    steps:
+      - name: Validate the one permitted GHCR image identity
+        id: resolve
+        env:
+          OVERLAY_IMAGE: ${{ inputs.overlay-image || vars.PGVIEWKIT_TEST_OVERLAY_IMAGE }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "${OVERLAY_IMAGE}" =~ ^ghcr\.io/goodhamgupta/pgviewkit-feldera-test@sha256:[0-9a-f]{64}$ ]]
+          printf 'image=%s\n' "${OVERLAY_IMAGE}" >> "${GITHUB_OUTPUT}"
+
   verified_positive_shard:
     name: Verify ${{ matrix.shard }}
+    needs: resolve-overlay
     # The locked overlay and stock identity are Linux/ARM64. Native execution
     # avoids silently testing a different platform under emulation.
     runs-on: ubuntu-24.04-arm
@@ -60,24 +78,20 @@ jobs:
       - name: Install locked Python environment
         run: uv sync --locked --all-extras --dev
 
-      - name: Authenticate to GHCR
+      - name: Pull locked test-only Feldera overlay
         env:
           GHCR_TOKEN: ${{ github.token }}
+          OVERLAY_IMAGE: ${{ needs.resolve-overlay.outputs.image }}
         shell: bash
         run: |
           set -Eeuo pipefail
+          trap 'podman logout ghcr.io >/dev/null 2>&1 || true' EXIT
           podman login ghcr.io \
             --username "${GITHUB_ACTOR}" \
             --password-stdin <<<"${GHCR_TOKEN}"
-
-      - name: Pull locked test-only Feldera overlay
-        env:
-          OVERLAY_IMAGE: ${{ inputs.overlay-image || vars.PGVIEWKIT_TEST_OVERLAY_IMAGE }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          [[ "${OVERLAY_IMAGE}" =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]
           podman pull --platform linux/arm64 "${OVERLAY_IMAGE}"
+          podman logout ghcr.io
+          trap - EXIT
           podman tag "${OVERLAY_IMAGE}" localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
 
       - name: Start Podman API service
@@ -108,7 +122,16 @@ jobs:
             evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.cdx.json
             evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.attestation.json
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 14
+
+      - name: Upload shard failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgviewkit-diagnostics-verified-positive-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Stop Podman API service
         if: always()
@@ -116,10 +139,22 @@ jobs:
 
   verified-positive:
     name: Assemble complete verified evidence
-    needs: verified_positive_shard
+    needs:
+      - resolve-overlay
+      - verified_positive_shard
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
+          enable-cache: false
+
       - name: Download both successful shards
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -127,15 +162,12 @@ jobs:
           path: evidence
           merge-multiple: true
 
-      - name: Require the complete evidence set
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for shard in chinook dbsp-tutorial; do
-            test -s "evidence/verified-positive-${shard}.xml"
-            test -s "evidence/pgviewkit-feldera-overlay-${shard}.cdx.json"
-            test -s "evidence/pgviewkit-feldera-overlay-${shard}.attestation.json"
-          done
+      - name: Validate complementary evidence and identical image identity
+        env:
+          OVERLAY_IMAGE: ${{ needs.resolve-overlay.outputs.image }}
+        run: >-
+          uv run --no-project --python 3.13 scripts/verify_overlay_shards.py evidence
+          --overlay-image "${OVERLAY_IMAGE}"
 
       - name: Upload complete verified evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
