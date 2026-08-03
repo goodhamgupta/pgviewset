@@ -877,7 +877,7 @@ def test_compiler_orders_prelude_raw_ddl_and_epilogue_and_normalizes_semicolons(
     assert statements[0] == "CREATE TYPE status AS VARCHAR;"
     assert statements[1] == "CREATE TABLE raw_source (id BIGINT);"
     assert statements[2] == "CREATE MATERIALIZED VIEW raw_view AS SELECT id FROM raw_source;"
-    assert statements[3] == "CREATE INDEX final_idx ON raw_view (id);\n"
+    assert statements[3] == "CREATE INDEX final_idx ON raw_view (id);"
 
 
 def test_canonical_json_rejects_values_outside_json() -> None:

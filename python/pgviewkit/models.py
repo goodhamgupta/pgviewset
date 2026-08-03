@@ -32,6 +32,9 @@ from pydantic import (
 )
 from pydantic_core import core_schema
 
+from .schema import OutputSchema, ViewKey
+from .sql import AdHocSql, ProgramSql
+
 _PIPELINE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _SQL_COMMENT_OR_TERMINATOR = re.compile(r";|--|/\*|\*/")
@@ -744,9 +747,11 @@ class MaterializedView(FrozenModel):
     """A Feldera SQL materialized view and its output connectors."""
 
     name: str
-    query: str | None = None
+    query: ProgramSql | None = None
     connectors: tuple[ConnectorConfig, ...] = Field(default=(), repr=False)
     primary_key: tuple[str, ...] = ()
+    key: ViewKey | None = None
+    output_schema: OutputSchema | None = None
     indexes: tuple[IndexSpec, ...] = ()
     ddl: str | None = None
     description: str | None = None
@@ -758,15 +763,13 @@ class MaterializedView(FrozenModel):
 
     @field_validator("query")
     @classmethod
-    def _query(cls, value: str | None) -> str | None:
+    def _query(cls, value: ProgramSql | None) -> ProgramSql | None:
         if value is None:
             return None
-        value = value.strip()
-        while value.endswith(";"):
-            value = value[:-1].rstrip()
-        if not value:
-            raise ValueError("query must not be empty")
-        return value
+        normalized = str(value)
+        while normalized.endswith(";"):
+            normalized = normalized[:-1].rstrip()
+        return ProgramSql(normalized)
 
     @field_validator("primary_key")
     @classmethod
@@ -792,8 +795,27 @@ class MaterializedView(FrozenModel):
     def _consistent_view(self) -> Self:
         if (self.query is None) == (self.ddl is None):
             raise ValueError("provide exactly one of query or ddl")
-        if self.ddl is not None and (self.connectors or self.primary_key or self.indexes):
-            raise ValueError("view ddl cannot be combined with connectors, primary_key, or indexes")
+        if self.ddl is not None and (
+            self.connectors
+            or self.primary_key
+            or self.key is not None
+            or self.output_schema is not None
+            or self.indexes
+        ):
+            raise ValueError(
+                "view ddl cannot be combined with connectors, key, output_schema, or indexes"
+            )
+
+        if self.key is not None and self.primary_key and self.key.columns != self.primary_key:
+            raise ValueError("view key conflicts with the deprecated primary_key argument")
+        effective_key = self.key
+        if effective_key is None and self.primary_key:
+            effective_key = ViewKey(self.primary_key)
+            object.__setattr__(self, "key", effective_key)
+        if effective_key is not None and not self.primary_key:
+            object.__setattr__(self, "primary_key", effective_key.columns)
+        if effective_key is not None and self.output_schema is not None:
+            self.output_schema.validate_key(effective_key)
 
         index_names = [index.name.casefold() for index in self.indexes]
         if len(set(index_names)) != len(index_names):
@@ -949,6 +971,8 @@ class CompiledView(FrozenModel):
 
     name: str
     primary_key: tuple[str, ...] = ()
+    key: ViewKey | None = None
+    output_schema: OutputSchema | None = None
     structured: bool = True
     description: str | None = None
 
@@ -969,6 +993,20 @@ class CompiledView(FrozenModel):
             raise ValueError("compiled view primary-key columns must be unique ignoring case")
         return normalized
 
+    @model_validator(mode="after")
+    def _key_contract(self) -> Self:
+        if self.key is not None and self.primary_key and self.key.columns != self.primary_key:
+            raise ValueError("compiled view key conflicts with primary_key")
+        effective_key = self.key
+        if effective_key is None and self.primary_key:
+            effective_key = ViewKey(self.primary_key)
+            object.__setattr__(self, "key", effective_key)
+        if effective_key is not None and not self.primary_key:
+            object.__setattr__(self, "primary_key", effective_key.columns)
+        if effective_key is not None and self.output_schema is not None:
+            self.output_schema.validate_key(effective_key)
+        return self
+
 
 class CompiledProgram(FrozenModel):
     """Deterministic compiler output ready for a :class:`Backend`.
@@ -983,7 +1021,7 @@ class CompiledProgram(FrozenModel):
     """
 
     name: str
-    sql: str = Field(repr=False)
+    sql: ProgramSql = Field(repr=False)
     spec_hash: str
     program_hash: str
     source_schema_fingerprint: str
@@ -1007,10 +1045,10 @@ class CompiledProgram(FrozenModel):
             raise ValueError("invalid compiled pipeline name")
         return value
 
-    @field_validator("sql")
+    @field_validator("sql", mode="before")
     @classmethod
-    def _sql(cls, value: str) -> str:
-        if not value.strip():
+    def _sql(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
             raise ValueError("compiled SQL must not be empty")
         return value
 
@@ -1109,9 +1147,14 @@ class CompiledProgram(FrozenModel):
     def from_compiler(cls, **values: Any) -> Self:
         """Construct compiler output with hashes derived from validated inputs."""
 
-        program_hash, spec_hash = cls._hashes_for_values(values)
+        normalized_values = dict(values)
+        # ProgramSql deliberately canonicalizes surrounding whitespace.  Hash
+        # the same value that model validation retains so compiler output is
+        # stable across construction and subsequent round trips.
+        normalized_values["sql"] = ProgramSql(normalized_values["sql"])
+        program_hash, spec_hash = cls._hashes_for_values(normalized_values)
         return cls(
-            **values,
+            **normalized_values,
             program_hash=program_hash,
             spec_hash=spec_hash,
         )
@@ -1242,7 +1285,7 @@ class QueryResult(FrozenModel):
     """Materialized ad-hoc query result with an explicit JSON wire encoding."""
 
     pipeline_name: str
-    sql: str
+    sql: AdHocSql
     columns: tuple[str, ...] = ()
     rows: tuple[dict[str, Any], ...] = Field(
         default=(),

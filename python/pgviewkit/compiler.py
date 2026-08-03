@@ -430,6 +430,8 @@ class PipelineCompiler:
                 CompiledView(
                     name=view.name,
                     primary_key=view.primary_key,
+                    key=view.key,
+                    output_schema=view.output_schema,
                     structured=view.ddl is None,
                     description=view.description,
                 )
