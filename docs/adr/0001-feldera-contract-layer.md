@@ -2,7 +2,7 @@
 
 - Status: conditionally accepted; paired alpha conformance gate, production gate closed
 - Date: 2026-07-25
-- Review: four GPT-5.6 Pro architecture/release-gate reviews
+- Review: iterative GPT-5.6 Pro architecture and release-gate reviews
 
 ## Context
 
@@ -92,19 +92,39 @@ The v1 component boundaries are:
    iterator advance with exact pre/post shared-lease probes while performing
    the network read outside either lease; discard a buffered batch if the
    post-read probe observes mutation or drift; move
-   synchronous SDK calls to separate bounded unary/subscription worker pools;
+   synchronous SDK calls to bounded observation/mutation/subscription worker
+   capacity;
    require a shared application-owned HMAC cursor key; and expose
    health/readiness, deterministic keyset snapshots, and best-effort public
    change streams. Exclusive controller mutations exclude the short shared
    probes but may proceed during the blocking HTTP read.
 6. **Conformance suite** — reject the exact unsupported official runtime without
    mutation and require the complete 11-table, 198-row PostgreSQL-oracle
-   micro-Chinook workload to pass on a distinctly identified, fully attested,
-   one-patch test overlay. The disposable live copy additionally widens only
+   micro-Chinook workload plus all 12 DBSP tutorial programs to pass as
+   complementary shards on one distinctly identified, fully attested,
+   one-patch test overlay. Recursive tutorials are isolated compiler/runtime
+   evidence, not managed-controller support. The disposable live copy additionally widens only
    `track.composer`, primes a deterministic 32 KiB external value, changes
    another column, and requires exact composer preservation plus complete
    oracle equality under mandatory `REPLICA IDENTITY FULL`. Both lanes are
    mandatory alpha gates; neither constitutes production admission.
+
+## Async execution amendment
+
+Version `0.4.0a1` makes high-level orchestration asyncio-only. SQLAlchemy
+`AsyncEngine` and `AsyncConnection` work is natively awaited and is never sent
+through a thread or a synchronous-engine adapter. The synchronous Feldera SDK
+is the bounded worker island: every plan/preparation/controller/service call
+borrows explicit mutation or observation capacity from one
+application-owned `AsyncExecutionPool`. Planning holds a temporary lease and a
+prepared facade holds one for its lifetime; facade close drains its operation
+gate and service, then releases its lease without closing the shared pool.
+Application shutdown closes prepared facades before the pool. Caller-owned
+engines, connections, backends, and pools are never disposed implicitly.
+Cancellation before acquisition dispatches nothing; after SDK dispatch it waits
+for worker completion, post-verification, ledger commit/rollback, transaction
+cleanup, and unlock. Trio coverage applies only to isolated AnyIO service
+primitives, not the high-level SQLAlchemy/FastAPI surface.
 
 ## Runtime admission amendment
 
@@ -126,7 +146,7 @@ remains in inspected upstream `main` and all inspected releases. At
 provenance-lock time the PR is open, unmerged, and has red CI, so it is
 change provenance rather than upstream approval. Accordingly:
 
-- the current release remains alpha (`0.3.0a1`) and is not production-ready;
+- the current release remains alpha (`0.4.0a1`) and is not production-ready;
 - the stock image is retained as a passing negative conformance target;
 - PgViewKit probes only `validate_program` connector endpoint generation and
   admits only `VERIFIED`; this observation does not attest full Rust
@@ -137,11 +157,17 @@ change provenance rather than upstream approval. Accordingly:
 - a fail-closed, lockfile-constrained test-only `linux/arm64` overlay applies
   exactly that one semantic source patch to the exact resolved stock platform
   manifest;
-- the stock-negative and overlay-positive Chinook tests are both required for
-  alpha conformance;
+- the stock-negative test and both overlay-positive Chinook and DBSP-tutorial
+  shards are required for alpha conformance;
 - the overlay is never selected by default, bundled with the Python
   distribution, supported as an upstream release, or recommended for
   production;
+- a separate main-only native-ARM64 workflow builds the overlay once, verifies
+  it before authentication, publishes only
+  `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and records `@sha256:` identity;
+- the verified-positive workflow never rebuilds it: Podman pulls that exact
+  digest into parallel Chinook and DBSP-tutorial shards, and aggregation rejects
+  missing/mismatched evidence or image identity;
 - the positive profile fails before mutation unless provenance, complete
   identity, and capability admission all succeed.
 
@@ -250,8 +276,16 @@ and delete. PostgreSQL 15+ `FOR TABLES IN SCHEMA` is rejected even when its
 current expansion contains only one table, because later table creation could
 silently widen it.
 
-`PostgresDeploymentLedger` has a durable logical table and a
-`cdc_source_ownership` table keyed by unsigned physical ID. Admission locks the
+`PostgresDeploymentLedger` control schema v3 has append-only revisions, a
+mutable per-name head, one active operation per pipeline, immutable terminal
+operation receipts, and a `cdc_source_ownership` table keyed by unsigned
+physical ID. Its six relations are `control_schema_metadata`,
+`deployment_ledger`, `cdc_source_ownership`, `deployment_operations`,
+`deployment_ledger_revisions`, and `deployment_operation_receipts`. The
+reviewed migration upgrades only exact recognized v1/v2 layouts, uses a
+`migration_in_progress` marker, installs update/delete-rejecting triggers on
+the append-only tables, records the v3 checksum, and then requires complete
+physical catalog attestation. Admission locks the
 logical row and old/target ownership rows, transaction-locks the union of
 physical IDs, rejects foreign owners, then changes ledger and ownership only
 after backend success. A pipeline-name advisory lock is insufficient by itself;
@@ -289,14 +323,20 @@ First creation follows the same rule: ledger absence plus an exact stopped
 target permits causal reassertion, never adoption; all other untracked states
 are drift.
 
-Reset itself commits against external PostgreSQL state before any durable
-ledger transition. There is no `resetting`/`decommissioning` marker, so a crash
-after reset but before target apply, backend deletion, or tombstone commit
-leaves the prior admission active and the exact backend stopped. Prepared
-status can still admit that tuple despite destroyed connector state. Prepared
-data execution separately requires `running` or `paused`, so the stopped state
-is rejected before an SDK data callback. Exact retry is the alpha recovery; a
-durable read-poisoning transition phase is still a production requirement.
+Before reset or backend mutation, control schema v3 records immutable operation
+intent. Verified reset atomically advances the operation checkpoint and poisons
+the head, so prepared status and data paths reject the deployment until exact
+recovery finalizes it. Owner/state epochs fence stale ledger writes; immutable
+terminal receipts make exact UUID-and-intent response-loss retries idempotent.
+They cannot prove that an already-dispatched SDK mutation in another live
+process has ended, so safe unattended cross-process takeover remains a
+production requirement.
+
+A fresh caller UUID against an exact already-serving deployment writes one
+immutable serving receipt after revalidation inside the existing admission
+transaction. It opens no nested transaction and creates no active operation,
+revision, ownership/head change, or backend call. Exact replay returns the
+receipt; conflicting UUID reuse fails closed.
 
 `decommission(destructive_acknowledged=True)` requires the exact applied
 manifest, exclusive lease, stopped exact backend (or absence during retry), and
@@ -416,6 +456,8 @@ from reaching the consumer.
 Deferred:
 
 - SQLAlchemy query-expression translation;
+- managed recursive SQL, pending qualified semantics, output schema/key rules,
+  dependency/SCC planning, and nontermination/resource policy;
 - PostgreSQL output sinks;
 - direct/native DBSP backend;
 - multi-backend abstractions;
@@ -427,17 +469,18 @@ Deferred:
 
 ## Release gates
 
-Alpha conformance requires both a clean, non-mutating `UNSUPPORTED` result from
-the exact official image and a complete `VERIFIED`/Chinook pass from the exact
-one-patch overlay after the separately acknowledged, sentinel-proven database
-reset is admitted for a serialized run. A positive pass proves PgViewKit's
+Alpha conformance requires a clean, non-mutating `UNSUPPORTED` result from the
+exact official image and complete `VERIFIED` Chinook plus DBSP-tutorial shards
+from the exact one-patch overlay after the separately acknowledged,
+sentinel-proven database reset is admitted for a serialized run. A positive
+pass proves PgViewKit's
 declared path and workload
 against that diagnostic executable only. It does not prove upstream support,
 production security/operations, other architectures, arbitrary SQL/data,
 cursor-vector quiescence, cross-table atomicity, exactly-once recovery,
 long-running behavior, or scale.
 
-The controlled local positive run completed on 2026-07-25. Its complete JUnit
+The historical pre-0.4 controlled local positive run completed on 2026-07-25. Its complete JUnit
 records `tests=2`, `passed=1`, `skipped=1`, `failures=0`, `errors=0`, and
 suite time `216.375` seconds; the runner completed in `216.38` seconds with 685
 deselections and one third-party Starlette warning. The JUnit SHA-256 is
@@ -448,6 +491,7 @@ the attestation SHA-256 is
 `5b709c7fe26eb33f7900fb572060aef9f11a342282976f4db189f4601a37f071`,
 and the subject manifest is
 `sha256:129d28cd13159bdbd627177e9a6ff5a7cb0760dd8c4f321466577fd6c84bd6d3`.
+It does not qualify the 0.4 two-shard GHCR gate.
 The auxiliary config digest is
 `sha256:2602eac16a8defdcf6c2f8c3a36fd2a6c2a58db3288dcbebafb984be1c4ed343`,
 and the pipeline-manager binary SHA-256 is
@@ -473,6 +517,10 @@ document:
    deployment.
 9. continuous source/publication drift detection and a trustworthy freshness
    signal while a backend remains in a serving state.
+10. safe unattended cross-process recovery through durably observed worker
+    completion, or a persisted dispatch lease/deadline plus post-expiry backend
+    reconciliation that excludes concurrent external mutations. An arbitrary
+    elapsed-time grace period is not sufficient.
 
 ## Consequences
 

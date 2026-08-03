@@ -49,6 +49,15 @@ Feldera supplies capabilities that would otherwise have to be rebuilt:
 5. queries, snapshots, and subscriptions;
 6. an official Python SDK.
 
+Compiler capability is not managed-support scope. The high-level native facade
+does not expose recursive SQL. A low-level caller can pass recursive Feldera SQL
+through opaque `ProgramSql`, but that use is experimental and outside managed
+support; PgViewKit does not claim a general recursive-SQL classifier. The
+isolated tutorial programs exercise compiler/runtime conformance only. Managed
+recursion still needs an upstream-qualified semantic profile, recursive output
+schema/key rules, dependency/SCC planning, and a nontermination/resource
+policy.
+
 The integration still adds useful application-level behavior: deterministic schema
 compilation, explicit compatibility diagnostics, fail-closed runtime admission,
 deployment ownership, FastAPI lifespan and dependencies, bounded subscription
@@ -57,9 +66,9 @@ results with PostgreSQL. Executable connector SQL contains the injected
 PostgreSQL URI and is therefore secret material; this package does not claim
 otherwise.
 
-### Version 0.3 composition and reconciliation boundary
+### Version 0.4 composition and reconciliation boundary
 
-`0.3.0a1` adds a declarative facade over the same compiler/controller/service
+`0.4.0a1` exposes a declarative facade over the same compiler/controller/service
 path. It is intentionally composition, not a second deployment engine:
 
 ```text
@@ -69,7 +78,7 @@ NativePostgresPipeline
   |        postgres_connection_resolver)
   |     +-- reflect every live relation
   |     +-- compare optional declared SQLAlchemy shape
-  |     +-- compile deterministic Feldera SQL
+  |     +-- render deterministic Feldera program SQL
   |     +-- compile secret-free source contracts
   |     +-- probe runtime capability
   |     +-- run read-only PostgreSQL preflight
@@ -104,7 +113,7 @@ redacted representation.
 Neither `plan()` nor `inspect()` mutates PostgreSQL or Feldera. They do not
 execute setup SQL, create/alter the ledger, acquire the deployment lock, create
 or replace a pipeline, or start a runtime. Generated source/publication,
-replica-identity, optional truncate-guard, and shared state-store statements
+replica-identity, mandatory truncate-guard, and shared state-store statements
 remain output-only until an operator explicitly executes a reviewed migration.
 
 Every facade generation greater than one is conservatively treated as a
@@ -153,16 +162,17 @@ with an exact PUT and commits only the immutable Feldera UUIDv7 and monotonic
 core version returned directly by that attempt; it never adopts the observed
 target as authority.
 
-Connector reset commits externally before the logical ledger records any
-transition. There is no durable `resetting` or `decommissioning` marker. A
-crash after reset but before target apply, backend deletion, or tombstone commit
-leaves the old admission active and the exact backend stopped; prepared status
-can still verify that tuple although its connector state has been destroyed.
-Prepared data execution independently requires `running` or `paused`, so a
-snapshot/query/subscription SDK callback is not invoked against that stopped
-backend. The only recovery is to keep it stopped and retry the exact operation.
-A durable transition/poison phase that excludes ordinary reads is required
-before production admission despite this serving-state check.
+Control schema v3 records immutable apply, resnapshot, or decommission intent
+before externally committed reset or backend work. Once reset is verified, the
+operation and head advance atomically to a read-poisoning phase; prepared status
+and every data path reject the active operation even if the prior backend still
+exists. Checkpoints and terminal finalization use UUID/owner/state-epoch
+compare-and-set, and terminal results append an immutable receipt in the same
+transaction as the head/revision/ownership transition. Exact UUID-and-intent
+retries retrieve that result; conflicting reuse fails closed. Recovery keeps
+the backend stopped and resumes only the exact inspected operation. Epochs
+prevent stale ledger writes but do not prove an older live SDK call has ended,
+so unattended cross-process takeover remains a production blocker.
 
 `DeploymentInspector` reads desired manifest state, runtime identity and
 capability, live source schema, complete PostgreSQL preflight, the deployment
@@ -264,8 +274,10 @@ cached manifest.
 
 Raw `SourceTable.ddl` that embeds native PostgreSQL CDC is rejected because it
 has no structured schema metadata or connector identity to inspect independently.
-Controller deployments are synchronous create-or-replace operations
-(`replace=True`, `wait=True`) only.
+The Feldera SDK deployment call uses synchronous create-or-replace semantics
+(`replace=True`, `wait=True`) only. The synchronous facade invokes it directly;
+the asyncio facade awaits the same bounded, non-abandoning work through the
+application-owned `AsyncExecutionPool`.
 
 ### Native async execution boundary
 
@@ -293,6 +305,22 @@ synchronous engine. `AsyncPreparedNativePostgresPipeline` then exposes
 awaitable inspection, apply, resnapshot reset, status, lifecycle, and
 decommission operations while retaining the same manifest, ownership, and
 reconciliation semantics as the synchronous facade.
+
+The high-level orchestration API is explicitly **asyncio-only** because
+SQLAlchemy's `AsyncEngine` and supported PostgreSQL async drivers are
+asyncio-based. AnyIO remains an internal service/concurrency dependency and
+selected service primitives are exercised under Trio, but this is not a public
+promise that `plan_async()`, `prepare_async()`, the prepared facade, FastAPI
+router, or their SQLAlchemy resources can run on Trio.
+
+Every high-level async plan or prepared facade borrows an explicit,
+application-owned `AsyncExecutionPool`. Planning holds a temporary lease;
+`AsyncPreparedNativePostgresPipeline` holds its lease for the complete facade
+lifetime. The application closes prepared facades before closing the shared
+pool. Pool close enters draining state, waits for all leases and dispatched
+workers, and never releases capacity for a synchronous callback that is still
+running. PgViewKit never creates an implicit high-level pool and never closes a
+pool while another prepared facade owns a lease.
 
 All SQLAlchemy async operations remain native awaits. No reflection, preflight,
 query, transaction, advisory lock, ledger operation, state reset, close, or
@@ -445,16 +473,23 @@ publication replacement that changes any bound value is rejected before
 backend or connector-state mutation.
 
 `PostgresDeploymentLedger` is the authoritative compare-and-set for both the
-logical name and physical IDs. Its reviewed migration creates
-`pgviewkit_control.deployment_ledger` and
-`pgviewkit_control.cdc_source_ownership`; setup is never implicit. Admission
+logical name and physical IDs. Its reviewed control-schema-v3 migration creates
+`control_schema_metadata`, the mutable `deployment_ledger` head,
+`cdc_source_ownership`, `deployment_operations`, append-only
+`deployment_ledger_revisions`, and append-only
+`deployment_operation_receipts`; setup is never implicit. The same exact
+migration upgrades recognized v1/v2 layouts, marks the migration in progress,
+installs immutable revision/receipt triggers, and commits only after recording
+the v3 schema checksum. Startup attests the complete physical catalog rather
+than trusting that metadata row alone. Admission
 row-locks the logical pipeline and owned rows, takes transaction advisory locks
 for the union of old and target physical IDs, rejects orphaned or mismatched
 ownership, rejects any target owned by a different pipeline, and atomically
 claims the target/releases removed IDs only after backend success. A
 pipeline-name advisory lock alone cannot provide this global property. Every
 controller that could address overlapping sources MUST use the same ledger
-database, schema, and ownership table. When facade preparation derives its
+database, schema, and complete attested v3 relation set. When facade preparation
+derives its
 read-only inspector from `PostgresDeploymentLedger`, it forwards the writer's
 exact connectable, schema, logical table, and `ownership_table`; a custom
 ownership table is never replaced by the default reader setting.
@@ -502,6 +537,25 @@ and binds the new direct response before the transaction may commit. A changed
 UUID detects delete/recreate; a changed version under the same UUID detects
 mutate/restore even when tags and content were restored.
 
+Terminal apply, resnapshot, and decommission transitions append an immutable
+operation receipt in the same PostgreSQL transaction that changes the head,
+revision, and physical ownership. A caller-keyed apply against an exact
+already-serving deployment appends its receipt inside the existing admission
+transaction after revalidation; it opens no nested transaction and creates no
+revision, ownership change, active operation, or backend call. A caller-supplied
+operation UUID plus its exact immutable intent can therefore retrieve the
+original terminal result after response loss; the same UUID with different
+intent is a conflict. Receipt rows are history, not mutable command state.
+
+Owner and state epochs compare-and-set every operation checkpoint and prevent a
+superseded worker from committing later ledger state. They do **not** prove that
+an already-dispatched synchronous Feldera SDK call in another live process has
+returned. `0.4.0a1` has no time-based automatic takeover: an operator may present
+recovery authority only after independently proving the former worker has
+terminated. Safe unattended cross-process takeover remains a production blocker
+until worker completion is durably observed, or a dispatch lease/deadline plus
+post-expiry reconciliation makes concurrent external mutations impossible.
+
 Legacy ledger rows without a trusted UUID/version pair fail closed
 unconditionally, including for a newer requested generation. They require an
 explicit operator maintenance migration/reset that establishes a fresh trusted
@@ -543,7 +597,7 @@ inspected upstream main branch and all inspected releases.
 
 That finding changes the release posture:
 
-- PgViewKit is versioned `0.3.0a1`;
+- PgViewKit is versioned `0.4.0a1`;
 - stock `0.324.0` is a required negative conformance target;
 - a fail-closed, lockfile-constrained `linux/arm64` test overlay extracts only
   the one-line classifier hunk whose provenance is unmerged upstream
@@ -553,12 +607,14 @@ That finding changes the release posture:
   durability and shutdown changes—is excluded from the overlay;
 - at provenance-lock time that PR is open, unmerged, and has red CI, so it is
   change provenance rather than upstream approval;
-- the official-image negative test and overlay positive Chinook differential
-  test are both mandatory alpha conformance gates;
+- the official-image negative test plus overlay-positive Chinook differential
+  and 12-program DBSP-tutorial shards are mandatory alpha conformance gates;
+  recursive tutorials remain outside managed-controller support;
 - the overlay is never a production candidate, default runtime, upstream
   support claim, or artifact bundled in the Python distribution;
-- a controlled local positive run completed on 2026-07-25 with complete JUnit,
-  CycloneDX, and in-toto evidence accepted by `verify --require-passed`;
+- a historical pre-0.4 local positive run completed on 2026-07-25 with complete
+  JUnit, CycloneDX, and in-toto evidence accepted by `verify --require-passed`;
+  it does not qualify the 0.4 two-shard GHCR gate;
 - production readiness remains unclaimed because that pass is test-only
   evidence for the patched diagnostic build.
 
@@ -626,7 +682,7 @@ Every overlay run must retain a machine-readable provenance record containing:
   lane is a separate gate result; Compose/volume teardown occurs after
   attestation verification and is not an attested predicate.
 
-The retained local run has subject manifest
+The retained historical pre-0.4 local run has subject manifest
 `sha256:129d28cd13159bdbd627177e9a6ff5a7cb0760dd8c4f321466577fd6c84bd6d3`.
 The runner completed in `216.38` seconds with one pass, one expected profile
 skip, 685 deselections, and one third-party Starlette warning. JUnit records
@@ -714,15 +770,11 @@ provisioning. The separate
 acknowledges deletion only of the explicitly named, previously absent Feldera
 pipeline and its storage. Neither acknowledgement implies the other.
 
-Because the database objects are fixed, all positive runs sharing a database
-MUST be serialized. The protected workflow uses one non-cancelling concurrency
-group. It is a self-contained `ubuntu-24.04-arm` Podman job using the disposable
-Compose stack rather than remote connection or sentinel secrets. After pytest
-succeeds, the overlay runner generates and immediately verifies complete JUnit
-XML, a deterministic CycloneDX 1.6 SBOM, and an in-toto attestation whose
-subject is the Podman OCI manifest digest and whose predicate binds and
-revalidates the JUnit and SBOM hashes; CI uploads those verified outputs. The
-supported local reproduction path is Podman-only:
+Because the database objects are fixed, positive executions that share one
+database MUST be serialized. A local all-tests reproduction uses one
+self-contained native-ARM64 Podman/Compose stack and generates a complete JUnit
+report, deterministic CycloneDX 1.6 SBOM, and in-toto attestation whose subject
+is the local OCI manifest digest. The supported local path is Podman-only:
 
 ```sh
 make test-e2e-overlay-build
@@ -732,6 +784,18 @@ make test-e2e-overlay
 The wrapper validates the local artifact, supplies the Compose-provisioned
 sentinel and both acknowledgements, starts the already-built image with
 `podman compose`, and tears down its volumes by default.
+
+The hosted gate separates image construction from workload execution. The
+main-only builder publishes the verified test-only ARM64 artifact as
+`ghcr.io/goodhamgupta/pgviewkit-feldera-test` and emits its immutable manifest
+digest. The verified-positive workflow accepts only an exact
+`ghcr.io/goodhamgupta/pgviewkit-feldera-test@sha256:<64 lowercase hex>`
+reference, resolves it once, and supplies it to two native-ARM64 Podman shards:
+`chinook` and `dbsp-tutorial`. Each shard emits its own JUnit, CycloneDX, and
+in-toto evidence. A final non-container job checks the exact six-file inventory,
+both shard commands/results/hashes, and identical manifest/platform/label/image
+observations before publishing the combined gate artifact. GHCR reuse removes
+the prior per-run overlay rebuild without weakening digest identity.
 
 ## Consistency contract
 
@@ -764,18 +828,19 @@ The formal contract models:
 
 `dbsp`, Feldera server, and the `feldera` Python package are separate release
 artifacts. Even when they publish matching versions, their pre-1.0 APIs can change
-rapidly. The real E2E profile pins a tested server image tag and Python SDK version.
-Upgrades must pass contract and Chinook differential tests before the tuple changes.
+rapidly. The real E2E profile pins an immutable server image reference and Python SDK version.
+Upgrades must pass contract, Chinook differential, and DBSP-tutorial tests before
+the tuple changes.
 
 Current reference tuple:
 
 | Component or lane | Identity | Required result |
 |---|---|---|
-| PgViewKit | `0.3.0a1` | alpha; declarative planning/inspection are read-only; production gate closed |
+| PgViewKit | `0.4.0a1` | alpha; declarative planning/inspection are read-only; production gate closed |
 | Python | 3.11–3.13 | unit/type checks pass |
 | `feldera` Python SDK | 0.324.0 | adapter contract passes |
 | Official negative lane | `0.324.0`; revision `79b56b76…69214`; build ID `feldera-official-0.324.0-arm64`; platform `linux/arm64`; index `sha256:7eb67e48…50ea48`; platform manifest `sha256:6832945b…e7ae5` | capability `UNSUPPORTED`, no mutation |
-| One-patch positive lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; manifest `sha256:129d28cd…bd6d3` | local attested capability `VERIFIED` and complete 11-table, 198-row micro-Chinook E2E passed; test-only and production-ineligible |
+| Historical one-patch local lane | same upstream version/revision/base/platform; build ID `pgviewkit-test-postgres-cdc-classifier-v1`; only the one-line classifier hunk from PR #6652 head `19b8d33…cd235`; all durability/shutdown hunks excluded; manifest `sha256:129d28cd…bd6d3` | 2026-07-25 pre-0.4 local micro-Chinook evidence only; historical and non-qualifying for the 0.4 two-shard GHCR gate |
 | PostgreSQL | 17.5, image-index digest `sha256:aadf2c06…9b302`; separately acknowledged disposable target with matching pre-existing guard row | preflight/integration and batch-oracle pass; positive runs serialized |
 | Quint | 0.32.0 | parse/typecheck/model tests and simulation pass |
 
@@ -849,11 +914,13 @@ exist. Importing PgViewKit, generating the plan, and running preflight never
 execute this DDL automatically.
 
 The pinned adapter ignores PostgreSQL `TRUNCATE` events, which would leave
-permanent stale rows. Alpha therefore has a hard operational rule: CDC source
-tables must not be truncated after initial snapshot. The setup generator can add
-an optional, idempotent table-level `BEFORE TRUNCATE` trigger; it does not pretend
-that publication configuration or read-only preflight can detect future
-violations.
+permanent stale rows. Native CDC therefore excludes truncate events from the
+dedicated publication and the default setup installs an idempotent table-level
+`ENABLE ALWAYS BEFORE TRUNCATE` guard. Strict preflight authenticates the exact
+trigger, function, ownership, dependencies, and catalog identity; an omitted,
+disabled, replaced, or differently owned guard fails closed. This remains a
+current catalog attestation rather than proof that no historical truncate or
+other incompatible state ever occurred.
 
 PostgreSQL output sinks are a v1 non-goal. Their key requirements, experimental
 status, and potential source-publication feedback loops add a separate correctness
@@ -864,18 +931,20 @@ surface. V1 exposes snapshots and change subscriptions only.
 Each Uvicorn worker executes application lifespan independently. Pipeline
 deployment is therefore an operator concern and never a lifespan side effect.
 Every prepared service is wired to the exact immutable manifest. Status,
-snapshot callbacks, and subscription construction acquire the controller
-lock's shared advisory lease, verify the exact ledger generation/keyed manifest
-identity/physical ownership, keyed backend tag, one-observation executable
-content/full normalized runtime root, and exact durable/live UUIDv7/core
-version, then execute while mutations are excluded. Subscription network reads
-use the shorter two-probe protocol below. Mutations acquire the exclusive
+snapshot, and subscription operations use short shared-lease probes before and
+after unfenced Feldera SDK I/O. Each probe verifies the exact ledger
+generation/keyed manifest identity/physical ownership, absence of an active
+operation, keyed backend tag, one-observation executable content/full normalized
+runtime root, and exact durable/live UUIDv7/core version. A mutation may run
+while the SDK query or socket read is in flight; the post-probe discards a result
+whose admission changed instead of serving it as current. This is deliberately
+not a shared lock spanning network I/O. Mutations acquire the exclusive
 counterpart. Shared probes coexist; a shared lease and an exclusive lease never
-coexist. If the built-in lock and ledger share the same connectable object,
-the ledger check runs on the session that owns the shared lock. One concurrent
-prepared read therefore needs one pool checkout; independent concurrent reads
-each need their own checkout. Distinct connectables keep their lock and ledger
-pool ownership separate.
+coexist. If the built-in lock and ledger share the same connectable object, the
+ledger check runs on the session that owns the shared lock. One probe therefore
+needs one pool checkout; independent concurrent probes each need their own
+checkout. Distinct connectables keep their lock and ledger pool ownership
+separate.
 
 Snapshot queries and subscription construction are separately fenced. For each
 synchronous iterator `next()`, a short shared lease performs an exact
@@ -913,7 +982,8 @@ ledger/backend/physical-ownership disagreement is `DRIFT`. A known or suspected
 source-contract violation invalidates the read surface: pause or shut down,
 reconcile with the operator, and perform a full resnapshot unless continuity is
 independently proven. Alpha deployments requiring prompt detection must
-schedule inspection and use an independent freshness signal.
+schedule inspection and independent PostgreSQL/runtime monitoring, explicitly
+without promoting those observations to authenticated end-to-end freshness.
 
 Advisory-lock and ledger connection/transaction lifecycle exceptions are
 translated to detached, bounded, redacted controller/ledger errors. If the
@@ -1014,7 +1084,8 @@ Alpha conformance requires both of these exact, non-substitutable results:
 2. the one-patch, provenance-complete overlay returns `VERIFIED`, passes strict
    state-store/logical-replication preflight, and passes the complete 11-table,
    198-row micro-Chinook snapshot/mutation/rollback/pause-resume differential
-   suite, restart refusal, full resnapshot, generation-two view expansion,
+   suite plus all 12 DBSP tutorial programs, restart refusal, full resnapshot,
+   generation-two view expansion,
    generation-fenced FastAPI reads, terminal forced stop, and decommission after both destructive
    acknowledgements and the independent database sentinel admit a serialized
    run.
@@ -1025,15 +1096,16 @@ the positive capability, preflight, differential, modeled-safety, identity, and
 provenance gates. It must have its version, revision, build ID, platform, and
 immutable image identity recorded.
 
-The full 11-table, 198-row Chinook lane improves application-level evidence but
-does not remove any production blocker. In particular, production still needs
+The Chinook and DBSP-tutorial shards improve application-level evidence but do
+not remove any production blocker. Recursive tutorial cases remain isolated
+from managed admission. In particular, production still needs
 an unmodified supported runtime, an upstream-supported native PostgreSQL CDC
 path, a documented recovery/checkpoint contract, successful checkpointed
 stop/restart, trustworthy cursor/lag/snapshot observability or a precisely
-scoped alternative freshness contract, a durable read-excluding
-reset/decommission transition phase, continuous source/publication drift
-detection, sustained
-fault/upgrade/scale testing, and an operational security review.
+scoped alternative freshness contract, continuous source/publication drift
+detection, safe unattended cross-process recovery after a dispatched SDK
+mutation, sustained fault/upgrade/scale testing, and an operational security
+review.
 Planning, inspection, schema-diff, and
 observer APIs do not compensate for those missing runtime guarantees.
 

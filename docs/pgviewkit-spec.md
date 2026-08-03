@@ -1,7 +1,7 @@
 # PgViewKit: a literate contract for incremental PostgreSQL views
 
 Status: executable design specification<br>
-Current release target: `0.3.0a1`<br>
+Current release target: `0.4.0a1`<br>
 Async support status: implemented and validated for alpha conformance; this
 does not claim production readiness<br>
 Release maturity: alpha; paired test-conformance gate, production gate closed<br>
@@ -47,7 +47,9 @@ missing-`PostgresCdcInput` classifier hunk extracted from unmerged upstream
 [PR #6652](https://github.com/feldera/feldera/pull/6652), commit
 [`19b8d33d8b9fc15049a4b78405e2877dc06cd235`](https://github.com/feldera/feldera/commit/19b8d33d8b9fc15049a4b78405e2877dc06cd235)—and
 MUST pass the complete 11-table, 198-row positive micro-Chinook differential
-suite. This diagnostic
+suite and all 12 DBSP tutorial programs as separate evidence shards. Recursive
+tutorial programs remain isolated compiler/runtime conformance and do not enter
+managed-controller support. This diagnostic
 overlay is not an upstream release or a production runtime. The PR-head commit
 changes eight files; every other hunk, including its durability and shutdown
 changes, MUST be excluded. Passing both lanes does not open the production gate.
@@ -84,7 +86,7 @@ inventory reservation, uniqueness decision, or other write-path invariant.
 flowchart LR
     App["FastAPI / application"] --> API["PgViewKit Python API"]
     ORM["SQLAlchemy metadata and sessions"] --> API
-    API --> Plan["NativePostgresPipeline.plan<br/>reflection + compilation + preflight<br/>mutation-free"]
+    API --> Plan["NativePostgresPipeline.plan<br/>reflection + program assembly + preflight<br/>mutation-free"]
     Plan --> Validate["non-mutating validation"]
     Plan --> Report["secret-free preparation report<br/>contracts + safe fingerprints + setup SQL"]
     Identity["runtime identity<br/>version + revision + build ID + platform<br/>optional image digest"] --> Validate
@@ -257,7 +259,7 @@ canonicalizes column types and ordering but never removes duplicates.
 The names in this section describe the behavioral surface. Concrete modules may
 split them into configuration models, manager objects, and backend protocols.
 
-Version `0.3.0a1` exposes one declarative native-PostgreSQL composition path:
+Version `0.4.0a1` exposes one declarative native-PostgreSQL composition path:
 
 - `NativePostgresSourceBinding` binds a live reflected relation and optional
   declared SQLAlchemy table/model to one named `PostgresCDCConfig`;
@@ -477,9 +479,16 @@ stable content fingerprint. `DeploymentManifest.create()` MUST authenticate the
 pipeline name plus internal compiled-program hash with HMAC-SHA256 domain
 `pgviewkit-program-identity-v1\0`, and MUST authenticate the complete
 provisional manifest with distinct domain
-`pgviewkit-manifest-identity-v1\0`. The concrete generation ledger durably
-records `(pipeline_name, generation, manifest_identity, decommissioned,
-applied_at)`; that keyed identity authenticates runtime identity, the compiled
+`pgviewkit-manifest-identity-v1\0`. Control schema v3 contains
+`control_schema_metadata`, the mutable `deployment_ledger` head,
+`cdc_source_ownership`, one active `deployment_operations` row per name,
+append-only `deployment_ledger_revisions`, and append-only
+`deployment_operation_receipts`. The reviewed migration upgrades only exact
+recognized v1/v2 layouts, marks migration in progress, installs immutable
+revision/receipt triggers, records a v3 checksum, and requires complete physical
+catalog attestation before use. Each successful revision durably records the
+generation, manifest identity, backend UUID/version, and applied time; that
+keyed identity authenticates runtime identity, the compiled
 source-schema fingerprint, every native-CDC preflight evidence object, and
 required literal `alpha_accepted=true`. Raw compiler/manifest hashes MUST NOT be
 written to durable, backend, or public artifacts.
@@ -488,8 +497,10 @@ The concrete `SourceTable` fields are `postgres_source_schema` and
 explicit table schema; native-CDC compilation rejects missing fields or a
 connector relation mismatch.
 `PipelineSpec` has no deployment-replacement option; deployment policy belongs
-to the controller. Applying a manifest MUST use synchronous create-or-replace
-semantics (`replace=true`, `wait=true`), acquire the per-pipeline controller
+to the controller. Applying a manifest MUST invoke the synchronous Feldera SDK
+with create-or-replace semantics (`replace=true`, `wait=true`); the public
+asyncio facade awaits that bounded non-abandoning call through its explicit
+`AsyncExecutionPool`. Apply MUST acquire the per-pipeline controller
 exclusive lease, authenticate both keyed identities, open a ledger transaction,
 and read the logical/physical ownership rows `FOR UPDATE`. Other replace or
 wait values fail before validation or locking. A lower generation is stale; the
@@ -514,9 +525,10 @@ ledger pool ownership. Mutation paths MAY open inspector, preflight,
 connector-state, and ledger connections while the exclusive lock session
 remains held, so operators MUST size or separate those pools for the
 application's actual mutation concurrency. Only matching in-fence observations
-permit ledger comparison. Every potentially overlapping controller MUST use the same
-PostgreSQL ledger database/schema and both `deployment_ledger` and
-`cdc_source_ownership` tables; a per-name advisory lease is insufficient.
+permit ledger comparison. Every potentially overlapping controller MUST use the
+same PostgreSQL ledger database/schema and complete attested six-relation v3
+set, with identical configured table names; a per-name advisory lease is
+insufficient.
 Admission transaction-locks the union of prior and target physical IDs and
 rejects any ID owned by another pipeline. For a higher generation, the ledger
 transaction and controller lock remain held while the backend applies the
@@ -598,6 +610,17 @@ The normative test inputs are locked in
 [`tests/infra/feldera-0.324.0-cdc-classifier/provenance.lock.json`](../tests/infra/feldera-0.324.0-cdc-classifier/provenance.lock.json);
 the disposable stack is
 [`compose.verified-e2e.yaml`](../compose.verified-e2e.yaml).
+
+Hosted construction is a separate main-only native-ARM64 workflow. It verifies
+the local image before authenticating, publishes only
+`ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and emits the immutable manifest
+reference. The positive gate MUST accept only
+`ghcr.io/goodhamgupta/pgviewkit-feldera-test@sha256:<64 lowercase hex>`, resolve
+it once, pull it with Podman, and supply that exact reference to parallel
+`chinook` and `dbsp-tutorial` shards. Aggregation MUST require the exact six
+evidence files and verify both commands, JUnit results/hashes, SBOM hashes,
+attestation subjects, and identical manifest/platform/label/image observations.
+No positive shard may rebuild or select a mutable tag.
 
 The overlay build/run MUST emit and retain provenance containing the upstream
 version/revision, base index and resolved platform-manifest digests, broad
@@ -764,8 +787,9 @@ Merely discovering an operation is not recovery authority.
 owner epoch, state epoch, intent, and latest checkpoint. A new controller may
 resume only when the caller explicitly supplies that complete tuple and every
 immutable source/target field still matches. Successful takeover increments
-both epochs before returning; every stale worker then loses checkpoint and
-finalization authority. A checkpoint advances `state_epoch`, never
+both epochs before returning; every stale worker then loses PostgreSQL
+checkpoint and finalization authority. The caller must separately know that no
+older SDK mutation remains in flight. A checkpoint advances `state_epoch`, never
 `owner_epoch`. Skipping, reordering, changing a checkpoint target identity, or
 resuming a poisoned operation fails closed.
 
@@ -787,8 +811,16 @@ UUID and complete intent returns that recorded outcome without a second
 backend call or revision; reusing the UUID with any conflicting field fails
 closed. Successful decommission finalization likewise requires
 `BACKEND_VERIFIED`, inserts its tombstone receipt, releases ownership, moves the
-head to `TOMBSTONED`, and removes the active operation atomically. A reset
-reaching `RESET_VERIFIED`
+head to `TOMBSTONED`, and removes the active operation atomically.
+
+An apply request with a fresh caller UUID may instead find the exact deployment
+already serving. After revalidating it in the open admission transaction, the
+ledger inserts one immutable serving receipt for equal source/target intent and
+commits once. It MUST NOT open a nested receipt transaction, append a revision,
+change ownership/head, create an active operation, or call the backend. Exact
+retry returns that receipt and conflicting UUID reuse fails closed.
+
+A reset reaching `RESET_VERIFIED`
 immediately maps the head to `POISONED`; the old generation can never serve
 again even if the process stops before target apply. An unreconciled exception
 after externally committed work also poisons the operation/head. Prepared
@@ -892,6 +924,15 @@ operation or poisoned head before backend work. Recovery keeps the backend
 stopped, calls `inspect_transition()`, and explicitly resumes the same UUID and
 epoch tuple; it never infers authority from the stopped backend or a matching
 manifest.
+
+The epoch tuple fences later PostgreSQL checkpoint writes; it is not evidence
+that an older synchronous Feldera SDK request in another live process has
+ended. This alpha exposes no time-based unattended takeover. A recovery caller
+MUST independently establish that the former worker has terminated before it
+presents takeover authority. Stable support remains blocked until worker
+completion is durably observed, or a persisted dispatch lease/deadline and
+post-expiry reconciliation protocol prevents concurrent external mutations.
+Waiting an arbitrary grace period is not sufficient authority.
 
 First native creation MUST be generation one and target state MUST be clean. If
 backend deployment succeeded but finalization did not, an exact stopped target
@@ -1083,7 +1124,7 @@ This boundary avoids undefined ordering between direct ingress and CDC and
 avoids implying transactional or exactly-once output behavior that the
 underlying open-source runtime contract does not provide.
 
-### 4.8 Implemented async architecture for `0.3.0a1`
+### 4.8 Implemented async architecture for `0.4.0a1`
 
 This alpha release adds a mode-pure async control plane. The implementation is
 validated by the unit, real-PostgreSQL, FastAPI, cancellation, Quint, and
@@ -1237,8 +1278,13 @@ SQLAlchemy is used for metadata, safe identifiers, PostgreSQL type discovery,
 and application ergonomics. PgViewKit does not participate in the ORM identity
 map and does not make DBSP output objects persistent ORM entities.
 
-A v1 view is supplied as reviewed Feldera SQL in a structured
-`MaterializedView`. SQLAlchemy is used only to reflect/register PostgreSQL source
+A v1 view is supplied as reviewed `ProgramSql` in a structured
+`MaterializedView`. Plain strings at that public construction boundary are
+validated and converted to `ProgramSql`. `AdHocSql` is a distinct type used
+only for bounded read-only Feldera runtime queries. Cross-dialect values and
+SQLAlchemy expressions are rejected at every program and ad-hoc boundary,
+including copied/reconstructed models and manually constructed schema values.
+SQLAlchemy is used only to reflect/register PostgreSQL source
 metadata and to map source types. PgViewKit does not accept SQLAlchemy Core
 `Select` objects, ORM queries, or a package expression builder: PostgreSQL and
 Feldera have different SQL dialects, and silently lowering one expression tree
@@ -1246,9 +1292,10 @@ would make semantic drift difficult to detect. Applications may generate a SQL
 string outside PgViewKit, but that string is then treated as explicit Feldera
 SQL and validated by Feldera's compiler.
 
-User text is never concatenated into an identifier or SQL fragment by
+User text is never concatenated into an identifier or generated SQL fragment by
 PgViewKit. Schema-qualified and quoted source identifiers retain their
-PostgreSQL meaning.
+PostgreSQL meaning. Feldera remains the only compiler for both SQL types;
+PgViewKit never sends either through a SQLAlchemy compiler.
 
 ### 5.1 Query feature classes
 
@@ -1262,10 +1309,21 @@ Required relational coverage includes:
 - grouping and `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`;
 - scalar expressions, casts, null predicates, and supported string/date
   functions;
-- supported windows and recursion only when accepted by the backend compiler.
+- supported windows when accepted by the backend compiler.
 
-Backend SQL is the source of truth. PgViewKit MUST reject non-string view
-expressions rather than attempting to translate or change their meaning.
+The high-level native facade does not expose recursive SQL. A low-level caller
+can place recursive Feldera SQL in opaque `ProgramSql`, but that pass-through is
+experimental and outside managed support; PgViewKit does not claim to classify
+or reject every recursive form. The repository's isolated recursive tutorial
+programs are compiler/runtime conformance fixtures, not a supported pipeline
+feature. Managed recursion still needs an upstream-qualified semantic profile,
+recursive output schema and key rules, strongly connected component/dependency
+planning, and explicit nontermination/resource policy before it can join the
+stable catalogue.
+
+Backend SQL is the source of truth. PgViewKit MUST reject `AdHocSql`,
+SQLAlchemy expressions, arbitrary string subclasses, and other cross-dialect
+view expressions rather than attempting to translate or change their meaning.
 Ordering without a deterministic key is not a durable property of a relation.
 `LIMIT`/top-k and windows require explicit backend support and deterministic
 tie-breaking.
@@ -1485,7 +1543,7 @@ automatically execute privileged statements such as:
 - replication-role grants;
 - `GRANT EXECUTE` on `pg_control_system()` or `pg_control_checkpoint()`;
 - `ALTER TABLE ... REPLICA IDENTITY`.
-- an optional table-level `BEFORE TRUNCATE` guard trigger.
+- an exact table-level `ENABLE ALWAYS BEFORE TRUNCATE` guard trigger.
 
 The operator applies reviewed SQL through normal migration or administration
 processes. Generated SQL is deterministic and safe to rerun where PostgreSQL
@@ -1580,13 +1638,14 @@ compiled circuit changes the schema fingerprint and moves the pipeline to
 `TRUNCATE` is outside the v1 CDC source contract. Applications and operators
 MUST NOT truncate a registered source table, including `TRUNCATE ... CASCADE`;
 they must issue keyed `DELETE` statements if row-removal deltas are required.
-This prohibition is hard even when no guard is installed. PgViewKit MAY
-generate an optional table-level `BEFORE TRUNCATE` trigger that raises an
-exception as defense in depth. The guard is operator-reviewed setup SQL, must
-cover every registered source independently, and is not used as evidence that
-the connector can process truncation. Preflight/status SHOULD report whether
-the optional guard is present, but deployment admission depends on the
-no-`TRUNCATE` contract rather than on trigger installation.
+PgViewKit generates one idempotent table-level `ENABLE ALWAYS BEFORE TRUNCATE`
+trigger that raises an exception. The guard is operator-reviewed setup SQL,
+must cover every registered source independently, and is not evidence that the
+connector can process truncation. Strict preflight authenticates its trigger,
+function body, owner, security attributes, configuration, dependency, overload,
+and catalog identity. A missing, disabled, replaced, differently owned, or
+otherwise non-exact guard blocks native deployment. This current-catalog check
+cannot prove that no historical truncate occurred before the guard existed.
 
 ## 7. DBSP circuit and materialization
 
@@ -1985,7 +2044,8 @@ candidate. A target ID owned by another name raises `ControllerOwnershipError`.
 A higher generation invokes the backend while still holding the exclusive
 lease and transaction, then atomically upserts the logical row, claims target
 IDs, and releases removed IDs only after backend success. All controllers that
-could overlap MUST use the same ledger database/schema/tables; independent
+could overlap MUST use the same ledger database/schema and complete attested v3
+relation set; independent
 ledgers cannot provide global ownership.
 
 The logical row additionally binds Feldera's immutable UUIDv7 and positive
@@ -2055,7 +2115,9 @@ cursor uncertainty triggers resnapshot rather than a guessed recovery.
 - TLS verification is on by default.
 - Arbitrary SQL query endpoints are not exposed without authentication,
   authorization, statement validation, row limits, and timeouts.
-- Identifier validation and SQLAlchemy compilation prevent injection.
+- Generated identifier validation/quoting, trusted `ProgramSql`, and bounded
+  read-only `AdHocSql` boundaries prevent PgViewKit from reclassifying SQL
+  across dialects; SQLAlchemy does not compile Feldera SQL.
 - Generated privileged setup SQL is reviewable and not auto-executed.
 - FastAPI streaming endpoints enforce connection, duration, and buffer quotas.
 
@@ -2066,7 +2128,7 @@ table/connector identity, opaque position when available, duration, and stable
 error code. They exclude secrets and row values by default.
 
 The dependency-free `OperationObserver` is invoked synchronously in the
-caller's control path. The `0.3.0a1` facade emits one field-bounded completion
+caller's control path. The `0.4.0a1` facade emits one field-bounded completion
 event for planning (`PREPARE`), inspect, apply, status, start, pause, resume, and
 shutdown, plus `RESET_RESNAPSHOT` and `DECOMMISSION`. The observer passed to `prepare()` is also installed on
 `PGViewService`: asynchronous status/readiness emits `STATUS`, snapshots emit
@@ -2140,8 +2202,8 @@ table identity, and connector position when known.
 | Generation is stale or reuses a generation with another keyed manifest identity | Comparison fails while the ledger row is locked; no backend apply occurs. | Reconcile the ledger and submit a strictly newer immutable manifest. |
 | Duplicate physical ID or a target ID owned by another logical pipeline | Facade/manifest/ledger admission fails before backend mutation; ownership is not stolen. | Correct duplicate bindings or decommission/migrate the exact current owner using the shared global ledger. |
 | DNS retarget, failover, restore, or named-object recreation changes the observed PostgreSQL system/timeline/database/table/publication identity | Strict preflight fingerprint comparison fails inside apply/reset/start/resume/decommission's exclusive fence before backend or destructive connector-state mutation. | Reconcile the source explicitly; compile and validate a new immutable manifest/generation and perform the required full resnapshot rather than reusing prior continuity. |
-| Source schema, publication membership/operation, ownership, or privilege changes out of band while the backend remains running | Prepared status/readiness/query/subscription checks can continue to pass because they verify control-plane identity and backend serving state, not source stability, connector continuity/catch-up, snapshot completion, or freshness. Once inspected, source/runtime/preflight mismatch is `BLOCKED` (`SCHEMA_DRIFT`/`PREFLIGHT_DRIFT`), not ownership `DRIFT`; durable ledger/backend/physical-ownership disagreement is `DRIFT`. | Treat known or suspected violation as invalidating reads: pause or shut down, reconcile with the operator, and perform a full resnapshot unless continuity is independently proven. Schedule point-in-time inspection plus an independent freshness monitor for prompt detection; no per-read validation exists. |
-| Controllers use different ledger databases/schemas | Global ownership is not established and operation is outside the contract. | Reconfigure every potentially overlapping controller to use the same `deployment_ledger` and `cdc_source_ownership` tables before deployment. |
+| Source schema, publication membership/operation, ownership, or privilege changes out of band while the backend remains running | Prepared status/readiness/query/subscription checks can continue to pass because they verify control-plane identity and backend serving state, not source stability, connector continuity/catch-up, snapshot completion, or freshness. Once inspected, source/runtime/preflight mismatch is `BLOCKED` (`SCHEMA_DRIFT`/`PREFLIGHT_DRIFT`), not ownership `DRIFT`; durable ledger/backend/physical-ownership disagreement is `DRIFT`. | Treat known or suspected violation as invalidating reads: pause or shut down, reconcile with the operator, and perform a full resnapshot unless continuity is independently proven. Schedule point-in-time inspection plus independent PostgreSQL/runtime monitoring; do not promote it to authenticated end-to-end freshness. No per-read source validation exists. |
+| Controllers use different ledger databases/schemas or any different v3 relation name/layout | Global ownership and recovery history are not established; operation is outside the contract. | Reconfigure every potentially overlapping controller to share the complete attested v3 relation set before deployment. |
 | Inspector sees orphaned, missing, generation/identity-mismatched, or wrong physical-ID ownership claims | Reconcile as `DRIFT` with `CDC_OWNERSHIP_DRIFT`; never return `NOOP` and never serialize keyed row identities. | Repair or explicitly decommission the exact ledger/backend state; inspection itself remains read-only. |
 | Advisory-lock or ledger driver lifecycle fails | Raise a detached, redacted controller/ledger error. A cleanup failure never masks an exception already raised by the controlled body. An uncertain advisory acquire/release invalidates its connection before pool reuse; known lock contention does not. | Diagnose the database/driver out of band, then retry only an operation whose recovery rule permits it. |
 | Exact ledger retry finds a missing, unusable, untagged, keyed-program-identity-mismatched, UUID-mismatched, or version-mismatched backend | Raise redacted `ControllerDriftError`; do not return `applied=false` and do not mutate the backend. | Reconcile backend and ledger explicitly, then submit an authorized newer generation if replacement is intended. |
@@ -2159,7 +2221,7 @@ table identity, and connector position when known.
 | Changed target physical identity contains slots or ETL rows | Reset refuses to delete target-only state and does not mint a token. | Prove/arrange the changed target clean out of band; rerun the exact prior reset. |
 | Reset fails after one or more replication-slot drops | SQL row deletion rolls back but nontransactional slot drops may remain; operation reports possible partial completion. | Keep backend stopped and retry the identical reset until final state verification succeeds. |
 | Process fails after external connector reset but before target apply or backend deletion/finalization | The v3 operation remains at `RESET_VERIFIED`; its head is `POISONED`, so status and every prepared data path reject reads even if the prior backend still exists. | Keep the backend stopped, inspect the transition, and explicitly resume with its UUID plus current owner/state epochs. Never create a second operation or infer authority from backend state. |
-| Source `TRUNCATE` attempted | Operation violates the source contract; an installed optional guard rejects it in PostgreSQL, but absence of a guard does not make it supported. | Use keyed `DELETE`, or remove the source from PgViewKit before an operator-managed rebuild/resnapshot. |
+| Source `TRUNCATE` attempted | The mandatory authenticated guard rejects it in PostgreSQL; Feldera never receives a truncate event. A missing or altered guard blocks admission. | Use keyed `DELETE`, or remove the source from PgViewKit before an operator-managed rebuild/resnapshot. |
 | PostgreSQL temporarily unavailable | No fabricated changes; report affected connector unhealthy. | Resume only if connector continuity is established; otherwise resnapshot that table. |
 | Runtime unavailable | Normalize as `unavailable`; snapshot/query fails typed; live streams terminate or require resync. | Re-read backend state; replay duplicates may occur; resnapshot on uncertainty. |
 | Lifecycle mutation wins while a subscription HTTP read is blocked | The mutation proceeds because the read owns no advisory lease. The post-read exact `RUNNING`/identity/content probe fails and discards the buffered stale batch. | Reconcile the new deployment state and open a fresh subscription/snapshot; never apply the discarded batch. |
@@ -2186,9 +2248,9 @@ table identity, and connector position when known.
 | Feldera may have mutated but its SDK response is lost | Mark the result uncertain; never infer success from tags or advance the ledger speculatively. | Under the same lock domain, accept an exact committed target or causally reassert the exact idempotent desired body and bind its direct response. |
 | Service drain/close timeout | Keep lifecycle `DRAINING`, keep rejecting new unary calls/subscriptions, and report a typed lifecycle error; never report `CLOSED`. | Resume or explicitly close consumer-owned suspended iterators, then retry close. |
 | FastAPI application body and lifespan service close both fail | Preserve the application-body exception and traceback as primary; detach the close failure. | Diagnose the primary failure, then inspect bounded close diagnostics and the still-draining service. |
-| Process crash during a durable operation | Do not infer completion from an in-flight request or merely matching backend. The operation UUID, kind, checkpoint, and epochs remain the sole recovery authority and exclude reads. | Call `inspect_transition()`, reconcile the recorded checkpoint, then explicitly take over with the complete UUID/owner-epoch/state-epoch tuple; stale workers cannot advance after takeover. |
+| Process crash during a durable operation | Do not infer completion from an in-flight request or merely matching backend. The operation UUID, kind, checkpoint, and epochs remain the sole ledger-recovery authority and exclude reads. | First establish independently that the former worker has terminated. Then call `inspect_transition()`, reconcile the recorded checkpoint, and present the complete UUID/owner-epoch/state-epoch tuple. Epochs stop stale ledger advancement; they do not cancel an old live SDK request. |
 | FastAPI request cancelled | Cancel owned work and release streams. | Client retries only idempotent operations. |
-| WAL retention threatens disk | Surface lag and alert before exhaustion. | Restore consumer progress or deliberate slot intervention. |
+| WAL retention threatens disk | PgViewKit exposes no trustworthy view-lag metric. Independently monitor PostgreSQL retained WAL, replication slots, and disk, keeping those observations separate from end-to-end freshness. | Restore consumer progress or perform deliberate slot intervention; resnapshot whenever continuity becomes uncertain. |
 
 Explicit resynchronization replaces one affected engine table from a coherent
 PostgreSQL table snapshot at a recorded boundary and retains later WAL changes.
@@ -2237,7 +2299,9 @@ The executable model checks these named invariants:
    revisions only append; one operation carries UUID/intent/checkpoint and
    owner/state CAS epochs; source locks use one exact global order; every active
    or reset operation poisons read authority; explicit inspection/takeover
-   fences stale workers; only finalization returns the head to `SERVING` or
+   fences stale PostgreSQL checkpoint/finalization writes only after the former
+   SDK worker is independently known terminated; only finalization returns the
+   head to `SERVING` or
    makes it permanently `TOMBSTONED`; current structural catalog `READY`,
    sticky `RESNAPSHOT_REQUIRED` continuity, and end-to-end freshness
    `UNKNOWN` remain separate. The surrounding vNext
@@ -2399,7 +2463,7 @@ never download data at run time.
 
 ### 18.2 Reference-query scope and current live conformance
 
-The `0.3.0a1` positive catalogue reflects and registers all eleven live tables
+The `0.4.0a1` positive catalogue reflects and registers all eleven live tables
 and binds one strict native PostgreSQL CDC connector per table. Generation one
 maintains these ten views over the complete 198-row baseline:
 
@@ -2528,14 +2592,14 @@ The database reset safety contract is normative:
 
 The verified Compose database provisions its local sentinel during first
 initialization; external targets require independent provisioning. The
-protected workflow is a self-contained `ubuntu-24.04-arm` Podman job with a
+protected gate uses two self-contained `ubuntu-24.04-arm` Podman shards with a
 non-cancelling concurrency group; it does not consume remote connection,
-sentinel, or acknowledgement secrets. After pytest succeeds, the overlay runner
-generates and immediately verifies complete JUnit XML, a deterministic
-CycloneDX 1.6 SBOM, and an in-toto attestation whose subject is the Podman OCI
-manifest digest and whose predicate binds and revalidates the JUnit and SBOM
-hashes; CI uploads those verified outputs. The supported local reproduction path
-is Podman-only:
+sentinel, or acknowledgement secrets. Each shard generates and immediately
+verifies complete JUnit XML, a deterministic CycloneDX 1.6 SBOM, and an in-toto
+attestation whose subject is the pulled Podman OCI manifest digest and whose
+predicate binds and revalidates the JUnit and SBOM hashes. A final job validates
+the complementary evidence and common digest before upload. The supported local
+reproduction path is Podman-only:
 
 ```sh
 make test-e2e-overlay-build
@@ -2545,7 +2609,7 @@ make test-e2e-overlay
 The wrapper validates the built image, supplies the Compose token and both
 acknowledgements, uses `podman compose`, and tears down volumes by default.
 
-The retained 2026-07-25 local runner completed in `216.38` seconds with one
+The retained 2026-07-25 pre-0.4 local runner completed in `216.38` seconds with one
 passing positive test, one expected profile skip, 685 deselections, and one
 third-party Starlette warning. JUnit records `tests=2`, `passed=1`,
 `skipped=1`, `failures=0`, `errors=0`, suite time `216.375` seconds, and
@@ -2562,7 +2626,8 @@ the auxiliary config digest is
 and the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
 `verify --require-passed` succeeded and the predicate explicitly records
-`production_eligible=false`.
+`production_eligible=false`. This historical one-shard result does not qualify
+the 0.4 two-shard GHCR gate.
 
 Alpha conformance requires the official negative and overlay positive lanes
 together. Passing them proves that PgViewKit rejects the exact unmodified image
@@ -2706,7 +2771,8 @@ retaining the hard behaviors:
   and explicit controller drift;
 - the v3 split between append-only revisions, a mutable
   `SERVING`/`POISONED`/`TOMBSTONED` head, and one UUID-addressed operation with
-  immutable intent, monotonic checkpoints, explicit epoch-fenced takeover,
+  immutable intent, monotonic checkpoints, explicit epoch-fenced ledger takeover
+  only after independently established former-worker termination,
   exact globally ordered source locks, reset poisoning, and prepared-read
   exclusion, plus append-only operation completion receipts that make exact
   retries idempotent and reject conflicting UUID reuse;
@@ -2721,7 +2787,7 @@ retaining the hard behaviors:
   HMAC-authenticated prior/target-bound apply/start token with reconstructed
   prior-program validation, dirty-target refusal, partial slot-drop retry,
   stopped crash recovery, and explicit decommission;
-- a hard no-`TRUNCATE` source invariant plus optional guard metadata;
+- a hard no-`TRUNCATE` source invariant plus mandatory exact guard attestation;
 - explicit alpha acceptance before deployment enablement;
 - atomic PostgreSQL transactions split into independent table deliveries;
 - per-table source positions, connector cursors, and queues;
@@ -2862,7 +2928,7 @@ module PgViewKit {
     | TruncatedChunk
     | SenderEviction
 
-  // The implemented 0.3.0a1 async refinement is kept orthogonal to the relation
+  // The implemented 0.4.0a1 async refinement is kept orthogonal to the relation
   // model. It makes public-mode purity, database/worker placement, resource
   // ownership, cancellation, service drain, and FastAPI lifespan ordering
   // executable without changing the PostgreSQL -> Feldera/DBSP data plane.
@@ -2995,6 +3061,7 @@ module PgViewKit {
     recoveryOperationId: int,
     recoveryOwnerEpoch: int,
     recoveryStateEpoch: int,
+    formerWorkerTerminationEstablished: bool,
     staleRecoveryAuthorityRejected: bool,
     sourceLocksHeld: bool,
     sourceLockOrder: List[int],
@@ -3105,6 +3172,7 @@ module PgViewKit {
     | ControllerDrift
     | LedgerUpdateFailed
     | TruncateForbidden
+    | TruncateGuardMissing
     | DestructiveDatabaseRefused
     | AlphaGateClosed
     | ConstraintViolation
@@ -3211,6 +3279,7 @@ module PgViewKit {
     | ValidationBlockedSessionIdentity
     | ValidationBlockedReplicaIdentity
     | ValidationBlockedPublication
+    | ValidationBlockedTruncateGuard
     | ValidationBlockedPreflightEvidence
     | ValidationBlockedStoreUnknown
     | ValidationBlockedStoreMissing
@@ -3644,6 +3713,7 @@ module PgViewKit {
     recoveryOperationId: 0,
     recoveryOwnerEpoch: 0,
     recoveryStateEpoch: 0,
+    formerWorkerTerminationEstablished: false,
     staleRecoveryAuthorityRejected: false,
     sourceLocksHeld: false,
     sourceLockOrder: List(),
@@ -4701,6 +4771,7 @@ module PgViewKit {
     TABLES.forall(table => and {
       s.replicaIdentityFull.get(table) == FactVerified,
       s.dedicatedPublication.get(table) == FactVerified,
+      s.truncateGuardInstalled.get(table),
     }),
   }
 
@@ -4785,6 +4856,12 @@ module PgViewKit {
       )
     )
       ValidationBlockedPublication
+    else if (
+      TABLES.exists(table =>
+        not(s.truncateGuardInstalled.get(table))
+      )
+    )
+      ValidationBlockedTruncateGuard
     else if (s.connectorStateStore == StoreUnknown)
       ValidationBlockedStoreUnknown
     else if (s.connectorDdlPrivilege == DdlDenied)
@@ -4841,6 +4918,12 @@ module PgViewKit {
       )
     )
       PublicationNotDedicated
+    else if (
+      TABLES.exists(table =>
+        not(s.truncateGuardInstalled.get(table))
+      )
+    )
+      TruncateGuardMissing
     else if (s.connectorStateStore == StoreUnknown)
       StateStoreUnknown
     else if (s.connectorDdlPrivilege == DdlDenied)
@@ -5217,6 +5300,18 @@ module PgViewKit {
       == s.durableV3.ownerEpoch,
     s.durableV3.recoveryStateEpoch
       == s.durableV3.stateEpoch,
+  }
+
+  // This boolean is environmental evidence supplied by the recovery caller.
+  // The package does not derive it from time or from the epoch tuple.
+  pure def v3CrossProcessTakeoverAdmissible(s) = and {
+    v3RecoveryAuthorityCurrent(s),
+    s.durableV3.formerWorkerTerminationEstablished,
+    s.durableV3.sourceLocksHeld,
+    v3SourceLockOrderExact(s),
+    v3SourceLocksStrictlyIncrease(s),
+    s.durableV3.operationPhase
+      != DurableOperationPoisoned,
   }
 
   pure def v3CompletionReceiptMatches(
@@ -6023,6 +6118,13 @@ module PgViewKit {
           },
       }),
       v3OperationShapeOK(v3),
+      v3.formerWorkerTerminationEstablished.implies(and {
+        v3.operationPresent,
+        v3.recoveryInspectionPresent,
+      }),
+      not(v3.operationPresent).implies(
+        not(v3.formerWorkerTerminationEstablished)
+      ),
       (v3.headState == HeadAbsent).implies(and {
         v3.revisionGenerations.length() == 0,
         v3.headGeneration == 0,
@@ -7528,6 +7630,7 @@ module PgViewKit {
         recoveryOperationId: 0,
         recoveryOwnerEpoch: 0,
         recoveryStateEpoch: 0,
+        formerWorkerTerminationEstablished: false,
         staleRecoveryAuthorityRejected: false,
         sourceLocksHeld: false,
         readAttempted: false,
@@ -7556,16 +7659,28 @@ module PgViewKit {
     },
   }
 
+  // An operator/recovery coordinator supplies this fact only after proving the
+  // former SDK worker or process ended. It is intentionally not inferred from
+  // elapsed time, a stopped backend observation, or operation epochs.
+  action establishFormerDurableV3WorkerTermination = all {
+    state.durableV3.operationPresent,
+    state.durableV3.recoveryInspectionPresent,
+    state' = {
+      durableV3: {
+        formerWorkerTerminationEstablished: true,
+        ...state.durableV3
+      },
+      ...state
+    },
+  }
+
   action explicitlyTakeOverDurableV3Operation = all {
-    v3RecoveryAuthorityCurrent(state),
-    state.durableV3.sourceLocksHeld,
-    v3SourceLockOrderExact(state),
-    state.durableV3.operationPhase
-      != DurableOperationPoisoned,
+    v3CrossProcessTakeoverAdmissible(state),
     state' = {
       durableV3: {
         ownerEpoch: state.durableV3.ownerEpoch + 1,
         stateEpoch: state.durableV3.stateEpoch + 1,
+        formerWorkerTerminationEstablished: false,
         staleRecoveryAuthorityRejected: false,
         sourceLocksHeld: false,
         ...state.durableV3
@@ -7617,6 +7732,7 @@ module PgViewKit {
   // resnapshot UUID; the incremented epochs fence the reset worker.
   action resumeDurableV3ResnapshotApply = all {
     v3RecoveryAuthorityCurrent(state),
+    state.durableV3.formerWorkerTerminationEstablished,
     state.durableV3.sourceLocksHeld,
     v3SourceLockOrderExact(state),
     state.durableV3.operationKind == DurableResnapshot,
@@ -7628,6 +7744,7 @@ module PgViewKit {
         operationPhase: DurableApplying,
         ownerEpoch: state.durableV3.ownerEpoch + 1,
         stateEpoch: state.durableV3.stateEpoch + 1,
+        formerWorkerTerminationEstablished: false,
         sourceLocksHeld: false,
         ...state.durableV3
       },
@@ -7780,6 +7897,7 @@ module PgViewKit {
         recoveryOperationId: 0,
         recoveryOwnerEpoch: 0,
         recoveryStateEpoch: 0,
+        formerWorkerTerminationEstablished: false,
         sourceLocksHeld: false,
         readAttempted: false,
         readAdmitted: false,
@@ -7877,11 +7995,85 @@ module PgViewKit {
         recoveryOperationId: 0,
         recoveryOwnerEpoch: 0,
         recoveryStateEpoch: 0,
+        formerWorkerTerminationEstablished: false,
         sourceLocksHeld: false,
         readAttempted: false,
         readAdmitted: false,
         structuralReadiness: StructuralUnknown,
         structuralEvidenceCurrent: false,
+        ...state.durableV3
+      },
+      ...state
+    },
+  }
+
+  // A caller-keyed apply against an already-serving exact deployment records
+  // its result inside the existing admission transaction. It creates no
+  // operation row, revision, ownership change, or backend dispatch.
+  action recordIdempotentDurableV3ServingReceipt(operationId) = all {
+    state.durableV3.sourceLocksHeld,
+    v3SourceLockOrderExact(state),
+    v3SourceLocksStrictlyIncrease(state),
+    state.durableV3.headState == HeadServing,
+    not(state.durableV3.operationPresent),
+    operationId.in(DURABLE_OPERATION_IDS),
+    not(state.durableV3.completionPresent.get(operationId)),
+    state.durableV3.targetGeneration
+      == state.durableV3.headGeneration,
+    state.durableV3.targetManifestIdentity
+      == state.durableV3.headManifestIdentity,
+    state.durableV3.targetSourceIds
+      == state.durableV3.currentSourceIds,
+    state' = {
+      durableV3: {
+        completionPresent:
+          state.durableV3.completionPresent.set(
+            operationId,
+            true
+          ),
+        completionKind:
+          state.durableV3.completionKind.set(
+            operationId,
+            DurableApply
+          ),
+        completionSourceGeneration:
+          state.durableV3.completionSourceGeneration.set(
+            operationId,
+            state.durableV3.headGeneration
+          ),
+        completionSourceManifestIdentity:
+          state.durableV3.completionSourceManifestIdentity.set(
+            operationId,
+            state.durableV3.headManifestIdentity
+          ),
+        completionSourceIds:
+          state.durableV3.completionSourceIds.set(
+            operationId,
+            state.durableV3.currentSourceIds
+          ),
+        completionTargetGeneration:
+          state.durableV3.completionTargetGeneration.set(
+            operationId,
+            state.durableV3.headGeneration
+          ),
+        completionTargetManifestIdentity:
+          state.durableV3.completionTargetManifestIdentity.set(
+            operationId,
+            state.durableV3.headManifestIdentity
+          ),
+        completionTargetIds:
+          state.durableV3.completionTargetIds.set(
+            operationId,
+            state.durableV3.currentSourceIds
+          ),
+        completionResult:
+          state.durableV3.completionResult.set(
+            operationId,
+            DurableServingCompletion
+          ),
+        completionRetryMatched: false,
+        completionConflictRejected: false,
+        sourceLocksHeld: false,
         ...state.durableV3
       },
       ...state
@@ -9723,14 +9915,19 @@ module PgViewKit {
     state' = {
       truncateGuardInstalled:
         state.truncateGuardInstalled.set(table, true),
+      preflightEvidenceBound: false,
+      preflightRevalidated: false,
+      programValidation: ValidationNotRun,
+      validatedSchemaVersion: -1,
+      validatedGeneration: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
   }
 
-  // TRUNCATE has no successful transition. The optional guard records whether
-  // PostgreSQL would reject this attempt defensively; the source contract
-  // rejects it even when no guard is installed.
+  // TRUNCATE has no successful transition. A native deployment requires this
+  // boolean abstraction of the exact authenticated guard for every source.
   action attemptSourceTruncate(table) = all {
     table.in(TABLES),
     state' = {
@@ -11538,6 +11735,7 @@ module PgViewKit {
     beginDurableV3Operation(DurableDecommission, 1),
     beginDurableV3Operation(DurableDecommission, 2),
     inspectDurableV3RecoveryAuthority,
+    establishFormerDurableV3WorkerTermination,
     explicitlyTakeOverDurableV3Operation,
     rejectStaleDurableV3RecoveryAuthority,
     recordDurableV3ResetVerified,
@@ -11546,6 +11744,8 @@ module PgViewKit {
     poisonDurableV3Operation,
     finalizeDurableV3ServingRevision,
     finalizeDurableV3Tombstone,
+    recordIdempotentDurableV3ServingReceipt(1),
+    recordIdempotentDurableV3ServingReceipt(2),
     retryExactDurableV3Completion(
       1,
       DurableApply,
@@ -11842,6 +12042,8 @@ module PgViewKitTests {
         FactVerified,
         FactVerified
       ))
+      .then(installTruncateGuard(CUSTOMERS))
+      .then(installTruncateGuard(ORDERS))
 
   action admitVerifiedNativeCdc =
     bindRuntimeIdentity(CDC_RUNTIME)
@@ -11934,6 +12136,7 @@ module PgViewKitTests {
       .then(acquireExactDurableV3SourceLocks)
       .then(recordDurableV3ResetVerified)
       .then(inspectDurableV3RecoveryAuthority)
+      .then(establishFormerDurableV3WorkerTermination)
       .then(acquireExactDurableV3SourceLocks)
       .then(resumeDurableV3ResnapshotApply)
       .then(inspectDurableV3RecoveryAuthority)
@@ -12051,6 +12254,40 @@ module PgViewKitTests {
         safety,
       }))
 
+  run durableV3ServingNoopReceiptUsesAdmissionTransactionTest =
+    init
+      .then(deployDurableV3GenerationOne)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordIdempotentDurableV3ServingReceipt(2))
+      .then(check(and {
+        state.durableV3.headState == HeadServing,
+        state.durableV3.headGeneration == 1,
+        state.durableV3.revisionGenerations == List(1),
+        not(state.durableV3.operationPresent),
+        state.durableV3.completionPresent.get(2),
+        not(state.durableV3.sourceLocksHeld),
+        durableControlV3Invariant,
+        safety,
+      }))
+      .then(retryExactDurableV3Completion(
+        2,
+        DurableApply,
+        1,
+        1,
+        Set(0),
+        1,
+        1,
+        Set(0),
+        DurableServingCompletion
+      ))
+      .then(check(and {
+        state.durableV3.completionRetryMatched,
+        state.durableV3.revisionGenerations == List(1),
+        state.durableV3.headGeneration == 1,
+        not(state.durableV3.operationPresent),
+        safety,
+      }))
+
   run durableV3ResetPoisonsAndExcludesReadsUntilExactResumeTest =
     init
       .then(deployDurableV3GenerationOne)
@@ -12074,6 +12311,7 @@ module PgViewKitTests {
         safety,
       }))
       .then(inspectDurableV3RecoveryAuthority)
+      .then(establishFormerDurableV3WorkerTermination)
       .then(acquireExactDurableV3SourceLocks)
       .then(resumeDurableV3ResnapshotApply)
       .then(check(and {
@@ -12085,17 +12323,34 @@ module PgViewKitTests {
         safety,
       }))
 
+  run durableV3UnknownFormerWorkerCannotAuthorizeTakeoverTest =
+    init
+      .then(acquireExactDurableV3SourceLocks)
+      .then(beginDurableV3Operation(DurableApply, 1))
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(check(and {
+        not(state.durableV3.formerWorkerTerminationEstablished),
+        not(v3CrossProcessTakeoverAdmissible(state)),
+        state.durableV3.ownerEpoch == 1,
+        state.durableV3.stateEpoch == 1,
+        durableControlV3Invariant,
+        safety,
+      }))
+
   run durableV3TakeoverFencesStaleRecoveryAuthorityTest =
     init
       .then(acquireExactDurableV3SourceLocks)
       .then(beginDurableV3Operation(DurableApply, 1))
       .then(inspectDurableV3RecoveryAuthority)
+      .then(establishFormerDurableV3WorkerTermination)
       .then(acquireExactDurableV3SourceLocks)
       .then(explicitlyTakeOverDurableV3Operation)
       .then(rejectStaleDurableV3RecoveryAuthority)
       .then(check(and {
         state.durableV3.ownerEpoch == 2,
         state.durableV3.stateEpoch == 2,
+        not(state.durableV3.formerWorkerTerminationEstablished),
         state.durableV3.staleRecoveryAuthorityRejected,
         not(v3RecoveryAuthorityCurrent(state)),
         durableControlV3Invariant,
@@ -14064,6 +14319,16 @@ module PgViewKitTests {
       .then(validateProgram)
       .then(check(and {
         state.programValidation
+          == ValidationBlockedTruncateGuard,
+        state.lastError == TruncateGuardMissing,
+        not(deploymentAdmitted(state)),
+        safety,
+      }))
+      .then(installTruncateGuard(CUSTOMERS))
+      .then(installTruncateGuard(ORDERS))
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation
           == ValidationBlockedPreflightEvidence,
         state.lastError == PreflightEvidenceMissing,
         not(deploymentAdmitted(state)),
@@ -14409,7 +14674,7 @@ module PgViewKitTests {
         safety,
       }))
 
-  run truncateIsForbiddenWithOrWithoutOptionalGuardTest =
+  run truncateIsForbiddenBeforeAndAfterMandatoryGuardInstallationTest =
     init
       .then(attemptSourceTruncate(CUSTOMERS))
       .then(check(and {
@@ -15296,13 +15561,13 @@ does not use them.
 | Native CDC UNKNOWN fails closed | `expectedValidation`, `unknownNativeCdcCapabilityFailsClosedTest` |
 | Capability AUTH_FAILED is distinct | `ValidationBlockedCdcAuthFailed`, `authenticatedCapabilityProbeFailureIsDistinctTest` |
 | Stock runtime UNSUPPORTED blocks cleanly | `ValidationBlockedCdcUnsupported`, `unsupportedStockRuntimeCleanlyBlocksTest` |
-| Strict session/physical-identity/replica/explicit-publication preflight, including zero schema-publication memberships | `PostgresObservedIdentity`, `postgresObservedIdentityMatchesManifest`, `strictPostgresPreflightAdmissible`, `recordPostgresObservedIdentity`, `observePostgresPhysicalIdentityDrift`, `strictPostgresPreflightFactsAreMandatoryTest`, `postgresPhysicalIdentityDriftInspectsAsBlockedTest`, `postgresPhysicalIdentityDriftBlocksFencedMutationTest` |
+| Strict session/physical-identity/replica/explicit-publication/exact-truncate-guard preflight, including zero schema-publication memberships | `PostgresObservedIdentity`, `postgresObservedIdentityMatchesManifest`, `truncateGuardInstalled`, `ValidationBlockedTruncateGuard`, `strictPostgresPreflightAdmissible`, `recordPostgresObservedIdentity`, `observePostgresPhysicalIdentityDrift`, `strictPostgresPreflightFactsAreMandatoryTest`, `postgresPhysicalIdentityDriftInspectsAsBlockedTest`, `postgresPhysicalIdentityDriftBlocksFencedMutationTest` |
 | State-store readiness and unconditional DDL | `stateStoreAdmissible`, `preparedSchemaDoesNotBypassUnconditionalDdlTest` |
 | Reviewed advisory-locked schema-only setup does not bypass database CREATE | `executeReviewedStateStoreSetup`, `preparedSchemaDoesNotBypassUnconditionalDdlTest` |
 | Connector-owned startup migrations | `connectorProvisionStateStore`, `reviewedSetupAllowsConnectorOwnedProvisioningTest` |
 | Generation ledger lock/apply/commit ordering | `beginLedgerAdmission`, `applyBackendUnderLedgerLock`, `commitGenerationLedger`, `generationLedgerInvariant`, `generationLedgerLocksApplyThenRecordsSuccessTest` |
-| V3 keeps append-only revisions plus one UUID/epoch-fenced operation; reset poisons read authority, exact global source-lock order prevents swaps from deadlocking, and only terminal finalization returns serving/tombstone authority | `DurableControlV3`, `acquireExactDurableV3SourceLocks`, `beginDurableV3Operation`, `inspectDurableV3RecoveryAuthority`, `explicitlyTakeOverDurableV3Operation`, `recordDurableV3ResetVerified`, `durableControlV3Invariant`, `durableV3ResetPoisonsAndExcludesReadsUntilExactResumeTest`, `durableV3TakeoverFencesStaleRecoveryAuthorityTest`, `durableV3SourceLocksUseExactGlobalOrderAcrossSwapTest` |
-| Terminal apply/decommission atomically writes an immutable operation receipt before deleting active intent; exact UUID/intent replay returns the original outcome and conflicting reuse fails closed | `completionPresent`, `v3CompletionReceiptMatches`, `finalizeDurableV3ServingRevision`, `finalizeDurableV3Tombstone`, `retryExactDurableV3Completion`, `rejectConflictingDurableV3CompletionReuse`, `durableV3CompletionReceiptMakesRetryIdempotentAndRejectsReuseTest` |
+| V3 keeps append-only revisions plus one UUID/epoch-fenced operation; reset poisons read authority, exact global source-lock order prevents swaps from deadlocking, and only terminal finalization returns serving/tombstone authority. Epochs fence stale ledger writes, not an already-dispatched SDK mutation; independently established former-worker termination is an environmental prerequisite, not package-verified proof. | `DurableControlV3`, `formerWorkerTerminationEstablished`, `v3CrossProcessTakeoverAdmissible`, `establishFormerDurableV3WorkerTermination`, `acquireExactDurableV3SourceLocks`, `beginDurableV3Operation`, `inspectDurableV3RecoveryAuthority`, `explicitlyTakeOverDurableV3Operation`, `recordDurableV3ResetVerified`, `durableControlV3Invariant`, `durableV3UnknownFormerWorkerCannotAuthorizeTakeoverTest`, `durableV3ResetPoisonsAndExcludesReadsUntilExactResumeTest`, `durableV3TakeoverFencesStaleRecoveryAuthorityTest`, `durableV3SourceLocksUseExactGlobalOrderAcrossSwapTest` |
+| Terminal apply/decommission atomically writes an immutable operation receipt before deleting active intent; an exact already-serving apply records its no-op receipt in the admission transaction without a new revision/backend call; exact UUID/intent replay returns the original outcome and conflicting reuse fails closed | `completionPresent`, `v3CompletionReceiptMatches`, `finalizeDurableV3ServingRevision`, `finalizeDurableV3Tombstone`, `recordIdempotentDurableV3ServingReceipt`, `retryExactDurableV3Completion`, `rejectConflictingDurableV3CompletionReuse`, `durableV3CompletionReceiptMakesRetryIdempotentAndRejectsReuseTest`, `durableV3ServingNoopReceiptUsesAdmissionTransactionTest` |
 | Idempotent reuse requires usable backend, exact keyed program identity, full locally derived and explicitly submitted normalized runtime root, and exact durable/live UUIDv7/core version from one atomic observation | `pinnedRuntimeConfigurationExact`, `deployedRuntimeConfigurationExact`, `deployedBackendIdentityMatchesLedger`, `backendUsableForIdempotentReuse`, `backendExecutableInvariant`, `pinnedRuntimeConfigRequiresExplicitFullRootAndExactEqualityTest`, `tagStableLiveExecutableDriftBlocksReuseAndInspectsAsDriftTest` |
 | Delete/recreate and mutate/restore ABA fail every durable fence despite restored tags/content | `controlBackendIdentityMatchesDurable`, `deleteRecreateControlBackendWithSameContentAndTags`, `mutateRestoreControlBackendWithSameContentAndTags`, `controlUuidAndCoreVersionBlockDeleteRecreateAbaTest`, `controlCoreVersionBlocksMutateRestorePostDataAbaTest`, `controlUuidBlocksDeleteRecreateSubscriptionAbaTest`, `backendUuidBlocksDeleteRecreateAbaDespiteExactContentTest`, `backendCoreVersionBlocksMutateRestoreAbaDespiteExactContentTest` |
 | Legacy ledger rows without UUID/version authority fail closed even for a newer generation | `durableLedgerBackendIdentityAdmissible`, `observeLegacyLedgerWithoutBackendIdentity`, `observeLegacyControlLedgerWithoutBackendIdentity`, `legacyLedgerWithoutUuidVersionCannotAuthorizeReuseTest`, `legacyControlLedgerWithoutUuidVersionFailsClosedTest` |
@@ -15326,7 +15591,7 @@ does not use them.
 | An uncertain external async mutation is reconciled idempotently without a second dispatch | `externalMutationUncertain`, `felderaMutationDispatches`, `reconcileUncertainAsyncMutation`, `asyncArchitectureInvariant`, `uncertainAsyncMutationReconcilesWithoutSecondDispatchTest` |
 | Service lifecycle is monotonic; only OPEN admits work, timeout stays DRAINING, stop signals are observed at permit/probe/post-next/yield boundaries, and consumer-owned suspended yields delay close | `AsyncServiceLifecycle`, `AsyncSubscriptionBoundary`, `beginAsyncServiceDrain`, `beginAsyncServiceClose`, `stopAsyncSubscriptionAtBoundary`, `asyncServiceLifecycleInvariant`, `serviceDrainTimeoutStaysDrainingAndRejectsNewWorkTest`, `consumerOwnedSuspendedYieldDelaysServiceCloseTest`, `serviceStopSignalIsObservedAtPermitBoundaryTest`, `serviceStopSignalIsObservedAfterBlockingNextTest` |
 | FastAPI awaits async providers directly and lifespan close failure cannot mask a primary application-body error | `awaitFastApiAsyncProvider`, `beginFastApiLifespanShutdown`, `raiseFastApiServiceCloseError`, `fastApiAsyncInvariant`, `fastApiAwaitsAsyncProviderAndPreservesPrimaryLifespanErrorTest` |
-| Source TRUNCATE is forbidden | `sourceContractInvariant`, `attemptSourceTruncate`, `truncateIsForbiddenWithOrWithoutOptionalGuardTest` |
+| Source TRUNCATE is forbidden and every admitted source has an exact guard abstraction | `truncateGuardInstalled`, `strictPostgresPreflightAdmissible`, `sourceContractInvariant`, `attemptSourceTruncate`, `truncateIsForbiddenBeforeAndAfterMandatoryGuardInstallationTest` |
 | Destructive E2E reset requires separate acknowledgement and pre-existing sentinel | `e2eDatabaseResetAdmissible`, `attemptE2eDatabaseReset`, `e2eDatabaseSafetyInvariant`, `databaseResetRequiresIndependentAckAndPreexistingSentinelTest` |
 | Fixed E2E database objects require serialized runs | `e2eRunCanBegin`, `beginSerializedE2eRun`, `finishSerializedE2eRun`, `matchingSentinelAdmitsOneSerializedDatabaseResetTest` |
 | Alpha deployment gate | `deploymentAdmitted`, `alphaGateRequiresExplicitAcceptanceTest` |

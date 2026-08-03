@@ -21,6 +21,8 @@ module PgViewKitTests {
         FactVerified,
         FactVerified
       ))
+      .then(installTruncateGuard(CUSTOMERS))
+      .then(installTruncateGuard(ORDERS))
 
   action admitVerifiedNativeCdc =
     bindRuntimeIdentity(CDC_RUNTIME)
@@ -113,6 +115,7 @@ module PgViewKitTests {
       .then(acquireExactDurableV3SourceLocks)
       .then(recordDurableV3ResetVerified)
       .then(inspectDurableV3RecoveryAuthority)
+      .then(establishFormerDurableV3WorkerTermination)
       .then(acquireExactDurableV3SourceLocks)
       .then(resumeDurableV3ResnapshotApply)
       .then(inspectDurableV3RecoveryAuthority)
@@ -230,6 +233,40 @@ module PgViewKitTests {
         safety,
       }))
 
+  run durableV3ServingNoopReceiptUsesAdmissionTransactionTest =
+    init
+      .then(deployDurableV3GenerationOne)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(recordIdempotentDurableV3ServingReceipt(2))
+      .then(check(and {
+        state.durableV3.headState == HeadServing,
+        state.durableV3.headGeneration == 1,
+        state.durableV3.revisionGenerations == List(1),
+        not(state.durableV3.operationPresent),
+        state.durableV3.completionPresent.get(2),
+        not(state.durableV3.sourceLocksHeld),
+        durableControlV3Invariant,
+        safety,
+      }))
+      .then(retryExactDurableV3Completion(
+        2,
+        DurableApply,
+        1,
+        1,
+        Set(0),
+        1,
+        1,
+        Set(0),
+        DurableServingCompletion
+      ))
+      .then(check(and {
+        state.durableV3.completionRetryMatched,
+        state.durableV3.revisionGenerations == List(1),
+        state.durableV3.headGeneration == 1,
+        not(state.durableV3.operationPresent),
+        safety,
+      }))
+
   run durableV3ResetPoisonsAndExcludesReadsUntilExactResumeTest =
     init
       .then(deployDurableV3GenerationOne)
@@ -253,6 +290,7 @@ module PgViewKitTests {
         safety,
       }))
       .then(inspectDurableV3RecoveryAuthority)
+      .then(establishFormerDurableV3WorkerTermination)
       .then(acquireExactDurableV3SourceLocks)
       .then(resumeDurableV3ResnapshotApply)
       .then(check(and {
@@ -264,17 +302,34 @@ module PgViewKitTests {
         safety,
       }))
 
+  run durableV3UnknownFormerWorkerCannotAuthorizeTakeoverTest =
+    init
+      .then(acquireExactDurableV3SourceLocks)
+      .then(beginDurableV3Operation(DurableApply, 1))
+      .then(inspectDurableV3RecoveryAuthority)
+      .then(acquireExactDurableV3SourceLocks)
+      .then(check(and {
+        not(state.durableV3.formerWorkerTerminationEstablished),
+        not(v3CrossProcessTakeoverAdmissible(state)),
+        state.durableV3.ownerEpoch == 1,
+        state.durableV3.stateEpoch == 1,
+        durableControlV3Invariant,
+        safety,
+      }))
+
   run durableV3TakeoverFencesStaleRecoveryAuthorityTest =
     init
       .then(acquireExactDurableV3SourceLocks)
       .then(beginDurableV3Operation(DurableApply, 1))
       .then(inspectDurableV3RecoveryAuthority)
+      .then(establishFormerDurableV3WorkerTermination)
       .then(acquireExactDurableV3SourceLocks)
       .then(explicitlyTakeOverDurableV3Operation)
       .then(rejectStaleDurableV3RecoveryAuthority)
       .then(check(and {
         state.durableV3.ownerEpoch == 2,
         state.durableV3.stateEpoch == 2,
+        not(state.durableV3.formerWorkerTerminationEstablished),
         state.durableV3.staleRecoveryAuthorityRejected,
         not(v3RecoveryAuthorityCurrent(state)),
         durableControlV3Invariant,
@@ -2243,6 +2298,16 @@ module PgViewKitTests {
       .then(validateProgram)
       .then(check(and {
         state.programValidation
+          == ValidationBlockedTruncateGuard,
+        state.lastError == TruncateGuardMissing,
+        not(deploymentAdmitted(state)),
+        safety,
+      }))
+      .then(installTruncateGuard(CUSTOMERS))
+      .then(installTruncateGuard(ORDERS))
+      .then(validateProgram)
+      .then(check(and {
+        state.programValidation
           == ValidationBlockedPreflightEvidence,
         state.lastError == PreflightEvidenceMissing,
         not(deploymentAdmitted(state)),
@@ -2588,7 +2653,7 @@ module PgViewKitTests {
         safety,
       }))
 
-  run truncateIsForbiddenWithOrWithoutOptionalGuardTest =
+  run truncateIsForbiddenBeforeAndAfterMandatoryGuardInstallationTest =
     init
       .then(attemptSourceTruncate(CUSTOMERS))
       .then(check(and {

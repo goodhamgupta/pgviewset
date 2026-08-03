@@ -43,9 +43,9 @@ The live workload feeds these tables through Feldera's native
 `postgres_cdc_input` connector. It never stages the fixture in Kafka, never
 starts Debezium, and has no alternate polling/dual-transport success path.
 
-## Full 0.3 differential catalogue
+## Full 0.4 differential catalogue
 
-Version `0.3.0a1` treats the complete 11-table, 198-row fixture as one
+Version `0.4.0a1` treats the complete 11-table, 198-row fixture as one
 application-level conformance dataset. Every table is reflected, registered as
 one native PostgreSQL CDC source, included in the source-contract fingerprint,
 and loaded before the initial snapshot:
@@ -204,13 +204,17 @@ server-attested measurement. Neither destructive acknowledgement grants the
 other authority.
 
 The protected workflow does not obtain these destructive values or connections
-from remote secrets. It runs a self-contained `ubuntu-24.04-arm` Podman/Compose
-stack, uses its locally provisioned sentinel and fixed exact acknowledgements
-only for the destructive step, and serializes the fixed database objects. After
-pytest succeeds, the overlay runner generates and immediately verifies complete
-JUnit XML, a deterministic CycloneDX 1.6 SBOM, and an in-toto attestation whose
-subject is the Podman OCI manifest digest and whose predicate binds and
-revalidates the JUnit and SBOM hashes; CI uploads those verified outputs.
+from remote secrets. A separate main-only native-ARM64 workflow builds and
+publishes the test-only image once to
+`ghcr.io/goodhamgupta/pgviewkit-feldera-test`, recording its immutable manifest
+digest. The gate accepts only that repository with `@sha256:`, pulls it with
+Podman, and runs self-contained `chinook` and `dbsp-tutorial` Compose shards in
+parallel. Each uses its locally provisioned sentinel and fixed exact
+acknowledgements only for the destructive step. After pytest succeeds, each
+runner generates and verifies complete JUnit XML, a deterministic CycloneDX
+1.6 SBOM, and an in-toto attestation. Aggregation requires both shards to bind
+the same digest, platform, labels, SBOM, and image observation before CI uploads
+the complete evidence set.
 
 The retained 2026-07-25 local runner completed in `216.38` seconds with one
 passing positive test, one expected profile skip, 685 deselections, and one
@@ -228,7 +232,8 @@ The auxiliary config digest is
 `sha256:2602eac16a8defdcf6c2f8c3a36fd2a6c2a58db3288dcbebafb984be1c4ed343`;
 the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
-This is local test-only evidence, not production admission.
+This is historical pre-0.4 local test-only evidence. It does not qualify the
+0.4 two-shard GHCR gate or production admission.
 
 The admitted positive workload expands the former
 three-source/two-view smoke case to the complete source and query catalogue
@@ -256,6 +261,14 @@ independent PostgreSQL sessions still contend on the advisory lock. Unit tests
 then cover mixed-mode rejection, nonidentical aliases of one pool, worker
 capacity, direct and repeated cancellation, connection invalidation, and the
 `OPEN -> DRAINING -> CLOSED` service/iterator ownership contract.
+
+The same PostgreSQL lane exercises control-schema v3: exact v2-to-v3 migration,
+physical catalog/checksum attestation, immutable revision/receipt triggers,
+typed apply/already-serving-no-op/decommission receipts, exact UUID replay, and
+conflicting UUID reuse. The no-op receipt is written inside the existing
+admission transaction with a capacity-one pool. Neither this lane nor the
+Feldera Chinook E2E simulates a still-live old process with an already-dispatched
+SDK mutation, so it does not qualify unattended cross-process takeover.
 
 That direct subscription requests `max_batches=1` but closes after its initial
 best-effort `resync_required` marker, so it does not exercise normal

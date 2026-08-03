@@ -15,7 +15,7 @@ server.
 
 ## Status
 
-> **`0.3.0a1` is an alpha and is not supported for production use.**
+> **`0.4.0a1` is an alpha and is not supported for production use.**
 
 The package pins Feldera SDK `0.324.0`, and the repository's stock test stack
 pins Feldera runtime `0.324.0`. That runtime fails PgViewKit's native
@@ -32,15 +32,17 @@ capability checks. The
 [architecture decision](https://github.com/goodhamgupta/pgviewset/blob/main/docs/architecture.md)
 lists the additional correctness and operations requirements that remain open.
 
-No `pgviewkit` artifact has been published to PyPI yet.
+Alpha artifacts are published to
+[TestPyPI](https://test.pypi.org/project/pgviewkit/). No production release has
+been published to PyPI.
 
 ## What it does
 
 | Layer | PgViewKit behavior |
 | --- | --- |
-| SQLAlchemy | Registers declared tables or mapped models, reflects live PostgreSQL tables, and maps supported PostgreSQL types to Feldera SQL. |
+| SQLAlchemy | Registers declared tables or mapped models, reflects live PostgreSQL tables, and maps supported PostgreSQL types to Feldera SQL. It does not model or compile the Feldera dialect. |
 | PostgreSQL CDC | Builds native `postgres_cdc_input` connector configuration, generates reviewable setup SQL, and runs read-only logical-replication preflight checks. |
-| Compilation | Compiles explicit Feldera SQL views into a deterministic program. It does not translate SQLAlchemy query expressions. |
+| Program assembly | Renders explicit views into deterministic Feldera program SQL; Feldera is the compiler. PgViewKit does not translate SQLAlchemy query expressions. |
 | Deployment | Checks runtime identity and capability, serializes changes with PostgreSQL advisory locks, and records generations and physical CDC ownership in a durable ledger. |
 | Serving | Provides async status, keyset snapshots, subscriptions, deterministic JSON encoding, and a read-only FastAPI router. |
 
@@ -62,7 +64,7 @@ uv sync --locked --all-extras --no-dev
 
 Use `uv sync --locked --all-extras --dev` for development.
 
-The package metadata defines these extras for a future published artifact:
+The published package defines these extras:
 
 | Extra | Adds |
 | --- | --- |
@@ -75,9 +77,17 @@ The base package already includes SQLAlchemy, FastAPI, AnyIO, and Pydantic.
 ## Declare a pipeline
 
 Each source binds one SQLAlchemy table to one native PostgreSQL CDC connector.
-View queries are Feldera SQL strings. Every view in a native pipeline must
-declare a primary key. PgViewKit checks that cursor key values are present,
-non-null, and encodable. The application must keep key values unique and stable.
+View queries are opaque Feldera SQL strings. Every served view in a native
+pipeline must declare an `OutputSchema` and `ViewKey`. Feldera remains the SQL
+compiler: after compilation, PgViewKit compares the declared output schema and
+materialized relation identity to the compiler's causal `program_info`
+metadata before it admits the deployment. PgViewKit validates the `ViewKey`
+against that authenticated schema, and its deterministic index is part of the
+exact compiled program. Feldera view indexes do not enforce uniqueness. Key
+columns must be present, non-null, scalar, and cursor-orderable. Snapshot
+serving fails closed when a page or its one-row lookahead reveals a duplicate,
+but that local check is not a global uniqueness proof; the application must
+keep key values unique and stable.
 
 ```python
 import os
@@ -86,11 +96,16 @@ import sqlalchemy as sa
 
 from pgviewkit import (
     FelderaBackend,
+    FelderaField,
+    FelderaSqlType,
+    FelderaType,
     MaterializedView,
     NativePostgresPipeline,
     NativePostgresSourceBinding,
+    OutputSchema,
     PostgresCDCConfig,
     RuntimeIdentity,
+    ViewKey,
 )
 
 metadata = sa.MetaData()
@@ -122,7 +137,25 @@ pipeline = NativePostgresPipeline(
         MaterializedView(
             name="orders_by_customer",
             query=("SELECT customer_id, COUNT(*) AS order_count FROM orders GROUP BY customer_id"),
-            primary_key=("customer_id",),
+            key=ViewKey(("customer_id",)),
+            output_schema=OutputSchema(
+                columns=(
+                    FelderaField(
+                        name="customer_id",
+                        data_type=FelderaType.scalar(
+                            FelderaSqlType.BIGINT,
+                            nullable=False,
+                        ),
+                    ),
+                    FelderaField(
+                        name="order_count",
+                        data_type=FelderaType.scalar(
+                            FelderaSqlType.BIGINT,
+                            nullable=False,
+                        ),
+                    ),
+                )
+            ),
         ),
     ),
 )
@@ -158,15 +191,22 @@ escapes, and IPv6 are rejected.
 ## Plan with async SQLAlchemy
 
 `plan_async()` reflects every source, compares any declared SQLAlchemy shape,
-compiles the Feldera program, probes the runtime, and validates PostgreSQL. It
-does not acquire the deployment lock or change either system.
+assembles the target Feldera program, validates PostgreSQL, and obtains the
+result of the fixed non-mutating native-CDC capability probe. It does not submit
+the target program for compilation, acquire the deployment lock, or change
+either system. Full target-program compilation occurs during apply.
 
 ```python
+from pgviewkit import AsyncExecutionPool
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 source_engine = create_async_engine(
     os.environ["PGVIEWKIT_ASYNC_DATABASE_URL"],
     pool_pre_ping=True,
+)
+execution_pool = AsyncExecutionPool(
+    max_mutation_concurrency=4,
+    max_observation_concurrency=8,
 )
 
 
@@ -181,6 +221,7 @@ plan = await pipeline.plan_async(
     sdk_version="0.324.0",
     alpha_accepted=True,
     postgres_connection_resolver=resolve_source,
+    execution_pool=execution_pool,
 )
 print(plan.report.model_dump(mode="json"))
 ```
@@ -193,6 +234,10 @@ Treat `plan` as sensitive because its compiled connector contains the
 PostgreSQL URI. `plan.report` omits connector URIs, credentials, compiled SQL,
 row data, and raw exceptions. It includes stable blocker codes, source
 contracts, preflight results, and setup statements.
+
+The execution pool remains application-owned even when planning returns a
+blocker or raises. If the process will not continue to preparation, close the
+pool explicitly before disposing its engines.
 
 The pinned official runtime produces a capability blocker here. That is the
 expected result for this alpha.
@@ -242,6 +287,7 @@ prepared = await pipeline.prepare_async(
     postgres_connection_resolver=resolve_source,
     cursor_signing_key=os.environ["PGVIEWKIT_CURSOR_SIGNING_KEY"].encode(),
     deployment_identity_key=os.environ["PGVIEWKIT_DEPLOYMENT_IDENTITY_KEY"].encode(),
+    execution_pool=execution_pool,
 )
 
 inspection = await prepared.inspect()
@@ -270,23 +316,50 @@ Mount the service from an already prepared deployment. This keeps deployment
 and lifecycle mutation out of public request handlers.
 
 ```python
-from fastapi import FastAPI
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, WebSocketException
+from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.requests import HTTPConnection
 
 from pgviewkit import (
+    AsyncExecutionPool,
     AsyncPreparedNativePostgresPipeline,
     create_lifespan,
     create_router,
 )
 
 
-def create_app(prepared: AsyncPreparedNativePostgresPipeline) -> FastAPI:
-    app = FastAPI(
-        lifespan=create_lifespan(prepared.service, require_ready=True),
-    )
+async def require_pgviewkit_access(connection: HTTPConnection) -> None:
+    if connection.headers.get("authorization") != "Bearer application-token":
+        if connection.scope["type"] == "websocket":
+            raise WebSocketException(code=4401, reason="unauthorized")
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def create_app(
+    prepared: AsyncPreparedNativePostgresPipeline,
+    execution_pool: AsyncExecutionPool,
+    source_engine: AsyncEngine,
+) -> FastAPI:
+    service_lifespan = create_lifespan(prepared.service, require_ready=True)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        try:
+            async with service_lifespan(app):
+                yield
+        finally:
+            await prepared.aclose()
+            await execution_pool.aclose()
+            await source_engine.dispose()
+
+    app = FastAPI(lifespan=lifespan)
     app.include_router(
         create_router(
             prepared.service,
             async_inspection_provider=prepared.inspect,
+            authorization_dependencies=(Depends(require_pgviewkit_access),),
         )
     )
     return app
@@ -304,17 +377,20 @@ The router uses `/pgviewkit` by default:
 | `GET /pgviewkit/views/{view_name}/events` | Best-effort SSE changes |
 | `WS /pgviewkit/views/{view_name}/ws` | Best-effort WebSocket changes |
 
-The router has no authentication or authorization policy. Add those in the host
-application.
+The router requires one or more host-application authorization dependencies.
+Development-only applications can opt out explicitly with
+`allow_unauthenticated=True`; omission never exposes the routes implicitly.
 
 `/ready` accepts both running and paused pipelines because snapshots work in
 either state. Subscriptions require a running pipeline.
 
-Route streaming traffic through one application-owned Feldera listener and
-fan-out layer per pipeline and view. Each built-in SSE or WebSocket connection
-opens its own listener, while Feldera `0.324.0` permits only one live upstream
-listener. The package does not provide global fan-out yet. Snapshot routes
-support multiple clients without this restriction.
+Route streaming traffic for a pipeline to one explicitly designated streaming
+worker process. Its process-local hub opens at most one Feldera listener per
+view and fans out through bounded client queues. Unary snapshot/status workers
+may still scale horizontally. This is not transparent cross-process fan-out:
+services without an explicit `StreamingWorkerOwnership.dedicated_process(...)`
+declaration reject streams, and non-owner workers use
+`StreamingWorkerOwnership.unary_only(...)`.
 
 ## Async execution model
 
@@ -323,15 +399,25 @@ preflight, advisory locking, ledger access, inspection, reset, and lifecycle
 operations accept SQLAlchemy `AsyncEngine` or `AsyncConnection` objects and
 perform PostgreSQL I/O through SQLAlchemy's async interfaces.
 
+The high-level orchestration surface is asyncio-only. SQLAlchemy's supported
+async PostgreSQL engines are asyncio resources; the package does not claim that
+`plan_async()`, `prepare_async()`, prepared facades, or FastAPI applications can
+run under Trio. Any Trio tests cover isolated AnyIO service primitives only.
+
 Feldera's Python SDK is synchronous. PgViewKit runs those calls in bounded AnyIO
-worker pools so they do not block the event loop. Cancellation returns only
+worker pools so they do not block the event loop. Create one
+`AsyncExecutionPool` per application-process lifespan and pass it explicitly to
+every `plan_async()` and `prepare_async()` call in that process. Prepared
+facades borrow the pool; closing a facade never closes a pool shared with other
+facades. On shutdown, close all prepared facades first and the execution pool
+last. Cancellation returns only
 after a dispatched worker exits. Once a controller mutation acquires its lock,
 cancellation waits for backend work, ledger reconciliation, transaction
 cleanup, and lock release.
 
-The application owns every engine, connection, and backend it passes in.
-PgViewKit closes temporary checkouts and drains its service workers; it does not
-dispose caller-owned resources.
+The application owns every engine, connection, backend, and execution pool it
+passes in. PgViewKit closes temporary checkouts and drains its service workers;
+it does not dispose caller-owned resources or close a shared execution pool.
 
 ## Data and recovery contract
 
@@ -342,10 +428,12 @@ dispose caller-owned resources.
 | Snapshots | Each keyset page is a separate observation. A cursor orders the next page but does not create cross-request snapshot isolation. |
 | Streams | Public SSE and WebSocket streams are best-effort. Consumers start from `resync_required` and must fetch a new snapshot after continuity loss. |
 | Source tables | Sources need a primary key, a dedicated explicit-table publication, and `REPLICA IDENTITY FULL`. PgViewKit rejects partitioned sources. |
-| Truncation | Do not `TRUNCATE` a CDC source after its initial snapshot. The default setup does not install a guard; apply `generate_postgres_truncate_guard()` separately or enforce the policy outside PgViewKit. |
+| Truncation | `TRUNCATE` is unsupported because the pinned adapter cannot apply it safely. The default setup excludes truncate events from the dedicated publication and installs an idempotent `ENABLE ALWAYS` `BEFORE TRUNCATE` guard. Explicitly disabling that guard is unsafe for stable operation. |
 | Generations | A generation upgrade requires explicit resnapshot acknowledgement and a target-bound token created by `reset_for_resnapshot()`. |
 | Stop and restart | Pause and resume retain state. A forced Feldera Community stop discards DBSP state and requires a full reset before another start. |
-| Freshness | This release has no commit barrier, bounded-lag promise, or continuous source-drift monitor. |
+| Operation retries | Caller-supplied UUIDs identify apply, resnapshot, and decommission attempts. Terminal transitions store immutable receipts atomically with their ledger change. An already-serving apply no-op stores its receipt inside the existing admission transaction without another revision or backend call. Exact UUID-and-intent retries return the original result; conflicting reuse fails closed. |
+| Crash takeover | Epoch checks fence later ledger writes but cannot prove an older synchronous Feldera SDK call has ended. Do not take over an active operation unless the former worker is known to have terminated. Safe unattended cross-process takeover remains a release blocker. |
+| Freshness | End-to-end freshness is `UNKNOWN`: this release has no authenticated source frontier, commit barrier, bounded-lag promise, or continuous source-drift monitor. |
 
 The
 [literate Quint specification](https://github.com/goodhamgupta/pgviewset/blob/main/docs/pgviewkit-spec.md)
@@ -396,6 +484,14 @@ The wrapper requires exact acknowledgements and checks a pre-provisioned
 database sentinel before it resets the database or deletes runtime state. It
 generates JUnit and CycloneDX artifacts, binds their hashes in an in-toto
 attestation, verifies the result, and removes the disposable stack.
+
+CI does not rebuild the overlay in the verified-positive job. A separate
+main-only workflow builds it once on native ARM64, verifies its test-only labels,
+pushes `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and records an immutable
+`@sha256:` reference. The positive workflow accepts only that repository and an
+exact digest, pulls it with Podman, and runs the Chinook and DBSP-tutorial shards
+in parallel. Aggregation accepts the gate only when both complete evidence sets
+name the same manifest, platform, labels, SBOM, and image observation.
 
 Build reproducible wheel and source archives with:
 

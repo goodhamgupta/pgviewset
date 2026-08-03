@@ -94,7 +94,7 @@ module PgViewKit {
     | TruncatedChunk
     | SenderEviction
 
-  // The implemented 0.3.0a1 async refinement is kept orthogonal to the relation
+  // The implemented 0.4.0a1 async refinement is kept orthogonal to the relation
   // model. It makes public-mode purity, database/worker placement, resource
   // ownership, cancellation, service drain, and FastAPI lifespan ordering
   // executable without changing the PostgreSQL -> Feldera/DBSP data plane.
@@ -227,6 +227,7 @@ module PgViewKit {
     recoveryOperationId: int,
     recoveryOwnerEpoch: int,
     recoveryStateEpoch: int,
+    formerWorkerTerminationEstablished: bool,
     staleRecoveryAuthorityRejected: bool,
     sourceLocksHeld: bool,
     sourceLockOrder: List[int],
@@ -337,6 +338,7 @@ module PgViewKit {
     | ControllerDrift
     | LedgerUpdateFailed
     | TruncateForbidden
+    | TruncateGuardMissing
     | DestructiveDatabaseRefused
     | AlphaGateClosed
     | ConstraintViolation
@@ -443,6 +445,7 @@ module PgViewKit {
     | ValidationBlockedSessionIdentity
     | ValidationBlockedReplicaIdentity
     | ValidationBlockedPublication
+    | ValidationBlockedTruncateGuard
     | ValidationBlockedPreflightEvidence
     | ValidationBlockedStoreUnknown
     | ValidationBlockedStoreMissing
@@ -876,6 +879,7 @@ module PgViewKit {
     recoveryOperationId: 0,
     recoveryOwnerEpoch: 0,
     recoveryStateEpoch: 0,
+    formerWorkerTerminationEstablished: false,
     staleRecoveryAuthorityRejected: false,
     sourceLocksHeld: false,
     sourceLockOrder: List(),
@@ -1933,6 +1937,7 @@ module PgViewKit {
     TABLES.forall(table => and {
       s.replicaIdentityFull.get(table) == FactVerified,
       s.dedicatedPublication.get(table) == FactVerified,
+      s.truncateGuardInstalled.get(table),
     }),
   }
 
@@ -2017,6 +2022,12 @@ module PgViewKit {
       )
     )
       ValidationBlockedPublication
+    else if (
+      TABLES.exists(table =>
+        not(s.truncateGuardInstalled.get(table))
+      )
+    )
+      ValidationBlockedTruncateGuard
     else if (s.connectorStateStore == StoreUnknown)
       ValidationBlockedStoreUnknown
     else if (s.connectorDdlPrivilege == DdlDenied)
@@ -2073,6 +2084,12 @@ module PgViewKit {
       )
     )
       PublicationNotDedicated
+    else if (
+      TABLES.exists(table =>
+        not(s.truncateGuardInstalled.get(table))
+      )
+    )
+      TruncateGuardMissing
     else if (s.connectorStateStore == StoreUnknown)
       StateStoreUnknown
     else if (s.connectorDdlPrivilege == DdlDenied)
@@ -2449,6 +2466,18 @@ module PgViewKit {
       == s.durableV3.ownerEpoch,
     s.durableV3.recoveryStateEpoch
       == s.durableV3.stateEpoch,
+  }
+
+  // This boolean is environmental evidence supplied by the recovery caller.
+  // The package does not derive it from time or from the epoch tuple.
+  pure def v3CrossProcessTakeoverAdmissible(s) = and {
+    v3RecoveryAuthorityCurrent(s),
+    s.durableV3.formerWorkerTerminationEstablished,
+    s.durableV3.sourceLocksHeld,
+    v3SourceLockOrderExact(s),
+    v3SourceLocksStrictlyIncrease(s),
+    s.durableV3.operationPhase
+      != DurableOperationPoisoned,
   }
 
   pure def v3CompletionReceiptMatches(
@@ -3255,6 +3284,13 @@ module PgViewKit {
           },
       }),
       v3OperationShapeOK(v3),
+      v3.formerWorkerTerminationEstablished.implies(and {
+        v3.operationPresent,
+        v3.recoveryInspectionPresent,
+      }),
+      not(v3.operationPresent).implies(
+        not(v3.formerWorkerTerminationEstablished)
+      ),
       (v3.headState == HeadAbsent).implies(and {
         v3.revisionGenerations.length() == 0,
         v3.headGeneration == 0,
@@ -4760,6 +4796,7 @@ module PgViewKit {
         recoveryOperationId: 0,
         recoveryOwnerEpoch: 0,
         recoveryStateEpoch: 0,
+        formerWorkerTerminationEstablished: false,
         staleRecoveryAuthorityRejected: false,
         sourceLocksHeld: false,
         readAttempted: false,
@@ -4788,16 +4825,28 @@ module PgViewKit {
     },
   }
 
+  // An operator/recovery coordinator supplies this fact only after proving the
+  // former SDK worker or process ended. It is intentionally not inferred from
+  // elapsed time, a stopped backend observation, or operation epochs.
+  action establishFormerDurableV3WorkerTermination = all {
+    state.durableV3.operationPresent,
+    state.durableV3.recoveryInspectionPresent,
+    state' = {
+      durableV3: {
+        formerWorkerTerminationEstablished: true,
+        ...state.durableV3
+      },
+      ...state
+    },
+  }
+
   action explicitlyTakeOverDurableV3Operation = all {
-    v3RecoveryAuthorityCurrent(state),
-    state.durableV3.sourceLocksHeld,
-    v3SourceLockOrderExact(state),
-    state.durableV3.operationPhase
-      != DurableOperationPoisoned,
+    v3CrossProcessTakeoverAdmissible(state),
     state' = {
       durableV3: {
         ownerEpoch: state.durableV3.ownerEpoch + 1,
         stateEpoch: state.durableV3.stateEpoch + 1,
+        formerWorkerTerminationEstablished: false,
         staleRecoveryAuthorityRejected: false,
         sourceLocksHeld: false,
         ...state.durableV3
@@ -4849,6 +4898,7 @@ module PgViewKit {
   // resnapshot UUID; the incremented epochs fence the reset worker.
   action resumeDurableV3ResnapshotApply = all {
     v3RecoveryAuthorityCurrent(state),
+    state.durableV3.formerWorkerTerminationEstablished,
     state.durableV3.sourceLocksHeld,
     v3SourceLockOrderExact(state),
     state.durableV3.operationKind == DurableResnapshot,
@@ -4860,6 +4910,7 @@ module PgViewKit {
         operationPhase: DurableApplying,
         ownerEpoch: state.durableV3.ownerEpoch + 1,
         stateEpoch: state.durableV3.stateEpoch + 1,
+        formerWorkerTerminationEstablished: false,
         sourceLocksHeld: false,
         ...state.durableV3
       },
@@ -5012,6 +5063,7 @@ module PgViewKit {
         recoveryOperationId: 0,
         recoveryOwnerEpoch: 0,
         recoveryStateEpoch: 0,
+        formerWorkerTerminationEstablished: false,
         sourceLocksHeld: false,
         readAttempted: false,
         readAdmitted: false,
@@ -5109,11 +5161,85 @@ module PgViewKit {
         recoveryOperationId: 0,
         recoveryOwnerEpoch: 0,
         recoveryStateEpoch: 0,
+        formerWorkerTerminationEstablished: false,
         sourceLocksHeld: false,
         readAttempted: false,
         readAdmitted: false,
         structuralReadiness: StructuralUnknown,
         structuralEvidenceCurrent: false,
+        ...state.durableV3
+      },
+      ...state
+    },
+  }
+
+  // A caller-keyed apply against an already-serving exact deployment records
+  // its result inside the existing admission transaction. It creates no
+  // operation row, revision, ownership change, or backend dispatch.
+  action recordIdempotentDurableV3ServingReceipt(operationId) = all {
+    state.durableV3.sourceLocksHeld,
+    v3SourceLockOrderExact(state),
+    v3SourceLocksStrictlyIncrease(state),
+    state.durableV3.headState == HeadServing,
+    not(state.durableV3.operationPresent),
+    operationId.in(DURABLE_OPERATION_IDS),
+    not(state.durableV3.completionPresent.get(operationId)),
+    state.durableV3.targetGeneration
+      == state.durableV3.headGeneration,
+    state.durableV3.targetManifestIdentity
+      == state.durableV3.headManifestIdentity,
+    state.durableV3.targetSourceIds
+      == state.durableV3.currentSourceIds,
+    state' = {
+      durableV3: {
+        completionPresent:
+          state.durableV3.completionPresent.set(
+            operationId,
+            true
+          ),
+        completionKind:
+          state.durableV3.completionKind.set(
+            operationId,
+            DurableApply
+          ),
+        completionSourceGeneration:
+          state.durableV3.completionSourceGeneration.set(
+            operationId,
+            state.durableV3.headGeneration
+          ),
+        completionSourceManifestIdentity:
+          state.durableV3.completionSourceManifestIdentity.set(
+            operationId,
+            state.durableV3.headManifestIdentity
+          ),
+        completionSourceIds:
+          state.durableV3.completionSourceIds.set(
+            operationId,
+            state.durableV3.currentSourceIds
+          ),
+        completionTargetGeneration:
+          state.durableV3.completionTargetGeneration.set(
+            operationId,
+            state.durableV3.headGeneration
+          ),
+        completionTargetManifestIdentity:
+          state.durableV3.completionTargetManifestIdentity.set(
+            operationId,
+            state.durableV3.headManifestIdentity
+          ),
+        completionTargetIds:
+          state.durableV3.completionTargetIds.set(
+            operationId,
+            state.durableV3.currentSourceIds
+          ),
+        completionResult:
+          state.durableV3.completionResult.set(
+            operationId,
+            DurableServingCompletion
+          ),
+        completionRetryMatched: false,
+        completionConflictRejected: false,
+        sourceLocksHeld: false,
         ...state.durableV3
       },
       ...state
@@ -6955,14 +7081,19 @@ module PgViewKit {
     state' = {
       truncateGuardInstalled:
         state.truncateGuardInstalled.set(table, true),
+      preflightEvidenceBound: false,
+      preflightRevalidated: false,
+      programValidation: ValidationNotRun,
+      validatedSchemaVersion: -1,
+      validatedGeneration: 0,
+      validatedManifestIdentity: 0,
       lastError: NoError,
       ...state
     },
   }
 
-  // TRUNCATE has no successful transition. The optional guard records whether
-  // PostgreSQL would reject this attempt defensively; the source contract
-  // rejects it even when no guard is installed.
+  // TRUNCATE has no successful transition. A native deployment requires this
+  // boolean abstraction of the exact authenticated guard for every source.
   action attemptSourceTruncate(table) = all {
     table.in(TABLES),
     state' = {
@@ -8770,6 +8901,7 @@ module PgViewKit {
     beginDurableV3Operation(DurableDecommission, 1),
     beginDurableV3Operation(DurableDecommission, 2),
     inspectDurableV3RecoveryAuthority,
+    establishFormerDurableV3WorkerTermination,
     explicitlyTakeOverDurableV3Operation,
     rejectStaleDurableV3RecoveryAuthority,
     recordDurableV3ResetVerified,
@@ -8778,6 +8910,8 @@ module PgViewKit {
     poisonDurableV3Operation,
     finalizeDurableV3ServingRevision,
     finalizeDurableV3Tombstone,
+    recordIdempotentDurableV3ServingReceipt(1),
+    recordIdempotentDurableV3ServingReceipt(2),
     retryExactDurableV3Completion(
       1,
       DurableApply,
