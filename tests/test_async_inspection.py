@@ -11,7 +11,12 @@ import pytest
 import sqlalchemy as sa
 
 import pgviewkit.async_inspection as async_inspection_module
-from pgviewkit._async import BoundedSyncRunner
+from pgviewkit._async import (
+    AsyncExecutionClosedError,
+    AsyncExecutionState,
+    AsyncExecutionTimeoutError,
+    BoundedSyncRunner,
+)
 from pgviewkit.async_inspection import (
     AsyncDeploymentInspector,
     AsyncPostgresDeploymentLedgerReader,
@@ -378,11 +383,17 @@ async def _async_inspect(
     ledger: _AsyncLedger,
     schema_error: BaseException | None = None,
     resolver_error: BaseException | None = None,
+    runner: BoundedSyncRunner | None = None,
+    backend_timeout_s: float = 30.0,
+    database_timeout_s: float = 30.0,
+    schema_block: asyncio.Event | None = None,
 ) -> Any:
     connection = _FakeAsyncConnection()
 
     async def schema_inspector(desired: DeploymentManifest) -> str:
         await asyncio.sleep(0)
+        if schema_block is not None:
+            await schema_block.wait()
         if schema_error is not None:
             raise schema_error
         return desired.program.source_schema_fingerprint
@@ -412,7 +423,9 @@ async def _async_inspect(
     inspector = AsyncDeploymentInspector(
         backend,  # type: ignore[arg-type]
         ledger,
-        runner=BoundedSyncRunner(2),
+        runner=BoundedSyncRunner(2) if runner is None else runner,
+        backend_timeout_s=backend_timeout_s,
+        database_timeout_s=database_timeout_s,
         deployment_identity_key=_KEY,
         source_schema_inspector=schema_inspector,
         postgres_preflight_connection_resolver=resolver,
@@ -551,6 +564,65 @@ async def test_event_loop_heartbeat_continues_while_backend_worker_is_blocked(
     assert result.disposition is DeploymentDisposition.NOOP
 
 
+async def test_blackholed_backend_observation_is_bounded_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_async_sqlalchemy: None,
+) -> None:
+    manifest, report = _manifest()
+    release = threading.Event()
+    started = threading.Event()
+    runner = BoundedSyncRunner(1)
+    backend = _Backend(
+        manifest,
+        block_capabilities=release,
+        capability_started=started,
+    )
+    try:
+        result = await _async_inspect(
+            monkeypatch,
+            manifest,
+            report,
+            backend=backend,
+            ledger=_AsyncLedger(_present(_record(manifest))),
+            runner=runner,
+            backend_timeout_s=0.02,
+        )
+        assert started.is_set()
+        assert result.disposition is DeploymentDisposition.BLOCKED
+        assert InspectionReason.RUNTIME_CAPABILITY_UNKNOWN in result.reason_codes
+        assert InspectionReason.BACKEND_UNAVAILABLE in result.reason_codes
+        assert runner.active_workers == 1
+    finally:
+        release.set()
+
+    for _ in range(100):
+        if runner.active_workers == 0:
+            break
+        await asyncio.sleep(0.001)
+    await runner.aclose(timeout_s=0.5)
+    assert runner.state is AsyncExecutionState.CLOSED
+
+
+async def test_closed_inspection_budget_rejects_new_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_async_sqlalchemy: None,
+) -> None:
+    manifest, report = _manifest()
+    runner = BoundedSyncRunner(1)
+    await runner.aclose()
+
+    with pytest.raises(AsyncExecutionClosedError) as raised:
+        await _async_inspect(
+            monkeypatch,
+            manifest,
+            report,
+            backend=_Backend(manifest),
+            ledger=_AsyncLedger(_present(_record(manifest))),
+            runner=runner,
+        )
+    assert raised.value.state is AsyncExecutionState.CLOSED
+
+
 async def test_backend_identity_race_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
     fake_async_sqlalchemy: None,
@@ -589,6 +661,70 @@ async def test_schema_and_preflight_failures_are_bounded_and_blocking(
     assert InspectionReason.PREFLIGHT_FAILED in result.reason_codes
     assert result.preflight[0].failed_check_codes == ("PREFLIGHT_QUERY_FAILED",)
     assert "secret" not in result.model_dump_json()
+
+
+async def test_blackholed_async_schema_callback_has_finite_inspection_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_async_sqlalchemy: None,
+) -> None:
+    manifest, report = _manifest()
+    result = await _async_inspect(
+        monkeypatch,
+        manifest,
+        report,
+        backend=_Backend(manifest),
+        ledger=_AsyncLedger(_present(_record(manifest))),
+        database_timeout_s=0.02,
+        schema_block=asyncio.Event(),
+    )
+
+    assert result.disposition is DeploymentDisposition.BLOCKED
+    assert InspectionReason.SCHEMA_INSPECTION_FAILED in result.reason_codes
+
+
+async def test_async_ledger_reader_timeout_finishes_borrowed_rollback(
+    fake_async_sqlalchemy: None,
+) -> None:
+    class BlockingReadConnection(_FakeAsyncConnection):
+        def __init__(self) -> None:
+            super().__init__()
+            self.execute_started = asyncio.Event()
+            self.rollback_started = asyncio.Event()
+            self.rollback_release = asyncio.Event()
+
+        async def execute(
+            self,
+            statement: object,
+            parameters: dict[str, object],
+        ) -> _FakeResult:
+            self._in_transaction = True
+            self.executions.append((str(statement), parameters, threading.get_ident()))
+            self.execute_started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("cancelled ledger read resumed")
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self.rollback_started.set()
+            await self.rollback_release.wait()
+            self._in_transaction = False
+
+    connection = BlockingReadConnection()
+    read = asyncio.create_task(
+        AsyncPostgresDeploymentLedgerReader(connection, timeout_s=0.02).read("orders_pipeline")
+    )
+    await asyncio.wait_for(connection.execute_started.wait(), timeout=1)
+    await asyncio.wait_for(connection.rollback_started.wait(), timeout=1)
+    assert read.done() is False
+    assert connection.in_transaction() is True
+    connection.rollback_release.set()
+
+    with pytest.raises(AsyncExecutionTimeoutError) as raised:
+        await read
+    assert raised.value.operation == "PostgreSQL deployment ledger inspection"
+    assert connection.in_transaction() is False
+    assert connection.rollbacks == 1
+    assert connection.closes == 0
 
 
 async def test_async_ledger_reader_borrows_connection_and_runs_on_event_loop(

@@ -25,9 +25,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, cast
 from urllib.parse import unquote, urlsplit
 
-from ._async import complete_async_call
+from ._async import complete_async_call, run_async_call_with_deadline
 
 CheckSeverity = Literal["warning", "error"]
+
+_DEFAULT_ASYNC_POSTGRES_TIMEOUT_S = 30.0
 
 _SIMPLE_POSTGRES_IDENTIFIER = frozenset("abcdefghijklmnopqrstuvwxyz_0123456789$")
 _SENSITIVE_KEY_PARTS = ("password", "passwd", "secret", "token", "private", "pem", "key")
@@ -122,6 +124,19 @@ def _raise_detached_postgres_error(error: Exception) -> NoReturn:
         public_error.__context__ = None
         public_error.__suppress_context__ = True
         raise
+
+
+async def _run_async_postgres_with_deadline(
+    function: Callable[[], Awaitable[Any]],
+    *,
+    timeout_s: float,
+    operation: str,
+) -> Any:
+    return await run_async_call_with_deadline(
+        function,
+        timeout_s=timeout_s,
+        operation=operation,
+    )
 
 
 def _is_simple_identifier(value: str) -> bool:
@@ -1413,7 +1428,7 @@ async def _require_idle_async_state_connection(connection: Any) -> None:
     )
 
 
-async def postgres_cdc_state_is_reset_async(
+async def _postgres_cdc_state_is_reset_async_impl(
     connectable: Any,
     configs: Sequence[PostgresCDCConfig],
 ) -> bool:
@@ -1472,7 +1487,25 @@ async def postgres_cdc_state_is_reset_async(
     return True
 
 
-async def reset_postgres_cdc_state_async(
+async def postgres_cdc_state_is_reset_async(
+    connectable: Any,
+    configs: Sequence[PostgresCDCConfig],
+    *,
+    timeout_s: float = _DEFAULT_ASYNC_POSTGRES_TIMEOUT_S,
+) -> bool:
+    """Verify exact connector state with a finite native-async deadline."""
+
+    return cast(
+        bool,
+        await _run_async_postgres_with_deadline(
+            lambda: _postgres_cdc_state_is_reset_async_impl(connectable, configs),
+            timeout_s=timeout_s,
+            operation="PostgreSQL connector state check",
+        ),
+    )
+
+
+async def _reset_postgres_cdc_state_async_impl(
     connectable: Any,
     configs: Sequence[PostgresCDCConfig],
     *,
@@ -1606,7 +1639,7 @@ async def reset_postgres_cdc_state_async(
         )
 
     try:
-        reset_verified = await postgres_cdc_state_is_reset_async(connectable, configs)
+        reset_verified = await _postgres_cdc_state_is_reset_async_impl(connectable, configs)
     except Exception:
         _raise_detached_postgres_error(
             PostgresConfigurationError(
@@ -1616,6 +1649,29 @@ async def reset_postgres_cdc_state_async(
     if not reset_verified:
         raise PostgresConfigurationError("Feldera connector state reset could not be verified")
     return pipeline_ids
+
+
+async def reset_postgres_cdc_state_async(
+    connectable: Any,
+    configs: Sequence[PostgresCDCConfig],
+    *,
+    destructive_acknowledged: Literal[True],
+    timeout_s: float = _DEFAULT_ASYNC_POSTGRES_TIMEOUT_S,
+) -> tuple[int, ...]:
+    """Reset exact connector state with cleanup-first timeout semantics."""
+
+    return cast(
+        tuple[int, ...],
+        await _run_async_postgres_with_deadline(
+            lambda: _reset_postgres_cdc_state_async_impl(
+                connectable,
+                configs,
+                destructive_acknowledged=destructive_acknowledged,
+            ),
+            timeout_s=timeout_s,
+            operation="PostgreSQL connector state reset",
+        ),
+    )
 
 
 def postgres_cdc_source_identity(
@@ -2438,7 +2494,7 @@ def validate_logical_replication(
     return report
 
 
-async def validate_logical_replication_async(
+async def _validate_logical_replication_async_impl(
     connection: Any,
     config: PostgresCDCConfig,
     *,
@@ -2479,6 +2535,29 @@ async def validate_logical_replication_async(
     if raise_on_error:
         report.raise_for_errors()
     return report
+
+
+async def validate_logical_replication_async(
+    connection: Any,
+    config: PostgresCDCConfig,
+    *,
+    raise_on_error: bool = False,
+    timeout_s: float = _DEFAULT_ASYNC_POSTGRES_TIMEOUT_S,
+) -> ReplicationValidationReport:
+    """Validate logical replication with a finite native-async deadline."""
+
+    return cast(
+        ReplicationValidationReport,
+        await _run_async_postgres_with_deadline(
+            lambda: _validate_logical_replication_async_impl(
+                connection,
+                config,
+                raise_on_error=raise_on_error,
+            ),
+            timeout_s=timeout_s,
+            operation="PostgreSQL logical replication validation",
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)

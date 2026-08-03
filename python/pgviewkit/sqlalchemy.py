@@ -17,18 +17,20 @@ import importlib
 import inspect
 import json
 import re
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from ._async import complete_async_call
+from ._async import complete_async_call, run_async_call_with_deadline
 
 if TYPE_CHECKING:
     from sqlalchemy import MetaData
     from sqlalchemy.engine import Connection, Engine
 
 Severity = Literal["info", "warning", "error"]
+
+_DEFAULT_ASYNC_REFLECTION_TIMEOUT_S = 30.0
 
 _NUMERIC_RE = re.compile(r"(?:NUMERIC|DECIMAL)\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", re.IGNORECASE)
 _NUMERIC_PRECISION_RE = re.compile(r"(?:NUMERIC|DECIMAL)\s*\(\s*(-?\d+)\s*\)", re.IGNORECASE)
@@ -77,6 +79,19 @@ class SchemaMappingError(SQLAlchemyIntegrationError, ValueError):
     ) -> None:
         self.diagnostics = tuple(diagnostics)
         super().__init__(message)
+
+
+async def _run_async_reflection_with_deadline(
+    function: Callable[[], Awaitable[Any]],
+    *,
+    timeout_s: float,
+    operation: str,
+) -> Any:
+    return await run_async_call_with_deadline(
+        function,
+        timeout_s=timeout_s,
+        operation=operation,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -882,11 +897,12 @@ async def _async_reflection_read_connection(connection: Any) -> AsyncIterator[An
                     raise
 
 
-async def reflect_table_async(
+async def _reflect_table_async_impl(
     bind: Any,
     table_name: str,
     *,
     schema: str | None = None,
+    metadata: MetaData | Any | None = None,
     feldera_name: str | None = None,
     require_primary_key: bool = False,
 ) -> SQLAlchemyTableRegistration:
@@ -904,6 +920,7 @@ async def reflect_table_async(
                     connection,
                     table_name,
                     schema=schema,
+                    metadata=metadata,
                     feldera_name=feldera_name,
                     require_primary_key=require_primary_key,
                 )
@@ -911,10 +928,11 @@ async def reflect_table_async(
         return cast(SQLAlchemyTableRegistration, reflected)
     if hasattr(bind, "connect"):
         async with _async_reflection_connection(bind) as connection:
-            return await reflect_table_async(
+            return await _reflect_table_async_impl(
                 connection,
                 table_name,
                 schema=schema,
+                metadata=metadata,
                 feldera_name=feldera_name,
                 require_primary_key=require_primary_key,
             )
@@ -923,7 +941,36 @@ async def reflect_table_async(
     )
 
 
-async def reflect_metadata_async(
+async def reflect_table_async(
+    bind: Any,
+    table_name: str,
+    *,
+    schema: str | None = None,
+    metadata: MetaData | Any | None = None,
+    feldera_name: str | None = None,
+    require_primary_key: bool = False,
+    timeout_s: float = _DEFAULT_ASYNC_REFLECTION_TIMEOUT_S,
+) -> SQLAlchemyTableRegistration:
+    """Reflect one table through an async bind with a finite deadline."""
+
+    return cast(
+        SQLAlchemyTableRegistration,
+        await _run_async_reflection_with_deadline(
+            lambda: _reflect_table_async_impl(
+                bind,
+                table_name,
+                schema=schema,
+                metadata=metadata,
+                feldera_name=feldera_name,
+                require_primary_key=require_primary_key,
+            ),
+            timeout_s=timeout_s,
+            operation="SQLAlchemy table reflection",
+        ),
+    )
+
+
+async def _reflect_metadata_async_impl(
     bind: Any,
     *,
     schema: str | None = None,
@@ -946,7 +993,7 @@ async def reflect_metadata_async(
         return cast(tuple[SQLAlchemyTableRegistration, ...], reflected)
     if hasattr(bind, "connect"):
         async with _async_reflection_connection(bind) as connection:
-            return await reflect_metadata_async(
+            return await _reflect_metadata_async_impl(
                 connection,
                 schema=schema,
                 only=only,
@@ -954,6 +1001,31 @@ async def reflect_metadata_async(
             )
     raise SQLAlchemyIntegrationError(
         "reflect_metadata_async expects SQLAlchemy AsyncConnection or AsyncEngine"
+    )
+
+
+async def reflect_metadata_async(
+    bind: Any,
+    *,
+    schema: str | None = None,
+    only: Iterable[str] | Callable[[str, MetaData], bool] | None = None,
+    require_primary_key: bool = False,
+    timeout_s: float = _DEFAULT_ASYNC_REFLECTION_TIMEOUT_S,
+) -> tuple[SQLAlchemyTableRegistration, ...]:
+    """Reflect metadata through an async bind with a finite deadline."""
+
+    return cast(
+        tuple[SQLAlchemyTableRegistration, ...],
+        await _run_async_reflection_with_deadline(
+            lambda: _reflect_metadata_async_impl(
+                bind,
+                schema=schema,
+                only=only,
+                require_primary_key=require_primary_key,
+            ),
+            timeout_s=timeout_s,
+            operation="SQLAlchemy metadata reflection",
+        ),
     )
 
 

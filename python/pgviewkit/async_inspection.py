@@ -18,7 +18,13 @@ from typing import Any, Protocol, runtime_checkable
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ._async import BoundedSyncRunner, complete_async_call
+from ._async import (
+    AsyncExecutionClosedError,
+    BoundedSyncRunner,
+    _positive_finite_timeout,
+    complete_async_call,
+    run_async_call_with_deadline,
+)
 from .backend import Backend
 from .capabilities import (
     NativePostgresCdcCapability,
@@ -130,9 +136,15 @@ class AsyncPostgresDeploymentLedgerReader:
     schema: str = "pgviewkit_control"
     table: str = "deployment_ledger"
     ownership_table: str = "cdc_source_ownership"
+    timeout_s: float = 30.0
 
     def __post_init__(self) -> None:
         _require_async_connectable(self.connectable)
+        object.__setattr__(
+            self,
+            "timeout_s",
+            _positive_finite_timeout(self.timeout_s, label="timeout_s"),
+        )
 
     @property
     def _sync_shape(self) -> PostgresDeploymentLedgerReader:
@@ -154,6 +166,13 @@ class AsyncPostgresDeploymentLedgerReader:
         return self._sync_shape.qualified_ownership_table
 
     async def read(self, pipeline_name: str) -> DeploymentLedgerObservation:
+        return await run_async_call_with_deadline(
+            lambda: self._read_impl(pipeline_name),
+            timeout_s=self.timeout_s,
+            operation="PostgreSQL deployment ledger inspection",
+        )
+
+    async def _read_impl(self, pipeline_name: str) -> DeploymentLedgerObservation:
         statement = text(
             "SELECT generation, manifest_hash, backend_pipeline_id, "
             "backend_pipeline_version, decommissioned, applied_at "
@@ -269,6 +288,8 @@ class AsyncDeploymentInspector:
         ledger: AsyncReadableDeploymentLedger,
         *,
         runner: BoundedSyncRunner,
+        backend_timeout_s: float = 30.0,
+        database_timeout_s: float = 30.0,
         deployment_identity_key: bytes,
         source_schema_inspector: AsyncSourceSchemaInspector,
         postgres_preflight_connection_resolver: AsyncPostgresPreflightConnectionResolver,
@@ -289,6 +310,14 @@ class AsyncDeploymentInspector:
         self._backend = backend
         self._ledger = ledger
         self._runner = runner
+        self._backend_timeout_s = _positive_finite_timeout(
+            backend_timeout_s,
+            label="backend_timeout_s",
+        )
+        self._database_timeout_s = _positive_finite_timeout(
+            database_timeout_s,
+            label="database_timeout_s",
+        )
         self._deployment_identity_key = _validated_deployment_identity_key(deployment_identity_key)
         self._source_schema_inspector = source_schema_inspector
         self._resolver = postgres_preflight_connection_resolver
@@ -302,9 +331,15 @@ class AsyncDeploymentInspector:
         runtime_fingerprint: str | None = None
 
         try:
-            report = await self._runner.run(self._backend.capabilities)
+            report = await self._runner.run_observation(
+                self._backend.capabilities,
+                timeout_s=self._backend_timeout_s,
+                operation="runtime capability inspection",
+            )
             capability = report.native_postgres_cdc
             runtime_fingerprint = runtime_identity_fingerprint(report)
+        except AsyncExecutionClosedError:
+            raise
         except BackendAuthenticationError:
             capability = NativePostgresCdcCapability.AUTH_FAILED
             reasons.append(InspectionReason.RUNTIME_AUTH_FAILED)
@@ -324,7 +359,11 @@ class AsyncDeploymentInspector:
 
         observed_schema: str | None = None
         try:
-            observed_schema = await self._source_schema_inspector(manifest)
+            observed_schema = await run_async_call_with_deadline(
+                lambda: self._source_schema_inspector(manifest),
+                timeout_s=self._database_timeout_s,
+                operation="source schema inspection",
+            )
         except Exception:
             reasons.append(InspectionReason.SCHEMA_INSPECTION_FAILED)
         else:
@@ -346,11 +385,21 @@ class AsyncDeploymentInspector:
         }
         for binding in bindings:
             try:
-                connection = _require_async_connectable(await self._resolver(binding.config))
-                validation = await validate_logical_replication_async(
-                    connection,
-                    binding.config,
-                    raise_on_error=False,
+
+                async def inspect_preflight(
+                    binding: Any = binding,
+                ) -> Any:
+                    connection = _require_async_connectable(await self._resolver(binding.config))
+                    return await validate_logical_replication_async(
+                        connection,
+                        binding.config,
+                        raise_on_error=False,
+                    )
+
+                validation = await run_async_call_with_deadline(
+                    inspect_preflight,
+                    timeout_s=self._database_timeout_s,
+                    operation="PostgreSQL preflight inspection",
                 )
                 failed = tuple(
                     item.code
@@ -400,7 +449,11 @@ class AsyncDeploymentInspector:
                 )
 
         try:
-            ledger = await self._ledger.read(manifest.program.name)
+            ledger = await run_async_call_with_deadline(
+                lambda: self._ledger.read(manifest.program.name),
+                timeout_s=self._database_timeout_s,
+                operation="deployment ledger inspection",
+            )
         except Exception:
             ledger = DeploymentLedgerObservation(
                 state=LedgerObservationState.UNAVAILABLE,
@@ -411,9 +464,11 @@ class AsyncDeploymentInspector:
 
         backend: BackendInspection | None
         try:
-            status = await self._runner.run(
+            status = await self._runner.run_observation(
                 self._backend.status,
                 manifest.program.name,
+                timeout_s=self._backend_timeout_s,
+                operation="backend status inspection",
             )
             if status.state is PipelineState.NOT_FOUND:
                 backend = BackendInspection(exists=False)
@@ -425,23 +480,29 @@ class AsyncDeploymentInspector:
                 )
                 if not callable(identity_provider):
                     raise RuntimeError("backend physical identity observation is unavailable")
-                raw_backend_identity = await self._runner.run(
+                raw_backend_identity = await self._runner.run_observation(
                     identity_provider,
                     manifest.program.name,
+                    timeout_s=self._backend_timeout_s,
+                    operation="backend identity inspection",
                 )
                 if raw_backend_identity is None:
                     raise RuntimeError("backend physical identity observation is incomplete")
-                deployed_hash = await self._runner.run(
+                deployed_hash = await self._runner.run_observation(
                     self._backend.deployed_program_identity,
                     manifest.program.name,
+                    timeout_s=self._backend_timeout_s,
+                    operation="backend program identity inspection",
                 )
                 target_backend_identity = None
                 if deployed_hash == manifest.program_identity:
-                    target_backend_identity = await self._runner.run(
+                    target_backend_identity = await self._runner.run_observation(
                         self._backend.deployed_program_observation,
                         manifest.program.name,
                         manifest.program,
                         deployment_identity=manifest.program_identity,
+                        timeout_s=self._backend_timeout_s,
+                        operation="backend program inspection",
                     )
                 if deployed_hash == manifest.program_identity and target_backend_identity is None:
                     deployed_hash = None
@@ -461,6 +522,8 @@ class AsyncDeploymentInspector:
                 )
         except PipelineNotFoundError:
             backend = BackendInspection(exists=False)
+        except AsyncExecutionClosedError:
+            raise
         except Exception:
             backend = None
             reasons.append(InspectionReason.BACKEND_UNAVAILABLE)

@@ -8,6 +8,7 @@ import pytest
 import sqlalchemy as sa
 
 import pgviewkit.postgres as postgres_module
+from pgviewkit._async import AsyncExecutionTimeoutError
 from pgviewkit.postgres import (
     PostgresCDCConfig,
     PostgresConfigurationError,
@@ -808,6 +809,102 @@ async def test_async_reset_cancellation_rolls_back_rows_releases_owned_connectio
     assert store.rows == original_rows
     assert store.slots == {}
     assert engine.connect_count == engine.connection.close_count == 1
+
+
+async def test_async_state_check_timeout_waits_for_borrowed_rollback_cleanup() -> None:
+    class BlockingRollbackConnection(_TrackingReadConnection):
+        def __init__(self, store: _AsyncStateStore):
+            super().__init__(store)
+            self.rollback_started = asyncio.Event()
+            self.rollback_release = asyncio.Event()
+
+        async def rollback(self) -> None:
+            self.rollback_count += 1
+            self.rollback_started.set()
+            await self.rollback_release.wait()
+            self.active = False
+
+    store = _AsyncStateStore(block_on_sql="to_regclass")
+    connection = BlockingRollbackConnection(store)
+    state_check = asyncio.create_task(
+        postgres_cdc_state_is_reset_async(
+            connection,
+            [_config()],
+            timeout_s=0.02,
+        )
+    )
+    await asyncio.wait_for(store.block_started.wait(), timeout=1)
+    await asyncio.wait_for(connection.rollback_started.wait(), timeout=1)
+    assert state_check.done() is False
+    assert connection.in_transaction() is True
+
+    connection.rollback_release.set()
+    with pytest.raises(AsyncExecutionTimeoutError) as raised:
+        await state_check
+    assert raised.value.operation == "PostgreSQL connector state check"
+    assert connection.rollback_count == 1
+    assert connection.in_transaction() is False
+
+
+async def test_async_reset_timeout_rolls_back_before_returning_typed_error() -> None:
+    config = _config()
+    signed_id = _signed_pipeline_id(config)
+    original_rows = _state_rows([signed_id])
+    store = _AsyncStateStore(
+        rows=original_rows,
+        block_on_sql="DELETE FROM etl.destination_tables_metadata",
+    )
+    engine = _SQLAlchemyAsyncEngine(store)
+
+    with pytest.raises(AsyncExecutionTimeoutError) as raised:
+        await reset_postgres_cdc_state_async(
+            engine,
+            [config],
+            destructive_acknowledged=True,
+            timeout_s=0.02,
+        )
+
+    assert raised.value.operation == "PostgreSQL connector state reset"
+    assert store.transactions[0].rolled_back is True
+    assert store.transactions[0].committed is False
+    assert store.rows == original_rows
+    assert engine.connect_count == engine.connection.close_count == 1
+
+
+async def test_async_validation_timeout_restores_borrowed_connection_state() -> None:
+    store = _AsyncStateStore(block_on_sql="has_function_privilege")
+    connection = _TrackingReadConnection(store)
+
+    with pytest.raises(AsyncExecutionTimeoutError) as raised:
+        await validate_logical_replication_async(
+            connection,
+            _config(),
+            timeout_s=0.02,
+        )
+
+    assert raised.value.operation == "PostgreSQL logical replication validation"
+    assert connection.rollback_count == 1
+    assert connection.in_transaction() is False
+
+
+@pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan"), True])
+async def test_async_postgres_helpers_reject_nonfinite_deadlines_before_io(
+    timeout_s: float,
+) -> None:
+    engine = _SQLAlchemyAsyncEngine(_AsyncStateStore())
+
+    with pytest.raises(ValueError, match="positive finite"):
+        await postgres_cdc_state_is_reset_async(engine, [_config()], timeout_s=timeout_s)
+    with pytest.raises(ValueError, match="positive finite"):
+        await validate_logical_replication_async(engine, _config(), timeout_s=timeout_s)
+    with pytest.raises(ValueError, match="positive finite"):
+        await reset_postgres_cdc_state_async(
+            engine,
+            [_config()],
+            destructive_acknowledged=True,
+            timeout_s=timeout_s,
+        )
+    assert engine.connect_count == 0
 
 
 async def test_async_reset_repeated_cancel_waits_for_borrowed_commit() -> None:

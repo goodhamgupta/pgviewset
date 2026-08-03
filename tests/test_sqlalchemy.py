@@ -8,6 +8,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from pgviewkit._async import AsyncExecutionTimeoutError
 from pgviewkit.models import ConnectorConfig
 from pgviewkit.sqlalchemy import (
     SchemaMappingError,
@@ -464,9 +465,11 @@ async def test_async_reflection_uses_sqlalchemy_run_sync_for_connection_and_engi
     )
     metadata.create_all(engine)
     with engine.connect() as connection:
+        reflected_metadata = sa.MetaData()
         direct = await reflect_table_async(
             _AsyncConnectionBridge(connection),
             "orders",
+            metadata=reflected_metadata,
             require_primary_key=True,
         )
         through_engine = await reflect_table_async(
@@ -481,6 +484,7 @@ async def test_async_reflection_uses_sqlalchemy_run_sync_for_connection_and_engi
         )
 
     assert direct.primary_key == ("id",)
+    assert tuple(reflected_metadata.tables) == ("orders",)
     assert through_engine.primary_key == ("id",)
     assert tuple(item.source_name for item in all_tables) == ("orders",)
     engine.dispose()
@@ -671,6 +675,68 @@ async def test_borrowed_async_reflection_repeated_cancel_finishes_rollback() -> 
         assert bridge.active is False
         assert bridge.rollback_count == 1
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_async_reflection_timeout_finishes_borrowed_rollback_before_error() -> None:
+    class BlockingReflectionConnection(_TransactionTrackingAsyncConnection):
+        def __init__(self, connection: sa.Connection):
+            super().__init__(connection)
+            self.reflection_started = asyncio.Event()
+
+        async def run_sync(self, function: Callable[[sa.Connection], object]) -> object:
+            self.active = True
+            self.reflection_started.set()
+            await asyncio.Event().wait()
+            return function(self.connection)  # pragma: no cover - cancelled blackhole
+
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    metadata = sa.MetaData()
+    sa.Table("orders", metadata, sa.Column("id", sa.Integer(), primary_key=True))
+    metadata.create_all(engine)
+    with engine.connect() as connection:
+        bridge = BlockingReflectionConnection(connection)
+        bridge.rollback_release = asyncio.Event()
+        reflection = asyncio.create_task(
+            reflect_table_async(
+                bridge,
+                "orders",
+                require_primary_key=True,
+                timeout_s=0.02,
+            )
+        )
+        await asyncio.wait_for(bridge.reflection_started.wait(), timeout=1)
+        await asyncio.wait_for(bridge.rollback_started.wait(), timeout=1)
+        assert reflection.done() is False
+        assert bridge.active is True
+
+        bridge.rollback_release.set()
+        with pytest.raises(AsyncExecutionTimeoutError) as raised:
+            await reflection
+        assert raised.value.operation == "SQLAlchemy table reflection"
+        assert bridge.active is False
+        assert bridge.rollback_count == 1
+    engine.dispose()
+
+
+@pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan"), True])
+@pytest.mark.asyncio
+async def test_async_reflection_rejects_nonfinite_deadlines_before_io(
+    timeout_s: float,
+) -> None:
+    class NeverCalled:
+        calls = 0
+
+        async def run_sync(self, _function: object) -> object:
+            self.calls += 1
+            raise AssertionError("reflection was dispatched")
+
+    connection = NeverCalled()
+    with pytest.raises(ValueError, match="positive finite"):
+        await reflect_table_async(connection, "orders", timeout_s=timeout_s)
+    with pytest.raises(ValueError, match="positive finite"):
+        await reflect_metadata_async(connection, timeout_s=timeout_s)
+    assert connection.calls == 0
 
 
 @pytest.mark.asyncio
