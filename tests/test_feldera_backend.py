@@ -109,6 +109,11 @@ class _CompilationProfile:
     OPTIMIZED_SYMBOLS = "optimized-symbols"
 
 
+@dataclass(frozen=True)
+class _RetryConfig:
+    max_retries: int = 3
+
+
 class _Stream:
     def __init__(
         self,
@@ -244,6 +249,13 @@ class _Client:
     stream_iteration_error: Exception | None = None
     stream_close_error: Exception | None = None
     program_info_data: dict[str, Any] = field(default_factory=lambda: {"schema": {"outputs": []}})
+    config: object = field(
+        default_factory=lambda: SimpleNamespace(
+            timeout=30.0,
+            connection_timeout=10.0,
+            retry_config=_RetryConfig(max_retries=0),
+        )
+    )
 
     def get_config(self) -> object:
         self.get_config_calls += 1
@@ -402,6 +414,7 @@ class _Builder:
 def _bindings(*, client_type: type[Any] = _Client) -> adapter._SDKBindings:
     return adapter._SDKBindings(
         client_type=client_type,
+        retry_config_type=_RetryConfig,
         builder_type=_Builder,
         pipeline_type=_Pipeline,
         runtime_config_type=_RuntimeConfig,
@@ -1943,6 +1956,12 @@ def test_subscription_validates_bounds_and_sdk_capabilities() -> None:
         backend.subscribe("orders", "totals", timeout_s=0)
 
     class _LimitedClient:
+        config = SimpleNamespace(
+            timeout=30.0,
+            connection_timeout=10.0,
+            retry_config=_RetryConfig(max_retries=0),
+        )
+
         def listen_to_pipeline(
             self,
             pipeline_name: str,
@@ -1999,6 +2018,7 @@ def test_client_constructor_uses_tested_0324_requests_verify_spelling(
             timeout: float | None = None,
             connection_timeout: float | None = None,
             requests_verify: bool | str | None = None,
+            retry_config: _RetryConfig | None = None,
         ) -> None:
             super().__init__()
             type(self).last_kwargs = {
@@ -2007,6 +2027,7 @@ def test_client_constructor_uses_tested_0324_requests_verify_spelling(
                 "timeout": timeout,
                 "connection_timeout": connection_timeout,
                 "requests_verify": requests_verify,
+                "retry_config": retry_config,
             }
 
     monkeypatch.setattr(
@@ -2020,6 +2041,7 @@ def test_client_constructor_uses_tested_0324_requests_verify_spelling(
         api_key="token",
         timeout=10,
         connection_timeout=2,
+        http_max_retries=2,
         verify="/certs/ca.pem",
     )
 
@@ -2030,6 +2052,7 @@ def test_client_constructor_uses_tested_0324_requests_verify_spelling(
         "timeout": 10,
         "connection_timeout": 2,
         "requests_verify": "/certs/ca.pem",
+        "retry_config": _RetryConfig(max_retries=2),
     }
 
 
@@ -2065,6 +2088,7 @@ def test_client_constructor_has_finite_network_defaults(
             api_key: str | None = None,
             timeout: float | None = None,
             connection_timeout: float | None = None,
+            retry_config: _RetryConfig | None = None,
         ) -> None:
             super().__init__()
             type(self).last_kwargs = {
@@ -2072,6 +2096,7 @@ def test_client_constructor_has_finite_network_defaults(
                 "api_key": api_key,
                 "timeout": timeout,
                 "connection_timeout": connection_timeout,
+                "retry_config": retry_config,
             }
 
     monkeypatch.setattr(
@@ -2087,7 +2112,69 @@ def test_client_constructor_has_finite_network_defaults(
         "api_key": None,
         "timeout": 30.0,
         "connection_timeout": 10.0,
+        "retry_config": _RetryConfig(max_retries=0),
     }
+
+
+@pytest.mark.parametrize("value", [-1, 4])
+def test_client_constructor_rejects_out_of_range_http_retries(value: int) -> None:
+    with pytest.raises(ValueError, match="between 0 and 3"):
+        _backend(http_max_retries=value)
+
+
+@pytest.mark.parametrize("value", [True, 1.0, "1", None])
+def test_client_constructor_rejects_non_integer_http_retries(value: object) -> None:
+    with pytest.raises(TypeError, match="must be an integer"):
+        _backend(http_max_retries=value)  # type: ignore[arg-type]
+
+
+def test_client_constructor_rejects_sdk_without_retry_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _NoRetryClient(_Client):
+        def __init__(
+            self,
+            *,
+            url: str,
+            api_key: str | None = None,
+            timeout: float | None = None,
+            connection_timeout: float | None = None,
+        ) -> None:
+            del url, api_key, timeout, connection_timeout
+            super().__init__()
+
+    monkeypatch.setattr(
+        adapter,
+        "_load_sdk_bindings",
+        lambda: _bindings(client_type=_NoRetryClient),
+    )
+
+    with pytest.raises(UnsupportedSDKVersionError, match="does not accept 'retry_config'"):
+        _backend()
+
+
+def test_injected_client_retry_policy_must_be_visible_and_match() -> None:
+    missing = _Client()
+    missing.config = SimpleNamespace(timeout=1.0, connection_timeout=1.0)
+    with pytest.raises(UnsupportedSDKVersionError, match="bounded retry_config"):
+        _backend(client=missing)
+
+    mismatched = _Client()
+    mismatched.config = SimpleNamespace(
+        timeout=1.0,
+        connection_timeout=1.0,
+        retry_config=_RetryConfig(max_retries=1),
+    )
+    with pytest.raises(ValueError, match="must match http_max_retries"):
+        _backend(client=mismatched)
+
+    accepted = _Client()
+    accepted.config = SimpleNamespace(
+        timeout=1.0,
+        connection_timeout=1.0,
+        retry_config=_RetryConfig(max_retries=1),
+    )
+    assert _backend(client=accepted, http_max_retries=1).sdk_version == "0.324.0"
 
 
 def test_installed_0324_sdk_exposes_the_adapter_contract(
@@ -2100,6 +2187,9 @@ def test_installed_0324_sdk_exposes_the_adapter_contract(
 
     assert bindings.version == "0.324.0"
     assert callable(bindings.client_type)
+    assert callable(bindings.retry_config_type)
+    assert bindings.retry_config_type(max_retries=0).max_retries == 0
+    assert adapter._accepts_keyword(bindings.client_type, "retry_config")
     assert callable(bindings.builder_type)
     assert callable(bindings.pipeline_type.get)
     assert callable(bindings.pipeline_type.program_info)

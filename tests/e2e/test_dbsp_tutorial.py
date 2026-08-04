@@ -282,8 +282,9 @@ def backend(
     del diagnostic_overlay_qualification
     return TutorialE2EBackend(
         os.environ[FELDERA_URL_ENV],
-        timeout=300,
-        connection_timeout=10,
+        timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
+        connection_timeout=5,
+        http_max_retries=0,
         compilation_timeout=900,
         image_digest=runtime_expectation.image_digest,
         build_id=runtime_expectation.build_id,
@@ -301,6 +302,7 @@ def recursive_observation_backend(
         os.environ[FELDERA_URL_ENV],
         timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
         connection_timeout=5,
+        http_max_retries=0,
         compilation_timeout=30,
         image_digest=runtime_expectation.image_digest,
         build_id=runtime_expectation.build_id,
@@ -1665,8 +1667,9 @@ async def test_stock_runtime_tutorial08_direct_input_remains_live_across_prefixe
     feldera_url = os.environ.get(FELDERA_URL_ENV, "http://127.0.0.1:58080")
     backend = FelderaBackend(
         feldera_url,
-        timeout=300,
-        connection_timeout=10,
+        timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
+        connection_timeout=5,
+        http_max_retries=0,
         compilation_timeout=900,
         image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
         build_id=_STOCK_FELDERA_BUILD_ID,
@@ -1676,6 +1679,7 @@ async def test_stock_runtime_tutorial08_direct_input_remains_live_across_prefixe
         feldera_url,
         timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
         connection_timeout=5,
+        http_max_retries=0,
         compilation_timeout=30,
         image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
         build_id=_STOCK_FELDERA_BUILD_ID,
@@ -1787,8 +1791,9 @@ async def test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_row
     feldera_url = os.environ.get(FELDERA_URL_ENV, "http://127.0.0.1:58080")
     backend = FelderaBackend(
         feldera_url,
-        timeout=300,
-        connection_timeout=10,
+        timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
+        connection_timeout=5,
+        http_max_retries=0,
         compilation_timeout=900,
         image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
         build_id=_STOCK_FELDERA_BUILD_ID,
@@ -1798,6 +1803,7 @@ async def test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_row
         feldera_url,
         timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
         connection_timeout=5,
+        http_max_retries=0,
         compilation_timeout=30,
         image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
         build_id=_STOCK_FELDERA_BUILD_ID,

@@ -77,6 +77,8 @@ _DEPLOYMENT_IDENTITY_TAG_PART_LENGTH = 32
 _NATIVE_CDC_PROBE_SCOPE = "feldera_validate_program_postgres_cdc_endpoint_generation"
 _DEFAULT_HTTP_READ_TIMEOUT_S = 30.0
 _DEFAULT_HTTP_CONNECTION_TIMEOUT_S = 10.0
+_DEFAULT_HTTP_MAX_RETRIES = 0
+_MAX_HTTP_RETRIES = 3
 _DEFAULT_COMPILATION_TIMEOUT_S = 600.0
 _SUBSCRIPTION_FRAME_KEYS = frozenset({"sequence_number", "snapshot", "json_data"})
 _MAX_U64 = (1 << 64) - 1
@@ -449,6 +451,7 @@ def _normalized_runtime_config_0_324(config: Mapping[str, Any]) -> dict[str, Any
 @dataclass(frozen=True, slots=True)
 class _SDKBindings:
     client_type: Any
+    retry_config_type: Any
     builder_type: Any
     pipeline_type: Any
     runtime_config_type: Any
@@ -496,6 +499,7 @@ def _load_sdk_bindings() -> _SDKBindings:
 
     bindings = _SDKBindings(
         client_type=_require_attribute(root, "FelderaClient", location="feldera"),
+        retry_config_type=_require_attribute(root, "RetryConfig", location="feldera"),
         builder_type=_require_attribute(root, "PipelineBuilder", location="feldera"),
         pipeline_type=_require_attribute(
             pipeline_module,
@@ -934,6 +938,7 @@ class FelderaBackend(Backend):
         api_key: str | None = None,
         timeout: float = _DEFAULT_HTTP_READ_TIMEOUT_S,
         connection_timeout: float = _DEFAULT_HTTP_CONNECTION_TIMEOUT_S,
+        http_max_retries: int = _DEFAULT_HTTP_MAX_RETRIES,
         compilation_timeout: float = _DEFAULT_COMPILATION_TIMEOUT_S,
         verify: bool | str | None = None,
         image_digest: str | None = None,
@@ -947,6 +952,7 @@ class FelderaBackend(Backend):
             connection_timeout,
             label="connection_timeout",
         )
+        http_max_retries = self._bounded_http_max_retries(http_max_retries)
         self._compilation_timeout = self._positive_finite_timeout(
             compilation_timeout,
             label="compilation_timeout",
@@ -963,11 +969,16 @@ class FelderaBackend(Backend):
                 api_key=api_key,
                 timeout=timeout,
                 connection_timeout=connection_timeout,
+                http_max_retries=http_max_retries,
                 verify=verify,
             )
         )
         injected_config = getattr(self._client, "config", None) if client is not None else None
-        if injected_config is not None:
+        if client is not None:
+            if injected_config is None:
+                raise UnsupportedSDKVersionError(
+                    "Injected Feldera client must expose finite transport and retry configuration."
+                )
             self._positive_finite_timeout(
                 getattr(injected_config, "timeout", None),
                 label="injected client read timeout",
@@ -976,6 +987,18 @@ class FelderaBackend(Backend):
                 getattr(injected_config, "connection_timeout", None),
                 label="injected client connection timeout",
             )
+            injected_retry_config = getattr(injected_config, "retry_config", None)
+            injected_max_retries = getattr(injected_retry_config, "max_retries", None)
+            try:
+                normalized_injected_retries = self._bounded_http_max_retries(injected_max_retries)
+            except (TypeError, ValueError):
+                raise UnsupportedSDKVersionError(
+                    "Injected Feldera client must expose a bounded retry_config.max_retries."
+                ) from None
+            if normalized_injected_retries != http_max_retries:
+                raise ValueError(
+                    "injected client retry_config.max_retries must match http_max_retries"
+                )
         listener = getattr(self._client, "listen_to_pipeline", None)
         if not callable(listener):
             raise UnsupportedSDKVersionError(
@@ -997,6 +1020,14 @@ class FelderaBackend(Backend):
         if not math.isfinite(normalized) or normalized <= 0:
             raise ValueError(f"{label} must be a positive finite number")
         return normalized
+
+    @staticmethod
+    def _bounded_http_max_retries(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError("http_max_retries must be an integer")
+        if not 0 <= value <= _MAX_HTTP_RETRIES:
+            raise ValueError(f"http_max_retries must be between 0 and {_MAX_HTTP_RETRIES}")
+        return value
 
     @property
     def sdk_version(self) -> str:
@@ -1110,6 +1141,7 @@ class FelderaBackend(Backend):
         api_key: str | None,
         timeout: float | None,
         connection_timeout: float | None,
+        http_max_retries: int,
         verify: bool | str | None,
     ) -> Any:
         constructor = self._sdk.client_type
@@ -1128,6 +1160,21 @@ class FelderaBackend(Backend):
                     f"FelderaClient does not accept {name!r}."
                 )
             kwargs[name] = value
+
+        if not _accepts_keyword(constructor, "retry_config"):
+            raise UnsupportedSDKVersionError(
+                f"Unsupported Feldera SDK {self._sdk.version}: "
+                "FelderaClient does not accept 'retry_config'."
+            )
+        try:
+            kwargs["retry_config"] = self._sdk.retry_config_type(max_retries=http_max_retries)
+        except (TypeError, ValueError) as exc:
+            public_error = UnsupportedSDKVersionError(
+                f"Unsupported Feldera SDK {self._sdk.version}: "
+                "cannot construct a bounded RetryConfig."
+            )
+            del exc
+            _raise_detached(public_error)
 
         if verify is not None:
             if _accepts_keyword(constructor, "requests_verify"):
