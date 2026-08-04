@@ -1,10 +1,11 @@
 """Pytest-private policy fixtures for live Feldera diagnostics.
 
 The shipped qualification registry deliberately admits no native PostgreSQL CDC
-runtime.  The classifier-only overlay is nevertheless useful for diagnostic
-workloads, so these tests temporarily replace the two private immutable policy
-sets for that one exact runtime identity.  No capability report is forged, and
-the patch is undone when the E2E module finishes.
+runtime.  The source-controlled, provenance-checked atomic-completion overlay
+remains known-broken and production-ineligible while it is exercised by
+diagnostic workloads, so these tests temporarily replace the two private
+immutable policy sets for that one exact runtime identity.  No capability
+report is forged, and the patch is undone when the E2E module finishes.
 """
 
 from __future__ import annotations

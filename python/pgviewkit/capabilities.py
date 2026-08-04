@@ -95,13 +95,15 @@ _QUALIFIED_NATIVE_POSTGRES_CDC_IDENTITIES: frozenset[tuple[str, str, str, str, s
 # These immutable artifacts are diagnostic or proven-negative targets.  Both
 # stock digests are retained because existing deployments may bind either the
 # registry index or the linux/arm64 platform manifest.  The third digest is the
-# GHCR classifier-only diagnostic overlay; it does not contain the upstream
-# durability and shutdown fixes required for qualification.
+# historical GHCR classifier-only overlay.  The fourth is the atomic-completion
+# v2 diagnostic overlay used by the Tutorial 08 liveness suite.  Neither overlay
+# has the general durability and output-lag proof required for qualification.
 _KNOWN_BROKEN_NATIVE_POSTGRES_CDC_DIGESTS = frozenset(
     {
         "sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48",
         "sha256:6832945b559795936d3051dd610618f2d0b716117ad3bb95cecf2028479e7ae5",
         "sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2",
+        "sha256:ab44b200f4f6075602636851a0fb2fb0925f05a8dc6a3ecd6514daa69b9a0042",
     }
 )
 

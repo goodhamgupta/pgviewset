@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,46 @@ BUILD_ID = "pgviewkit-test-postgres-cdc-atomic-completion-v2"
 REPOSITORY = "ghcr.io/goodhamgupta/pgviewkit-feldera-test"
 DIGEST = f"sha256:{'1' * 64}"
 IMAGE = f"{REPOSITORY}@{DIGEST}"
+HISTORICAL_V1_BUILD_ID = "pgviewkit-test-postgres-cdc-classifier-v1"
+HISTORICAL_V1_DIGEST = "sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"
+ROOT = Path(__file__).resolve().parents[1]
+COMMITTED_LOCK = ROOT / "tests" / "infra" / "feldera-known-broken-images.json"
+REAL_CAPABILITIES = ROOT / "python" / "pgviewkit" / "capabilities.py"
+
+
+def _committed_v2_record() -> dict[str, object]:
+    if not COMMITTED_LOCK.is_file():
+        pytest.fail(
+            "the v2 diagnostic image lock must be committed before digest admission tests run: "
+            f"{COMMITTED_LOCK}"
+        )
+
+    document = json.loads(COMMITTED_LOCK.read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    assert set(document) == {"schema_version", "artifact_kind", "images"}
+    assert document["schema_version"] == 1
+    assert document["artifact_kind"] == "pgviewkit-known-broken-feldera-images"
+
+    images = document["images"]
+    assert isinstance(images, list)
+    assert len(images) == 1, "the workflow lock must admit exactly one diagnostic image"
+    record = images[0]
+    assert isinstance(record, dict)
+    assert set(record) == {
+        "build_id",
+        "repository",
+        "digest",
+        "platform",
+        "production_eligible",
+    }
+    assert record["build_id"] == BUILD_ID
+    assert record["repository"] == REPOSITORY
+    assert record["platform"] == "linux/arm64"
+    assert record["production_eligible"] is False
+    assert isinstance(record["digest"], str)
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", record["digest"])
+    assert record["digest"] != HISTORICAL_V1_DIGEST
+    return record
 
 
 def _write_lock(path: Path, *, digest: str = DIGEST, build_id: str = BUILD_ID) -> Path:
@@ -53,6 +94,35 @@ def test_exact_source_controlled_reference_is_accepted(tmp_path: Path) -> None:
 
     assert record["digest"] == DIGEST
     assert record["production_eligible"] is False
+
+
+def test_committed_lock_contains_exactly_one_v2_record() -> None:
+    _committed_v2_record()
+
+
+def test_committed_v2_reference_is_accepted_by_real_capability_registry() -> None:
+    expected = _committed_v2_record()
+
+    admitted = validate_reference(
+        COMMITTED_LOCK,
+        REAL_CAPABILITIES,
+        f"{REPOSITORY}@{expected['digest']}",
+        BUILD_ID,
+    )
+
+    assert admitted == expected
+
+
+def test_historical_v1_reference_is_not_admitted_by_v2_workflow_lock() -> None:
+    _committed_v2_record()
+
+    with pytest.raises(ReferenceValidationError, match="not an exact"):
+        validate_reference(
+            COMMITTED_LOCK,
+            REAL_CAPABILITIES,
+            f"{REPOSITORY}@{HISTORICAL_V1_DIGEST}",
+            HISTORICAL_V1_BUILD_ID,
+        )
 
 
 @pytest.mark.parametrize(

@@ -670,11 +670,29 @@ def test_sdk_calls_are_serialized_around_shared_http_header_state() -> None:
     assert client.max_active == 1
 
 
-def test_capabilities_classifier_overlay_probe_success_remains_known_broken() -> None:
+@pytest.mark.parametrize(
+    ("build_id", "digest"),
+    [
+        (
+            "pgviewkit-test-postgres-cdc-classifier-v1",
+            "sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2",
+        ),
+        (
+            "pgviewkit-test-postgres-cdc-atomic-completion-v2",
+            "sha256:ab44b200f4f6075602636851a0fb2fb0925f05a8dc6a3ecd6514daa69b9a0042",
+        ),
+    ],
+)
+def test_capabilities_diagnostic_overlay_probe_success_remains_known_broken(
+    build_id: str,
+    digest: str,
+) -> None:
     client = _Client(validation_response={"Success": {"program": "accepted"}})
-    backend = _backend(
+    backend = adapter.FelderaBackend(
         client=client,
-        image_digest=("sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"),
+        build_id=build_id,
+        platform=_TEST_PLATFORM,
+        image_digest=digest,
     )
 
     report = backend.capabilities()
@@ -682,6 +700,8 @@ def test_capabilities_classifier_overlay_probe_success_remains_known_broken() ->
     assert report.native_postgres_cdc is NativePostgresCdcCapability.VERIFIED
     assert report.qualification_reason is RuntimeQualificationReason.KNOWN_BROKEN
     assert report.deployment_eligible is False
+    assert report.identity.build_id == build_id
+    assert report.identity.image_digest == digest
     assert client.validation_calls == [NATIVE_POSTGRES_CDC_PROBE_SQL]
     assert client.pipelines == {}
 

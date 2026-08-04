@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "artifact_kind": "pgviewkit-known-broken-feldera-images",
+  "images": [
+    {
+      "build_id": "pgviewkit-test-postgres-cdc-atomic-completion-v2",
+      "repository": "ghcr.io/goodhamgupta/pgviewkit-feldera-test",
+      "digest": "sha256:ab44b200f4f6075602636851a0fb2fb0925f05a8dc6a3ecd6514daa69b9a0042",
+      "platform": "linux/arm64",
+      "production_eligible": false
+    }
+  ]
+}

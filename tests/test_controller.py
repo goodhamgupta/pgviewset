@@ -3566,9 +3566,9 @@ def test_known_broken_runtime_rejects_before_pipeline_ledger_or_source_mutation(
     known_broken_identity = RuntimeIdentity(
         version="0.324.0",
         revision="79b56b76bc4f23b7d518ce5d48c6f5b21b269214",
-        build_id="pgviewkit-test-postgres-cdc-classifier-v1",
+        build_id="pgviewkit-test-postgres-cdc-atomic-completion-v2",
         platform="linux/arm64",
-        image_digest=("sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"),
+        image_digest=("sha256:ab44b200f4f6075602636851a0fb2fb0925f05a8dc6a3ecd6514daa69b9a0042"),
     )
     lock = _Lock()
     ledger = _Ledger(lock)

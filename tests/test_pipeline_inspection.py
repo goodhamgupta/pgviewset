@@ -1664,12 +1664,14 @@ def test_inspection_fail_closed_blocker_matrix(
     elif case == "unsupported":
         backend.capability_report = _capability(NativePostgresCdcCapability.UNSUPPORTED)
     elif case == "known_broken":
-        identity = _IDENTITY.model_copy(
-            update={
-                "image_digest": (
-                    "sha256:e36f644b1dac1445b32112ab3a2fced362213da6ec2f8646b4184d27694855b2"
-                )
-            }
+        identity = RuntimeIdentity(
+            version="0.324.0",
+            revision="79b56b76bc4f23b7d518ce5d48c6f5b21b269214",
+            build_id="pgviewkit-test-postgres-cdc-atomic-completion-v2",
+            platform="linux/arm64",
+            image_digest=(
+                "sha256:ab44b200f4f6075602636851a0fb2fb0925f05a8dc6a3ecd6514daa69b9a0042"
+            ),
         )
         manifest = _manifest(identity=identity)
         backend.capability_report = _capability(identity=identity)
