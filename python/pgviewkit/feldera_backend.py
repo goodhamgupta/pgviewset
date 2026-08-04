@@ -1027,7 +1027,7 @@ class FelderaBackend(Backend):
             raise TypeError("http_max_retries must be an integer")
         if not 0 <= value <= _MAX_HTTP_RETRIES:
             raise ValueError(f"http_max_retries must be between 0 and {_MAX_HTTP_RETRIES}")
-        return value
+        return int(value)
 
     @property
     def sdk_version(self) -> str:
