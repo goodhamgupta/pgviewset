@@ -1,6 +1,12 @@
 name: Build test-only Feldera overlay
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/build-test-overlay.yml
+      - tests/infra/feldera-0.324.0-cdc-atomic-completion-v2/**
   workflow_dispatch:
 
 permissions:
@@ -17,8 +23,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
-      LOCAL_IMAGE: localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
-      GHCR_IMAGE: ghcr.io/goodhamgupta/pgviewkit-feldera-test:0.324.0-cdc-classifier-test-v1-arm64
+      LOCAL_IMAGE: localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2
+      GHCR_IMAGE: ghcr.io/goodhamgupta/pgviewkit-feldera-test:0.324.0-cdc-atomic-completion-test-v2-arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -35,7 +41,7 @@ jobs:
           --platform linux/arm64
           --build-arg PGVIEWKIT_ENABLE_TEST_OVERLAY=1
           --tag "${LOCAL_IMAGE}"
-          tests/infra/feldera-0.324.0-cdc-classifier
+          tests/infra/feldera-0.324.0-cdc-atomic-completion-v2
       - name: Verify overlay labels before publication
         shell: bash
         run: |

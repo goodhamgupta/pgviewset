@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -15,12 +16,28 @@ from scripts import verified_overlay_shards
 MODULE_PATH = (
     Path(__file__).parent / "infra" / "feldera-0.324.0-cdc-classifier" / "attest-overlay.py"
 )
+V2_MODULE_PATH = (
+    Path(__file__).parent
+    / "infra"
+    / "feldera-0.324.0-cdc-atomic-completion-v2"
+    / "attest-overlay.py"
+)
 REPOSITORY_ROOT = Path(__file__).parent.parent
 
 
 @pytest.fixture(scope="module")
 def evidence_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location("pgviewkit_overlay_evidence", MODULE_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def v2_evidence_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("pgviewkit_overlay_evidence_v2", V2_MODULE_PATH)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -522,7 +539,7 @@ def test_diagnostic_workflow_keeps_identity_public_and_uploads_complete_evidence
         line.removeprefix("          - ") for line in matrix.group("items").splitlines()
     )
     assert matrix_shards == verified_overlay_shards.SHARDS
-    assert "max-parallel: 6" in workflow
+    assert "max-parallel: 7" in workflow
     assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
     assert "evidence/verified-positive-${{ matrix.shard }}.xml" in workflow
     assert "evidence/pgviewkit-feldera-overlay-${{ matrix.shard }}.cdx.json" in workflow
@@ -530,6 +547,9 @@ def test_diagnostic_workflow_keeps_identity_public_and_uploads_complete_evidence
     assert "resolve-overlay:" in workflow
     assert "needs: resolve-overlay" in workflow
     assert "needs.resolve-overlay.outputs.image" in workflow
+    assert workflow.index("scripts/validate_overlay_reference.py") < workflow.index(
+        "podman pull --platform linux/arm64"
+    )
     assert r"ghcr\.io/goodhamgupta/pgviewkit-feldera-test@sha256:[0-9a-f]{64}" in workflow
     assert "podman logout ghcr.io" in workflow
     assert "scripts/verify_overlay_shards.py verify-set evidence" in workflow
@@ -622,3 +642,113 @@ def test_verified_shards_cover_every_positive_e2e_module() -> None:
         node_id.partition("::")[0] for node_id in verified_overlay_shards.ALL_EXPECTED_NODE_IDS
     }
     assert manifested_modules == e2e_modules
+
+
+def test_atomic_completion_v2_patch_set_is_frozen_and_consistent(
+    v2_evidence_module: ModuleType,
+) -> None:
+    context = V2_MODULE_PATH.parent
+    classifier = context / "postgres-cdc-classifier.patch"
+    completion = context / "postgres-cdc-atomic-completion.patch"
+    lock = json.loads((context / "provenance.lock.json").read_text(encoding="utf-8"))
+
+    assert hashlib.sha256(classifier.read_bytes()).hexdigest() == (
+        v2_evidence_module.CLASSIFIER_PATCH_SHA256
+    )
+    assert hashlib.sha256(completion.read_bytes()).hexdigest() == (
+        v2_evidence_module.COMPLETION_PATCH_SHA256
+    )
+    assert v2_evidence_module.patch_set_evidence() == {
+        "canonicalization": v2_evidence_module.PATCH_SET_CANONICALIZATION,
+        "sha256": f"sha256:{v2_evidence_module.PATCH_SET_SHA256}",
+        "patch_count": 2,
+        "ordered_patches": [
+            {
+                "name": item["name"],
+                "sha256": f"sha256:{item['sha256']}",
+            }
+            for item in v2_evidence_module.ORDERED_PATCHES
+        ],
+    }
+    assert lock["expected_inputs"]["patch_set"]["sha256"] == (v2_evidence_module.PATCH_SET_SHA256)
+    assert lock["expected_inputs"]["patch_set"]["ordered_patches"] == list(
+        v2_evidence_module.ORDERED_PATCHES
+    )
+    assert lock["expected_inputs"]["files"][v2_evidence_module.COMPLETION_SOURCE_PATH] == {
+        "pre_patch_sha256": v2_evidence_module.EXPECTED_COMPLETION_SOURCE_PRE_SHA256,
+        "post_patch_sha256": v2_evidence_module.EXPECTED_COMPLETION_SOURCE_POST_SHA256,
+    }
+    numstat = subprocess.run(
+        ["git", "apply", "--numstat", "--", str(completion)],
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert numstat == f"551\t84\t{v2_evidence_module.COMPLETION_SOURCE_PATH}"
+
+
+def test_atomic_completion_v2_identity_rejects_legacy_patch_label(
+    v2_evidence_module: ModuleType,
+) -> None:
+    assert v2_evidence_module.BUILD_ID == "pgviewkit-test-postgres-cdc-atomic-completion-v2"
+    assert v2_evidence_module.PREDICATE_SCHEMA_VERSION == 3
+    assert v2_evidence_module.PREDICATE_TYPE.endswith("/v3")
+    assert "io.pgviewkit.feldera.patch-sha256" not in v2_evidence_module.REQUIRED_LABELS
+    assert v2_evidence_module.REQUIRED_LABELS["io.pgviewkit.feldera.patch-count"] == "2"
+    assert (
+        v2_evidence_module.REQUIRED_LABELS["io.pgviewkit.feldera.completion-patch-sha256"]
+        == f"sha256:{v2_evidence_module.COMPLETION_PATCH_SHA256}"
+    )
+
+
+def test_atomic_completion_v2_attestation_keeps_narrow_diagnostic_claims(
+    v2_evidence_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    observation = _observation(v2_evidence_module)
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(v2_evidence_module, "select_engine", lambda _engine: "podman")
+    monkeypatch.setattr(v2_evidence_module, "observe", lambda *_args: observation)
+    monkeypatch.setattr(v2_evidence_module, "cyclonedx_sbom", lambda *_args: {"bomFormat": "x"})
+    monkeypatch.setattr(
+        v2_evidence_module,
+        "sbom_evidence",
+        lambda *_args: {"document_sha256": "6" * 64},
+    )
+    monkeypatch.setattr(
+        v2_evidence_module,
+        "test_evidence",
+        lambda _args: {"result": "failed"},
+    )
+    monkeypatch.setattr(
+        v2_evidence_module,
+        "atomic_write_json",
+        lambda _path, value, _force: captured.update(value=value),
+    )
+    args = argparse.Namespace(
+        engine="podman",
+        context_dir=str(tmp_path),
+        image="localhost/pgviewkit-feldera:test",
+        sbom=str(tmp_path / "sbom.json"),
+        test_result="failed",
+        test_report=None,
+        test_command="pytest -m e2e",
+        output=str(tmp_path / "attestation.json"),
+        force=False,
+    )
+
+    v2_evidence_module.generate(args)
+
+    predicate = captured["value"]["predicate"]
+    assert predicate["schema_version"] == 3
+    assert predicate["patch_set"] == v2_evidence_module.patch_set_evidence()
+    assert predicate["applied_changes"] == v2_evidence_module.applied_changes_evidence()
+    completion_change = predicate["applied_changes"][1]
+    assert (
+        "correct acknowledgement-frontier binding under output lag"
+        in completion_change["excluded_claims"]
+    )
+    assert any("known-incomplete" in item for item in predicate["limitations"])
+    assert predicate["production_eligible"] is False

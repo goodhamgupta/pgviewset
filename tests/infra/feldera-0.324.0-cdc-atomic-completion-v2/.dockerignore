@@ -1,0 +1,8 @@
+**
+!.dockerignore
+!Dockerfile
+!fetch-locked-dependencies.sh
+!postgres-cdc-atomic-completion.patch
+!postgres-cdc-classifier.patch
+!provenance.lock.json
+!verify-and-build.sh

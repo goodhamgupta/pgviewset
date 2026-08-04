@@ -4,14 +4,13 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT_DIR
 readonly COMPOSE_FILE="${ROOT_DIR}/compose.verified-e2e.yaml"
-readonly IMAGE_REF="localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1"
-readonly BUILD_ID="pgviewkit-test-postgres-cdc-classifier-v1"
+readonly IMAGE_REF="localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2"
+readonly BUILD_ID="pgviewkit-test-postgres-cdc-atomic-completion-v2"
 readonly PLATFORM="linux/arm64"
 readonly UPSTREAM_VERSION="0.324.0"
 readonly UPSTREAM_REVISION="79b56b76bc4f23b7d518ce5d48c6f5b21b269214"
 readonly CLASSIFIER_HUNK_PROVENANCE_COMMIT="19b8d33d8b9fc15049a4b78405e2877dc06cd235"
 readonly EXPECTED_BASE_DIGEST="sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48"
-readonly EXPECTED_PATCH_SHA256="sha256:966b8f594a9235c5d0a476b0d9d7de72f59e8958572c317c2a219a531cacd9bd"
 readonly EXPECTED_BUILD_NETWORK_MODEL="locked-cargo-fetch-plus-pinned-postgresql-build-download"
 readonly EXPECTED_EMBEDDED_POSTGRESQL_VERSION="15.13.0"
 readonly EXPECTED_EMBEDDED_POSTGRESQL_ARCHIVE_SHA256="sha256:d3336f290eeaae41bf3d323940d0922aea7c77ef8a8f7d872367f712dbd68fad"
@@ -19,7 +18,7 @@ readonly DESTRUCTIVE_ACK="DELETE_EXPLICIT_TEST_PIPELINE_AND_STORAGE"
 readonly DATABASE_SENTINEL="pgviewkit-local-disposable-database-20260725"
 readonly DESTRUCTIVE_DATABASE_ACK="RESET_EXPLICIT_SENTINEL_DATABASE"
 readonly BUILD_OBSERVATIONS_PATH="/home/ubuntu/feldera/pgviewkit-test-overlay/build-observations.json"
-readonly ATTEST_TOOL="${ROOT_DIR}/tests/infra/feldera-0.324.0-cdc-classifier/attest-overlay.py"
+readonly ATTEST_TOOL="${ROOT_DIR}/tests/infra/feldera-0.324.0-cdc-atomic-completion-v2/attest-overlay.py"
 readonly SHARD_MANIFEST="${ROOT_DIR}/scripts/verified_overlay_shards.py"
 readonly SHARD_EVIDENCE_VERIFIER="${ROOT_DIR}/scripts/verify_overlay_shards.py"
 readonly TEST_SHARD="${PGVIEWKIT_E2E_TEST_SHARD:-all}"
@@ -130,10 +129,6 @@ assert_equal \
   "classifier-hunk provenance commit label" \
   "${CLASSIFIER_HUNK_PROVENANCE_COMMIT}" \
   "$(image_field '{{ index .Labels "io.pgviewkit.feldera.classifier-hunk-provenance-commit" }}')"
-assert_equal \
-  "patch hash label" \
-  "${EXPECTED_PATCH_SHA256}" \
-  "$(image_field '{{ index .Labels "io.pgviewkit.feldera.patch-sha256" }}')"
 assert_equal \
   "build network model label" \
   "${EXPECTED_BUILD_NETWORK_MODEL}" \

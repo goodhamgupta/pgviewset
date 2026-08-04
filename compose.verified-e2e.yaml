@@ -28,10 +28,10 @@ services:
   feldera:
     # This local image is deliberately test-only. Its final digest is an
     # observed build output and must be captured after the build.
-    image: localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
+    image: localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2
     platform: linux/arm64
     build:
-      context: ./tests/infra/feldera-0.324.0-cdc-classifier
+      context: ./tests/infra/feldera-0.324.0-cdc-atomic-completion-v2
       dockerfile: Dockerfile
       args:
         PGVIEWKIT_ENABLE_TEST_OVERLAY: ${PGVIEWKIT_ENABLE_TEST_OVERLAY:?set PGVIEWKIT_ENABLE_TEST_OVERLAY=1 to build the test-only overlay}
@@ -46,7 +46,7 @@ services:
       timeout: 3s
       retries: 60
     labels:
-      io.pgviewkit.build-id: pgviewkit-test-postgres-cdc-classifier-v1
+      io.pgviewkit.build-id: pgviewkit-test-postgres-cdc-atomic-completion-v2
       io.pgviewkit.production-eligible: "false"
     ports:
       - "127.0.0.1:58080:8080"

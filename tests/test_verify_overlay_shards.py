@@ -83,7 +83,8 @@ def _write_evidence_set(root: Path) -> None:
         "subject_manifest_digest": manifest_digest,
         "component_count": 1,
         "inventory_scope": (
-            "oci-manifest,os-release,dpkg-status,runtime-binary,cargo-lock,embedded-postgresql"
+            "oci-manifest,os-release,dpkg-status,runtime-binary,cargo-lock,"
+            "embedded-postgresql,overlay-patches"
         ),
     }
     observation = {
@@ -116,7 +117,7 @@ def _write_evidence_set(root: Path) -> None:
             ],
             "predicateType": tool.PREDICATE_TYPE,
             "predicate": {
-                "schema_version": 2,
+                "schema_version": verify_overlay_shards.EXPECTED_PREDICATE_SCHEMA_VERSION,
                 "build_id": tool.BUILD_ID,
                 "production_eligible": False,
                 "observation": observation,

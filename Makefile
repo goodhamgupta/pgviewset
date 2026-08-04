@@ -51,8 +51,8 @@ test-e2e-overlay-build:
 	podman build \
 		--platform linux/arm64 \
 		--build-arg PGVIEWKIT_ENABLE_TEST_OVERLAY=1 \
-		--tag localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1 \
-		tests/infra/feldera-0.324.0-cdc-classifier
+		--tag localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2 \
+		tests/infra/feldera-0.324.0-cdc-atomic-completion-v2
 
 test-e2e-overlay:
 	PGVIEWKIT_ENABLE_TEST_OVERLAY=1 ./scripts/run_verified_overlay_e2e.sh

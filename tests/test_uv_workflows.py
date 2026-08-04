@@ -310,7 +310,7 @@ def test_verified_positive_pulls_prebuilt_test_only_overlay() -> None:
     assert "podman login ghcr.io" in workflow
     assert "podman pull --platform linux/arm64" in workflow
     assert "podman build" not in workflow
-    assert "max-parallel: 6" in workflow
+    assert "max-parallel: 7" in workflow
     assert "PGVIEWKIT_E2E_TEST_SHARD: ${{ matrix.shard }}" in workflow
     assert "resolve-overlay:" in workflow
     assert "needs: resolve-overlay" in workflow
@@ -318,14 +318,70 @@ def test_verified_positive_pulls_prebuilt_test_only_overlay() -> None:
     assert "scripts/verify_overlay_shards.py" in workflow
     assert workflow.count(r"ghcr\.io/goodhamgupta/pgviewkit-feldera-test@sha256:[0-9a-f]{64}") == 1
     assert "podman logout ghcr.io" in workflow
+    assert "localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2" in workflow
+    assert "pgviewkit-test-postgres-cdc-atomic-completion-v2" in workflow
     assert "packages: write" in builder
-    assert "ghcr.io/goodhamgupta/pgviewkit-feldera-test" in builder
+    assert "push:" in builder
+    assert "- main" in builder
+    assert "tests/infra/feldera-0.324.0-cdc-atomic-completion-v2/**" in builder
+    assert (
+        "ghcr.io/goodhamgupta/pgviewkit-feldera-test:"
+        "0.324.0-cdc-atomic-completion-test-v2-arm64" in builder
+    )
+    assert "localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2" in builder
+    assert "tests/infra/feldera-0.324.0-cdc-atomic-completion-v2" in builder
     assert "if: github.ref == 'refs/heads/main'" in builder
     assert "podman build" in builder
     assert "podman push --digestfile" in builder
+    assert "gh variable set" not in builder
+    assert "gh workflow run" not in builder
+    assert "python/pgviewkit/capabilities.py" in workflow
+    assert "tests/infra/feldera-known-broken-images.json" in workflow
+    assert "scripts/validate_overlay_reference.py" in workflow
+    assert "uv run --no-project python" in workflow
+    assert "CAPABILITY_REGISTRY: python/pgviewkit/capabilities.py" in workflow
+    assert '--capabilities "${CAPABILITY_REGISTRY}"' in workflow
+    assert "workflow_call:" not in workflow
+    assert "github.repository == 'goodhamgupta/pgviewset'" in workflow
+    assert "github.ref == 'refs/heads/main'" in workflow
+    assert workflow.index("scripts/validate_overlay_reference.py") < workflow.index(
+        "podman pull --platform linux/arm64"
+    )
     assert builder.index("Build locked test-only image") < builder.index("Authenticate to GHCR")
     assert builder.index("Verify overlay labels before publication") < builder.index(
         "Authenticate to GHCR"
     )
     assert builder.index("podman push --digestfile") < builder.index("podman logout ghcr.io")
     assert "io.pgviewkit.production-eligible" in builder
+
+
+def test_atomic_completion_v2_overlay_consumer_surfaces_are_consistent() -> None:
+    local_image = "localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2"
+    build_id = "pgviewkit-test-postgres-cdc-atomic-completion-v2"
+    context = "tests/infra/feldera-0.324.0-cdc-atomic-completion-v2"
+    old_local_image = "localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1"
+    old_context = "tests/infra/feldera-0.324.0-cdc-classifier"
+
+    required_tokens = {
+        ROOT / ".github" / "workflows" / "build-test-overlay.yml": (local_image, context),
+        ROOT / ".github" / "workflows" / "verified-positive.yml": (
+            local_image,
+            build_id,
+        ),
+        ROOT / "compose.verified-e2e.yaml": (local_image, build_id, context),
+        ROOT / "Makefile": (local_image, context),
+        ROOT / "scripts" / "run_verified_overlay_e2e.sh": (
+            local_image,
+            build_id,
+            context,
+        ),
+        ROOT / "scripts" / "run_dbsp_tutorial_e2e.sh": (local_image, build_id),
+    }
+    for path, tokens in required_tokens.items():
+        text = path.read_text(encoding="utf-8")
+        assert all(token in text for token in tokens), path
+        assert old_local_image not in text, path
+        assert old_context not in text, path
+
+    verified_runner = (ROOT / "scripts" / "run_verified_overlay_e2e.sh").read_text(encoding="utf-8")
+    assert "io.pgviewkit.feldera.patch-sha256" not in verified_runner

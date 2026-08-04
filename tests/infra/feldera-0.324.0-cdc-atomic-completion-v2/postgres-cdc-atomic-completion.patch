@@ -1,0 +1,884 @@
+diff --git a/crates/adapters/src/integrated/postgres/cdc_input.rs b/crates/adapters/src/integrated/postgres/cdc_input.rs
+--- a/crates/adapters/src/integrated/postgres/cdc_input.rs
++++ b/crates/adapters/src/integrated/postgres/cdc_input.rs
+@@ -24,7 +24,7 @@
+     ArrayCell, Cell, Event, OldTableRow, ReplicatedTableSchema, TableRow, UpdatedTableRow,
+ };
+ use feldera_adapterlib::catalog::{DeCollectionStream, InputCollectionHandle};
+-use feldera_adapterlib::format::ParseError;
++use feldera_adapterlib::format::{InputBuffer, ParseError};
+ use feldera_adapterlib::transport::{Resume, Watermark};
+ use feldera_types::config::FtModel;
+ use feldera_types::coordination::Completion;
+@@ -32,7 +32,8 @@
+ use feldera_types::transport::postgres::{PostgresCdcReaderConfig, PostgresTlsConfig};
+ use serde_json::{Value, json};
+ use std::collections::BTreeSet;
+-use std::sync::{Arc, Mutex};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, Weak};
+ use std::thread;
+ use tokio::select;
+ use tokio::sync::mpsc;
+@@ -43,9 +44,109 @@
+ 
+ use super::tls::make_etl_tls_config;
+ 
+-/// Deferred async result senders waiting for step completion.
+-type DeferredSenders = Vec<WriteEventsResult<()>>;
++/// One completion sender shared with the shutdown registry without cloning the
++/// sender itself.  Exactly one caller can take and resolve the sender.
++struct CompletionToken<T = WriteEventsResult<()>> {
++    sender: Arc<Mutex<Option<T>>>,
++}
+ 
++impl<T> CompletionToken<T> {
++    fn take(self) -> Option<T> {
++        self.sender.lock().unwrap().take()
++    }
++}
++
++impl CompletionToken {
++    fn complete(self) {
++        if let Some(sender) = self.take() {
++            sender.send(Ok(()));
++        }
++    }
++}
++
++struct CompletionRegistryState<T> {
++    accepting: bool,
++    pending: Vec<Weak<Mutex<Option<T>>>>,
++}
++
++/// Tracks every unresolved completion sender so shutdown can cancel senders
++/// that are still queued as well as senders already owned by the watcher.
++struct CompletionRegistry<T = WriteEventsResult<()>> {
++    state: Mutex<CompletionRegistryState<T>>,
++}
++
++impl<T> CompletionRegistry<T> {
++    fn new() -> Self {
++        Self {
++            state: Mutex::new(CompletionRegistryState {
++                accepting: true,
++                pending: Vec::new(),
++            }),
++        }
++    }
++
++    fn register(&self, sender: T) -> Result<CompletionToken<T>, T> {
++        let mut state = self.state.lock().unwrap();
++        if !state.accepting {
++            return Err(sender);
++        }
++        state.pending.retain(|pending| pending.strong_count() > 0);
++        let sender = Arc::new(Mutex::new(Some(sender)));
++        state.pending.push(Arc::downgrade(&sender));
++        Ok(CompletionToken { sender })
++    }
++
++    /// Close the registration gate and cancel all producer-, queue-, and
++    /// watcher-owned completions.  The returned count is diagnostic only.
++    fn close_and_cancel(&self) -> usize {
++        let pending = {
++            let mut state = self.state.lock().unwrap();
++            state.accepting = false;
++            std::mem::take(&mut state.pending)
++        };
++        pending
++            .into_iter()
++            .filter_map(|pending| pending.upgrade())
++            .filter(|pending| pending.lock().unwrap().take().is_some())
++            .count()
++    }
++}
++
++/// Deferred completion tokens waiting for step completion.
++type DeferredCompletions = Vec<CompletionToken>;
++
++/// Queue each CDC batch's completion sender with its terminal input buffer.
++///
++/// `InputQueue::push_entry` wakes the circuit after inserting the entry while
++/// holding the queue lock.  Keeping the sender in the same entry makes it
++/// impossible for the Queue handler to flush the batch before it can observe
++/// the corresponding completion.
++type CdcInputQueue<T = WriteEventsResult<()>> = InputQueue<Option<CompletionToken<T>>>;
++type PostgresCdcInputQueue = CdcInputQueue<WriteEventsResult<()>>;
++
++type CdcInputBatch = (Option<Box<dyn InputBuffer>>, Vec<ParseError>);
++
++/// Publish one fully staged ETL write.  The completion token is auxiliary data
++/// on the final FIFO entry, so the buffered wake-up cannot overtake it.
++fn enqueue_cdc_write<T>(
++    queue: &CdcInputQueue<T>,
++    queued_completions: &AtomicUsize,
++    timestamp: chrono::DateTime<Utc>,
++    mut batches: Vec<CdcInputBatch>,
++    completion: CompletionToken<T>,
++) {
++    let terminal = batches.pop().unwrap_or((None, Vec::new()));
++    for batch in batches {
++        queue.push_with_aux(batch, timestamp, None);
++    }
++    queued_completions.fetch_add(1, Ordering::Release);
++    queue.push_with_aux(terminal, timestamp, Some(completion));
++    // `buffered` wakes normal data-bearing entries and InputQueue requests a
++    // step for aux-only entries.  This extra nudge also prevents a terminal
++    // tail below `min_batch_size_records` from waiting for unrelated input.
++    queue.consumer.request_step();
++}
++
+ /// Integrated input connector that reads from Postgres via logical replication (CDC).
+ pub struct PostgresCdcInputEndpoint {
+     inner: Arc<PostgresCdcInputInner>,
+@@ -168,10 +269,15 @@
+                 // Flush queue to circuit, collecting timestamps for watermarks.
+                 let (buffer_size, _hasher, flushed) = self.inner.queue.flush_with_aux();
+ 
+-                let watermarks: Vec<Watermark> = flushed
+-                    .iter()
+-                    .map(|(ts, _)| Watermark::new(*ts, None))
+-                    .collect();
++                let mut watermarks = Vec::with_capacity(flushed.len());
++                let mut completions = Vec::new();
++                for (timestamp, completion) in flushed {
++                    watermarks.push(Watermark::new(timestamp, None));
++                    completions.extend(completion);
++                }
++                self.inner
++                    .queued_completions
++                    .fetch_sub(completions.len(), Ordering::Release);
+ 
+                 // Build resume metadata so Feldera can checkpoint our position.
+                 // The actual resume state is managed by etl's PostgresStore;
+@@ -184,40 +290,57 @@
+                     seek: resume_metadata,
+                 };
+ 
+-                // Report data to controller with resume metadata (must be
+-                // called exactly once per Queue command).
+-                self.inner
+-                    .consumer
+-                    .extended(buffer_size, Some(resume), watermarks);
+-
+-                // Take any deferred senders that write_events stored.
+-                let senders: DeferredSenders =
+-                    std::mem::take(&mut *self.inner.pending_senders.lock().unwrap());
+-
+-                if !senders.is_empty() {
++                // Transfer ownership to the completion watcher before
++                // `extended` releases this Queue response to the controller.
++                // The watcher re-reads the current frontier when it receives
++                // the message, so either registration/step ordering is safe.
++                let mut immediate = Vec::new();
++                let mut completion_send_error = None;
++                if !completions.is_empty() {
+                     if let Some(tx) = self.inner.completion_task_tx.as_ref() {
+-                        // Snapshot total_completed_steps AFTER flush.  The
+-                        // data will land in the next step (>completed), so
+-                        // this value is the correct lower bound for both
+-                        // fast mode (fire when completed_steps > this) and
+-                        // strict mode (fire when checkpointed_steps > this,
+-                        // per the `total_checkpointed_steps >= n` semantics).
+                         let step_at_flush = self
+                             .inner
+                             .step_completion_rx
+                             .as_ref()
+                             .map(|rx| rx.borrow().total_completed_steps)
+                             .unwrap_or(0);
+-                        let _ = tx.send((step_at_flush, senders));
++                        completion_send_error = tx.send((step_at_flush, completions)).err();
+                     } else {
+-                        // No completion tracking — fire immediately.
+-                        for sender in senders {
+-                            sender.send(Ok(()));
+-                        }
++                        immediate = completions;
+                     }
++                }
++
++                // Report data to controller exactly once per Queue command,
++                // including when the completion task has failed.  Otherwise
++                // the controller itself can be left waiting forever.
++                self.inner
++                    .consumer
++                    .extended(buffer_size, Some(resume), watermarks);
++
++                if let Some(send_error) = completion_send_error {
++                    self.inner.consumer.error(
++                        true,
++                        anyhow!("Postgres CDC completion watcher is unavailable"),
++                        None,
++                    );
++                    // Dropping the recovered message cancels each unresolved
++                    // AsyncResult and wakes the ETL waiter with an error.
++                    drop(send_error);
+                 }
++                for completion in immediate {
++                    completion.complete();
++                }
++
++                if self.inner.queued_completions.load(Ordering::Acquire) > 0 {
++                    self.inner.consumer.request_step();
++                }
+             }
+-            NonFtInputReaderCommand::Transition(state) => drop(self.sender.send_replace(state)),
++            NonFtInputReaderCommand::Transition(state) => {
++                if state == PipelineState::Terminated {
++                    self.inner.begin_shutdown();
++                }
++                let _ = self.sender.send_replace(state);
++            }
+         }
+     }
+ 
+@@ -236,12 +359,14 @@
+     endpoint_name: String,
+     config: PostgresCdcReaderConfig,
+     consumer: Box<dyn InputConsumer>,
+-    queue: Arc<InputQueue>,
++    queue: Arc<PostgresCdcInputQueue>,
+     /// Deterministic pipeline ID used for replication slot naming and resume.
+     pipeline_id: u64,
+-    /// Deferred async result senders from `write_events`, waiting to be paired
+-    /// with a step number during the next `Queue` command.
+-    pending_senders: Arc<Mutex<DeferredSenders>>,
++    /// Number of terminal completion entries that remain in `queue`.
++    queued_completions: Arc<AtomicUsize>,
++    /// Shutdown-visible registry for producer-, queue-, and watcher-owned
++    /// completion senders.
++    completion_registry: Arc<CompletionRegistry>,
+     /// Watch receiver for step completion — used to snapshot `step_at_flush`
+     /// in the Queue handler.  Always tracks `total_completed_steps`.
+     step_completion_rx: Option<tokio::sync::watch::Receiver<Completion>>,
+@@ -251,12 +376,15 @@
+     watcher_rx: Mutex<Option<WatcherReceiver>>,
+     /// Sender for passing (step_at_flush, senders) to the background task.
+     /// Created once at construction time if completion tracking is available.
+-    completion_task_tx: Option<mpsc::UnboundedSender<(u64, DeferredSenders)>>,
++    completion_task_tx: Option<mpsc::UnboundedSender<(u64, DeferredCompletions)>>,
+     /// Receiver half, taken once by worker_task_inner to spawn the background task.
+-    completion_task_rx: Mutex<Option<mpsc::UnboundedReceiver<(u64, DeferredSenders)>>>,
++    completion_task_rx: Mutex<Option<mpsc::UnboundedReceiver<(u64, DeferredCompletions)>>>,
+     /// etl shutdown handle for the currently running pipeline.
+     /// Used to stop etl workers when Feldera terminates the connector.
+     etl_shutdown_tx: Mutex<Option<ShutdownTx>>,
++    /// Connector-local shutdown signal observed by destination calls that may
++    /// be parked before they register a completion token.
++    shutdown_tx: Sender<bool>,
+ }
+ 
+ impl PostgresCdcInputInner {
+@@ -267,6 +395,8 @@
+     ) -> Self {
+         let queue = Arc::new(InputQueue::new(consumer.clone()));
+         let step_completion_rx = consumer.completion_watcher();
++        let queued_completions = Arc::new(AtomicUsize::new(0));
++        let completion_registry = Arc::new(CompletionRegistry::new());
+ 
+         let pipeline_id = pipeline_id(&config.uri, &config.publication, &config.source_table);
+ 
+@@ -283,6 +413,7 @@
+         } else {
+             (None, None)
+         };
++        let (shutdown_tx, _shutdown_rx) = channel(false);
+ 
+         Self {
+             endpoint_name: endpoint_name.to_string(),
+@@ -290,12 +421,14 @@
+             consumer,
+             queue,
+             pipeline_id,
+-            pending_senders: Arc::new(Mutex::new(Vec::new())),
++            queued_completions,
++            completion_registry,
+             step_completion_rx,
+             watcher_rx: Mutex::new(watcher_rx),
+             completion_task_tx,
+             completion_task_rx: Mutex::new(completion_task_rx),
+             etl_shutdown_tx: Mutex::new(None),
++            shutdown_tx,
+         }
+     }
+ 
+@@ -372,20 +505,16 @@
+             }
+         };
+ 
+-        let pending_senders = if self.step_completion_rx.is_some() {
+-            Some(Arc::clone(&self.pending_senders))
+-        } else {
+-            None
+-        };
+-
+         let destination = FelderaDestination {
+             input_stream: Arc::new(Mutex::new(input_stream)),
+             queue: Arc::clone(&self.queue),
++            queued_completions: Arc::clone(&self.queued_completions),
++            completion_registry: Arc::clone(&self.completion_registry),
+             source_table: self.config.source_table.clone(),
+             endpoint_name: self.endpoint_name.clone(),
+             feldera_required_columns,
+-            pending_senders,
+             pipeline_state_rx: receiver.clone(),
++            shutdown_rx: self.shutdown_tx.subscribe(),
+         };
+ 
+         let table_error_monitor = TableErrorMonitor {
+@@ -410,7 +539,7 @@
+                     true,
+                     anyhow!("failed to start etl pipeline: {e}"),
+                 )));
+-                self.shutdown_etl_pipeline();
++                self.begin_shutdown();
+                 return;
+             }
+         }
+@@ -445,12 +574,12 @@
+                     "postgres_cdc {}: received termination command; shutting down etl pipeline",
+                     &self.endpoint_name
+                 );
+-                self.shutdown_etl_pipeline();
++                self.begin_shutdown();
+                 abort_completion_watcher(&mut completion_handle).await;
+                 (pipeline_wait.as_mut().await, false)
+             }
+             _ = table_error_monitor.run() => {
+-                self.shutdown_etl_pipeline();
++                self.begin_shutdown();
+                 abort_completion_watcher(&mut completion_handle).await;
+                 (pipeline_wait.as_mut().await, false)
+             }
+@@ -471,6 +600,7 @@
+             }
+         }
+ 
++        self.begin_shutdown();
+         abort_completion_watcher(&mut completion_handle).await;
+ 
+         self.consumer.eoi();
+@@ -483,13 +613,28 @@
+     fn shutdown_etl_pipeline(&self) {
+         if let Some(shutdown_tx) = self.etl_shutdown_tx.lock().unwrap().take() {
+             let _ = shutdown_tx.shutdown();
++        }
++    }
++
++    /// Stop ETL before cancelling acknowledgments.  This ordering prevents a
++    /// dropped result from being persisted as a destination failure during a
++    /// normal connector shutdown.
++    fn begin_shutdown(&self) {
++        self.shutdown_etl_pipeline();
++        self.shutdown_tx.send_replace(true);
++        let cancelled = self.completion_registry.close_and_cancel();
++        if cancelled > 0 {
++            debug!(
++                "postgres_cdc {}: cancelled {cancelled} pending completion(s) during shutdown",
++                &self.endpoint_name
++            );
+         }
+     }
+ }
+ 
+ impl Drop for PostgresCdcInputInner {
+     fn drop(&mut self) {
+-        self.shutdown_etl_pipeline();
++        self.begin_shutdown();
+     }
+ }
+ 
+@@ -569,19 +714,21 @@
+ #[derive(Clone)]
+ struct FelderaDestination {
+     input_stream: Arc<Mutex<Box<dyn DeCollectionStream>>>,
+-    queue: Arc<InputQueue>,
++    queue: Arc<PostgresCdcInputQueue>,
++    queued_completions: Arc<AtomicUsize>,
++    completion_registry: Arc<CompletionRegistry>,
+     source_table: String,
+     endpoint_name: String,
+     /// Canonical names of the non-nullable Feldera columns. Each must be present
+     /// (by name) in the target Postgres table schema etl passes with each target
+     /// batch/event. Nullable and extra columns need not match.
+     feldera_required_columns: Vec<String>,
+-    /// Deferred async result senders. If `Some`, write_events stores senders here
+-    /// instead of firing them immediately. The Queue handler picks them up.
+-    pending_senders: Option<Arc<Mutex<DeferredSenders>>>,
+     /// Pipeline state receiver used to stop accepting new etl batches while the
+     /// Feldera pipeline is paused.
+     pipeline_state_rx: Receiver<PipelineState>,
++    /// Independent shutdown signal, including failure paths that do not
++    /// transition `pipeline_state_rx` to `Terminated`.
++    shutdown_rx: Receiver<bool>,
+ }
+ 
+ impl Destination for FelderaDestination {
+@@ -647,14 +794,16 @@
+             bytes += json_str.len();
+ 
+             if bytes >= 2 * 1024 * 1024 {
+-                self.queue.push((stream.take_all(), errors), timestamp);
++                self.queue
++                    .push_with_aux((stream.take_all(), errors), timestamp, None);
+                 bytes = 0;
+                 errors = Vec::new();
+             }
+         }
+ 
+         if bytes > 0 || !errors.is_empty() {
+-            self.queue.push((stream.take_all(), errors), timestamp);
++            self.queue
++                .push_with_aux((stream.take_all(), errors), timestamp, None);
+         }
+ 
+         async_result.send(Ok(()));
+@@ -671,6 +820,7 @@
+         let mut stream = self.input_stream.lock().unwrap();
+         let mut bytes = 0;
+         let mut errors = Vec::new();
++        let mut batches: Vec<CdcInputBatch> = Vec::new();
+         let timestamp = Utc::now();
+ 
+         for event in &events {
+@@ -779,22 +929,36 @@
+             }
+ 
+             if bytes >= 2 * 1024 * 1024 {
+-                self.queue.push((stream.take_all(), errors), timestamp);
++                batches.push((stream.take_all(), std::mem::take(&mut errors)));
+                 bytes = 0;
+-                errors = Vec::new();
+             }
+         }
+ 
+         if bytes > 0 || !errors.is_empty() {
+-            self.queue.push((stream.take_all(), errors), timestamp);
++            batches.push((stream.take_all(), errors));
+         }
++        drop(stream);
+ 
+-        // Defer or fire the async result.
+-        if let Some(ref pending) = self.pending_senders {
+-            pending.lock().unwrap().push(async_result);
+-        } else {
+-            async_result.send(Ok(()));
+-        }
++        // All fallible schema/conversion work finished before the first shared
++        // queue publication.  Registering with the shutdown gate ensures a
++        // late write cannot strand its result after termination begins.
++        let completion = match self.completion_registry.register(async_result) {
++            Ok(completion) => completion,
++            Err(async_result) => {
++                drop(async_result);
++                return Err(etl_error!(
++                    ErrorKind::DestinationError,
++                    "Postgres CDC input connector terminated before publishing batch"
++                ));
++            }
++        };
++        enqueue_cdc_write(
++            &self.queue,
++            &self.queued_completions,
++            timestamp,
++            batches,
++            completion,
++        );
+ 
+         Ok(())
+     }
+@@ -804,18 +968,9 @@
+     /// Wait until the Feldera pipeline is running before accepting a new etl
+     /// batch.
+     async fn wait_unpaused(&self) -> EtlResult<()> {
+-        let mut rx = self.pipeline_state_rx.clone();
+-        match rx.wait_for(|state| state != &PipelineState::Paused).await {
+-            Ok(state) if *state == PipelineState::Running => Ok(()),
+-            Ok(_) => Err(etl_error!(
+-                ErrorKind::DestinationError,
+-                "Postgres CDC input connector terminated before accepting batch"
+-            )),
+-            Err(_) => Err(etl_error!(
+-                ErrorKind::DestinationError,
+-                "Postgres CDC input connector state channel closed before accepting batch"
+-            )),
+-        }
++        let mut pipeline_state_rx = self.pipeline_state_rx.clone();
++        let mut shutdown_rx = self.shutdown_rx.clone();
++        wait_until_running_or_shutdown(&mut pipeline_state_rx, &mut shutdown_rx).await
+     }
+ 
+     fn is_target_table(&self, schema_name: &str, table_name: &str) -> bool {
+@@ -876,6 +1031,39 @@
+     }
+ }
+ 
++/// Wait until the circuit accepts input, but never leave a destination call
++/// parked when connector-local shutdown has started. The biased shutdown
++/// branch wins if running and shutdown become visible together.
++async fn wait_until_running_or_shutdown(
++    pipeline_state_rx: &mut Receiver<PipelineState>,
++    shutdown_rx: &mut Receiver<bool>,
++) -> EtlResult<()> {
++    select! {
++        biased;
++        result = shutdown_rx.wait_for(|shutdown| *shutdown) => match result {
++            Ok(_) => Err(etl_error!(
++                ErrorKind::DestinationError,
++                "Postgres CDC input connector terminated before accepting batch"
++            )),
++            Err(_) => Err(etl_error!(
++                ErrorKind::DestinationError,
++                "Postgres CDC input connector shutdown channel closed before accepting batch"
++            )),
++        },
++        result = pipeline_state_rx.wait_for(|state| state != &PipelineState::Paused) => match result {
++            Ok(state) if *state == PipelineState::Running => Ok(()),
++            Ok(_) => Err(etl_error!(
++                ErrorKind::DestinationError,
++                "Postgres CDC input connector terminated before accepting batch"
++            )),
++            Err(_) => Err(etl_error!(
++                ErrorKind::DestinationError,
++                "Postgres CDC input connector state channel closed before accepting batch"
++            )),
++        },
++    }
++}
++
+ /// Replicated column names of `schema`, in the order etl emits cell values for
+ /// a row.
+ fn replicated_column_names(schema: &ReplicatedTableSchema) -> Vec<String> {
+@@ -1111,10 +1299,10 @@
+ /// strictly exceeds `step_at_flush`.
+ async fn completion_watcher_task(
+     mut watcher: WatcherReceiver,
+-    mut pending_rx: mpsc::UnboundedReceiver<(u64, DeferredSenders)>,
++    mut pending_rx: mpsc::UnboundedReceiver<(u64, DeferredCompletions)>,
+     endpoint_name: String,
+ ) {
+-    let mut waiting: Vec<(u64, DeferredSenders)> = Vec::new();
++    let mut waiting: Vec<(u64, DeferredCompletions)> = Vec::new();
+ 
+     loop {
+         tokio::select! {
+@@ -1131,8 +1319,8 @@
+                         let f = watcher.frontier();
+                         if f > step_at_flush {
+                             // Already past the threshold — fire immediately.
+-                            for sender in senders {
+-                                sender.send(Ok(()));
++                            for completion in senders {
++                                completion.complete();
+                             }
+                         } else {
+                             waiting.push((step_at_flush, senders));
+@@ -1153,11 +1341,11 @@
+ }
+ 
+ /// Fires deferred senders whose data has been fully processed.
+-fn fire_completed(waiting: &mut Vec<(u64, DeferredSenders)>, completed_steps: u64) {
+-    waiting.retain_mut(|(step_at_flush, senders)| {
++fn fire_completed(waiting: &mut Vec<(u64, DeferredCompletions)>, completed_steps: u64) {
++    waiting.retain_mut(|(step_at_flush, completions)| {
+         if completed_steps > *step_at_flush {
+-            for sender in senders.drain(..) {
+-                sender.send(Ok(()));
++            for completion in completions.drain(..) {
++                completion.complete();
+             }
+             false
+         } else {
+@@ -1243,11 +1431,290 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use anyhow::Error as AnyError;
+     use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+     use etl::types::PgNumeric;
++    use feldera_adapterlib::format::BufferSize;
++    use feldera_types::adapter_stats::ConnectorHealth;
+     use serde_json::json;
++    use std::hash::Hasher;
+     use std::str::FromStr;
++
++    #[derive(Clone)]
++    struct QueueTestConsumer {
++        max_batch_size: usize,
++        requested_steps: Arc<AtomicUsize>,
++        buffered_wakeup: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
++    }
++
++    impl QueueTestConsumer {
++        fn new(max_batch_size: usize) -> Self {
++            Self {
++                max_batch_size,
++                requested_steps: Arc::new(AtomicUsize::new(0)),
++                buffered_wakeup: Arc::new(Mutex::new(None)),
++            }
++        }
++
++        fn wake_on_buffered(&self, sender: std::sync::mpsc::Sender<()>) {
++            *self.buffered_wakeup.lock().unwrap() = Some(sender);
++        }
++    }
++
++    impl InputConsumer for QueueTestConsumer {
++        fn max_batch_size(&self) -> usize {
++            self.max_batch_size
++        }
++
++        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
++            None
++        }
++
++        fn parse_errors(&self, _errors: Vec<ParseError>) {}
++
++        fn buffered(&self, _amt: BufferSize) {
++            if let Some(sender) = self.buffered_wakeup.lock().unwrap().take() {
++                let _ = sender.send(());
++            }
++        }
++
++        fn replayed(&self, _amt: BufferSize, _hash: u64) {}
++
++        fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermarks: Vec<Watermark>) {
++        }
++
++        fn eoi(&self) {}
++
++        fn request_step(&self) {
++            self.requested_steps.fetch_add(1, Ordering::Relaxed);
++        }
++
++        fn start_transaction(&self, _label: Option<&str>) {}
++
++        fn commit_transaction(&self) {}
++
++        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
++            None
++        }
++
++        fn error(&self, _fatal: bool, error: AnyError, _tag: Option<&'static str>) {
++            panic!("unexpected queue-test error: {error}");
++        }
++
++        fn update_connector_health(&self, _health: ConnectorHealth) {}
++    }
++
++    struct QueueTestBuffer {
++        records: usize,
++        flushed: Arc<AtomicUsize>,
++    }
++
++    impl QueueTestBuffer {
++        fn boxed(records: usize, flushed: &Arc<AtomicUsize>) -> Option<Box<dyn InputBuffer>> {
++            Some(Box::new(Self {
++                records,
++                flushed: Arc::clone(flushed),
++            }))
++        }
++    }
++
++    impl InputBuffer for QueueTestBuffer {
++        fn flush(&mut self) {
++            self.flushed.fetch_add(self.records, Ordering::Relaxed);
++            self.records = 0;
++        }
++
++        fn len(&self) -> BufferSize {
++            BufferSize {
++                records: self.records,
++                bytes: self.records,
++            }
++        }
++
++        fn hash(&self, hasher: &mut dyn Hasher) {
++            hasher.write_usize(self.records);
++        }
++
++        fn take_some(&mut self, n: usize) -> Option<Box<dyn InputBuffer>> {
++            let records = self.records.min(n);
++            if records == 0 {
++                return None;
++            }
++            self.records -= records;
++            Self::boxed(records, &self.flushed)
++        }
++    }
++
++    fn test_batch(records: usize, flushed: &Arc<AtomicUsize>) -> CdcInputBatch {
++        (QueueTestBuffer::boxed(records, flushed), Vec::new())
++    }
++
++    #[test]
++    fn terminal_completion_is_visible_at_buffered_wakeup() {
++        let consumer = QueueTestConsumer::new(usize::MAX);
++        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
++        consumer.wake_on_buffered(wake_tx);
++        let queue = Arc::new(CdcInputQueue::<usize>::new(Box::new(consumer)));
++        let queue_for_flush = Arc::clone(&queue);
++        let flush_thread = std::thread::spawn(move || {
++            wake_rx.recv().unwrap();
++            queue_for_flush.flush_with_aux()
++        });
++        let registry = CompletionRegistry::new();
++        let queued = AtomicUsize::new(0);
++        let flushed = Arc::new(AtomicUsize::new(0));
+ 
++        enqueue_cdc_write(
++            &queue,
++            &queued,
++            Utc::now(),
++            vec![test_batch(1, &flushed)],
++            registry.register(41).unwrap(),
++        );
++
++        let (size, _, entries) = flush_thread.join().unwrap();
++        assert_eq!(size.records, 1);
++        assert_eq!(flushed.load(Ordering::Relaxed), 1);
++        assert_eq!(entries.len(), 1);
++        assert_eq!(
++            entries.into_iter().next().unwrap().1.unwrap().take(),
++            Some(41)
++        );
++    }
++
++    #[test]
++    fn multi_chunk_completion_stays_on_terminal_data_entry() {
++        let consumer = QueueTestConsumer::new(3);
++        let queue = CdcInputQueue::<usize>::new(Box::new(consumer));
++        let registry = CompletionRegistry::new();
++        let queued = AtomicUsize::new(0);
++        let flushed = Arc::new(AtomicUsize::new(0));
++        enqueue_cdc_write(
++            &queue,
++            &queued,
++            Utc::now(),
++            vec![test_batch(3, &flushed), test_batch(2, &flushed)],
++            registry.register(42).unwrap(),
++        );
++
++        let (first_size, _, first) = queue.flush_with_aux();
++        assert_eq!(first_size.records, 3);
++        assert!(
++            first
++                .into_iter()
++                .all(|(_, completion)| completion.is_none())
++        );
++
++        let (terminal_size, _, terminal) = queue.flush_with_aux();
++        assert_eq!(terminal_size.records, 2);
++        assert_eq!(terminal.len(), 1);
++        assert_eq!(
++            terminal.into_iter().next().unwrap().1.unwrap().take(),
++            Some(42)
++        );
++        assert_eq!(flushed.load(Ordering::Relaxed), 5);
++    }
++
++    #[test]
++    fn exact_boundary_attaches_completion_without_an_empty_tail() {
++        let consumer = QueueTestConsumer::new(3);
++        let queue = CdcInputQueue::<usize>::new(Box::new(consumer));
++        let registry = CompletionRegistry::new();
++        let queued = AtomicUsize::new(0);
++        let flushed = Arc::new(AtomicUsize::new(0));
++        enqueue_cdc_write(
++            &queue,
++            &queued,
++            Utc::now(),
++            vec![test_batch(3, &flushed)],
++            registry.register(43).unwrap(),
++        );
++
++        assert_eq!(queue.len(), 1);
++        let (size, _, entries) = queue.flush_with_aux();
++        assert_eq!(size.records, 3);
++        assert_eq!(
++            entries.into_iter().next().unwrap().1.unwrap().take(),
++            Some(43)
++        );
++    }
++
++    #[test]
++    fn zero_row_write_requests_step_and_carries_completion() {
++        let consumer = QueueTestConsumer::new(3);
++        let requested_steps = Arc::clone(&consumer.requested_steps);
++        let queue = CdcInputQueue::<usize>::new(Box::new(consumer));
++        let registry = CompletionRegistry::new();
++        let queued = AtomicUsize::new(0);
++        enqueue_cdc_write(
++            &queue,
++            &queued,
++            Utc::now(),
++            Vec::new(),
++            registry.register(44).unwrap(),
++        );
++
++        assert!(requested_steps.load(Ordering::Relaxed) >= 1);
++        let (size, _, entries) = queue.flush_with_aux();
++        assert_eq!(size.records, 0);
++        assert_eq!(
++            entries.into_iter().next().unwrap().1.unwrap().take(),
++            Some(44)
++        );
++    }
++
++    #[test]
++    fn shutdown_cancels_unflushed_completion_and_rejects_late_writes() {
++        let consumer = QueueTestConsumer::new(3);
++        let queue = CdcInputQueue::<usize>::new(Box::new(consumer));
++        let registry = CompletionRegistry::new();
++        let queued = AtomicUsize::new(0);
++        enqueue_cdc_write(
++            &queue,
++            &queued,
++            Utc::now(),
++            Vec::new(),
++            registry.register(45).unwrap(),
++        );
++
++        assert_eq!(registry.close_and_cancel(), 1);
++        let (_, _, entries) = queue.flush_with_aux();
++        assert_eq!(entries.into_iter().next().unwrap().1.unwrap().take(), None);
++        match registry.register(46) {
++            Ok(_) => panic!("shutdown registry accepted a late completion"),
++            Err(rejected) => assert_eq!(rejected, 46),
++        }
++    }
++
++    #[test]
++    fn shutdown_cancels_completion_already_owned_by_watcher() {
++        let registry = CompletionRegistry::new();
++        let completion = registry.register(47).unwrap();
++
++        assert_eq!(registry.close_and_cancel(), 1);
++        assert_eq!(completion.take(), None);
++        assert_eq!(registry.close_and_cancel(), 0);
++    }
++
++    #[tokio::test]
++    async fn shutdown_unblocks_destination_waiting_while_pipeline_is_paused() {
++        let (_pipeline_state_tx, mut pipeline_state_rx) = channel(PipelineState::Paused);
++        let (shutdown_tx, mut shutdown_rx) = channel(false);
++        let waiter = tokio::spawn(async move {
++            wait_until_running_or_shutdown(&mut pipeline_state_rx, &mut shutdown_rx).await
++        });
++
++        tokio::task::yield_now().await;
++        shutdown_tx.send_replace(true);
++
++        let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
++            .await
++            .expect("paused destination waiter did not stop within the deadline")
++            .expect("paused destination waiter panicked");
++        let error = result.expect_err("shutdown was accepted as a running pipeline");
++        assert_eq!(error.kind(), ErrorKind::DestinationError);
++    }
++
+     // -----------------------------------------------------------------------
+     // cell_to_json unit tests
+     // -----------------------------------------------------------------------
+

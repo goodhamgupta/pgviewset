@@ -19,12 +19,18 @@ else:
     from verified_overlay_shards import SHARDS, expected_junit_cases
 
 ROOT = Path(__file__).resolve().parents[1]
-ATTESTATION_TOOL = ROOT / "tests" / "infra" / "feldera-0.324.0-cdc-classifier" / "attest-overlay.py"
+ATTESTATION_TOOL = (
+    ROOT / "tests" / "infra" / "feldera-0.324.0-cdc-atomic-completion-v2" / "attest-overlay.py"
+)
 OVERLAY_REPOSITORY = "ghcr.io/goodhamgupta/pgviewkit-feldera-test"
 OVERLAY_REFERENCE_RE = re.compile(
     rf"{re.escape(OVERLAY_REPOSITORY)}@sha256:(?P<digest>[0-9a-f]{{64}})"
 )
-LOCAL_IMAGE_REFERENCE = "localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1"
+LOCAL_IMAGE_REFERENCE = "localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2"
+EXPECTED_BUILD_ID = "pgviewkit-test-postgres-cdc-atomic-completion-v2"
+EXPECTED_STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
+EXPECTED_PREDICATE_TYPE = "https://pgviewkit.dev/attestation/feldera-test-overlay/v3"
+EXPECTED_PREDICATE_SCHEMA_VERSION = 3
 EXPECTED_PLATFORM = "linux/arm64"
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
@@ -239,9 +245,11 @@ def _validate_shard(
     )
     statement = _load_json(attestation_path, attestation_tool)
 
-    if statement.get("_type") != "https://in-toto.io/Statement/v1":
+    if statement.get("_type") != EXPECTED_STATEMENT_TYPE:
         raise EvidenceSetError(f"{attestation_path.name}: unsupported statement type")
-    if statement.get("predicateType") != attestation_tool.PREDICATE_TYPE:
+    if attestation_tool.PREDICATE_TYPE != EXPECTED_PREDICATE_TYPE:
+        raise EvidenceSetError("attestation verifier exposes an unsupported predicate type")
+    if statement.get("predicateType") != EXPECTED_PREDICATE_TYPE:
         raise EvidenceSetError(f"{attestation_path.name}: unsupported predicate type")
     expected_subject = [
         {
@@ -255,9 +263,11 @@ def _validate_shard(
     predicate = statement.get("predicate")
     if not isinstance(predicate, dict):
         raise EvidenceSetError(f"{attestation_path.name}: predicate is missing")
-    if predicate.get("schema_version") != 2:
+    if predicate.get("schema_version") != EXPECTED_PREDICATE_SCHEMA_VERSION:
         raise EvidenceSetError(f"{attestation_path.name}: unsupported predicate schema")
-    if predicate.get("build_id") != attestation_tool.BUILD_ID:
+    if attestation_tool.BUILD_ID != EXPECTED_BUILD_ID:
+        raise EvidenceSetError("attestation verifier exposes an unsupported build identity")
+    if predicate.get("build_id") != EXPECTED_BUILD_ID:
         raise EvidenceSetError(f"{attestation_path.name}: build identity does not match")
     if predicate.get("production_eligible") is not False:
         raise EvidenceSetError(f"{attestation_path.name}: image is not test-only")

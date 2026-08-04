@@ -1,0 +1,11 @@
+diff --git a/crates/pipeline-manager/src/db/types/program.rs b/crates/pipeline-manager/src/db/types/program.rs
+--- a/crates/pipeline-manager/src/db/types/program.rs
++++ b/crates/pipeline-manager/src/db/types/program.rs
+@@ -726,6 +726,7 @@ pub fn generate_program_config(
+                 | TransportConfig::S3Input(_)
+                 | TransportConfig::DeltaTableInput(_)
+                 | TransportConfig::PostgresInput(_)
++                | TransportConfig::PostgresCdcInput(_)
+                 | TransportConfig::IcebergInput(_)
+                 | TransportConfig::Datagen(_)
+                 | TransportConfig::Nexmark(_)

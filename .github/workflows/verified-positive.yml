@@ -1,18 +1,18 @@
 name: Diagnostic Feldera CDC overlay (non-release)
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - python/pgviewkit/capabilities.py
+      - tests/infra/feldera-known-broken-images.json
   workflow_dispatch:
     inputs:
       overlay-image:
         description: Test-only GHCR image including @sha256 digest
         required: false
         type: string
-  workflow_call:
-    inputs:
-      overlay-image:
-        required: false
-        type: string
-
 permissions:
   contents: read
   actions: read
@@ -27,19 +27,33 @@ concurrency:
 jobs:
   resolve-overlay:
     name: Resolve immutable test overlay
+    if: github.repository == 'goodhamgupta/pgviewset' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       image: ${{ steps.resolve.outputs.image }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.9.16"
+          python-version: "3.13"
       - name: Validate the one permitted GHCR image identity
         id: resolve
         env:
+          CAPABILITY_REGISTRY: python/pgviewkit/capabilities.py
           OVERLAY_IMAGE: ${{ inputs.overlay-image || vars.PGVIEWKIT_TEST_OVERLAY_IMAGE }}
         shell: bash
         run: |
           set -Eeuo pipefail
           [[ "${OVERLAY_IMAGE}" =~ ^ghcr\.io/goodhamgupta/pgviewkit-feldera-test@sha256:[0-9a-f]{64}$ ]]
+          uv run --no-project python scripts/validate_overlay_reference.py \
+            --lock tests/infra/feldera-known-broken-images.json \
+            --capabilities "${CAPABILITY_REGISTRY}" \
+            --image "${OVERLAY_IMAGE}" \
+            --build-id pgviewkit-test-postgres-cdc-atomic-completion-v2
           printf 'image=%s\n' "${OVERLAY_IMAGE}" >> "${GITHUB_OUTPUT}"
 
   verified_positive_shard:
@@ -51,7 +65,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 7
       matrix:
         shard:
           - chinook
@@ -97,7 +111,7 @@ jobs:
           podman pull --platform linux/arm64 "${OVERLAY_IMAGE}"
           podman logout ghcr.io
           trap - EXIT
-          podman tag "${OVERLAY_IMAGE}" localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1
+          podman tag "${OVERLAY_IMAGE}" localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2
 
       - name: Start Podman API service
         run: bash scripts/ci_podman_service.sh start
@@ -114,7 +128,7 @@ jobs:
           # the runner rejects values that differ from the source lock.
           PGVIEWKIT_E2E_EXPECTED_VERSION: ${{ vars.PGVIEWKIT_E2E_EXPECTED_VERSION || '0.324.0' }}
           PGVIEWKIT_E2E_EXPECTED_REVISION: ${{ vars.PGVIEWKIT_E2E_EXPECTED_REVISION || '79b56b76bc4f23b7d518ce5d48c6f5b21b269214' }}
-          PGVIEWKIT_E2E_EXPECTED_BUILD_ID: ${{ vars.PGVIEWKIT_E2E_EXPECTED_BUILD_ID || 'pgviewkit-test-postgres-cdc-classifier-v1' }}
+          PGVIEWKIT_E2E_EXPECTED_BUILD_ID: ${{ vars.PGVIEWKIT_E2E_EXPECTED_BUILD_ID || 'pgviewkit-test-postgres-cdc-atomic-completion-v2' }}
           PGVIEWKIT_E2E_EXPECTED_PLATFORM: ${{ vars.PGVIEWKIT_E2E_EXPECTED_PLATFORM || 'linux/arm64' }}
         run: ./scripts/run_verified_overlay_e2e.sh
 

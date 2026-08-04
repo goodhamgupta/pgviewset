@@ -4,8 +4,8 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT_DIR
 readonly COMPOSE_FILE="${ROOT_DIR}/compose.verified-e2e.yaml"
-readonly IMAGE_REF="localhost/pgviewkit-feldera:0.324.0-cdc-classifier-test-v1"
-readonly BUILD_ID="pgviewkit-test-postgres-cdc-classifier-v1"
+readonly IMAGE_REF="localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2"
+readonly BUILD_ID="pgviewkit-test-postgres-cdc-atomic-completion-v2"
 readonly PLATFORM="linux/arm64"
 readonly UPSTREAM_VERSION="0.324.0"
 readonly UPSTREAM_REVISION="79b56b76bc4f23b7d518ce5d48c6f5b21b269214"

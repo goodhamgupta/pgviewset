@@ -5,8 +5,26 @@ from pathlib import Path
 
 import pytest
 from scripts import verified_overlay_shards as manifest
+from scripts import verify_overlay_shards as evidence
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_atomic_completion_v2_evidence_contract_is_exact() -> None:
+    assert evidence.ATTESTATION_TOOL == (
+        ROOT / "tests" / "infra" / "feldera-0.324.0-cdc-atomic-completion-v2" / "attest-overlay.py"
+    )
+    assert (
+        evidence.LOCAL_IMAGE_REFERENCE
+        == "localhost/pgviewkit-feldera:0.324.0-cdc-atomic-completion-test-v2"
+    )
+    assert evidence.EXPECTED_BUILD_ID == "pgviewkit-test-postgres-cdc-atomic-completion-v2"
+    assert evidence.EXPECTED_STATEMENT_TYPE == "https://in-toto.io/Statement/v1"
+    assert (
+        evidence.EXPECTED_PREDICATE_TYPE
+        == "https://pgviewkit.dev/attestation/feldera-test-overlay/v3"
+    )
+    assert evidence.EXPECTED_PREDICATE_SCHEMA_VERSION == 3
 
 
 def test_manifest_has_seven_ordered_state_isolated_shards() -> None:
