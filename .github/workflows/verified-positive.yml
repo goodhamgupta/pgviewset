@@ -56,6 +56,7 @@ jobs:
         shard:
           - chinook
           - dbsp-safe
+          - dbsp-t08
           - dbsp-t09
           - dbsp-t10
           - dbsp-t11
@@ -190,18 +191,21 @@ jobs:
           path: |
             evidence/verified-positive-chinook.xml
             evidence/verified-positive-dbsp-safe.xml
+            evidence/verified-positive-dbsp-t08.xml
             evidence/verified-positive-dbsp-t09.xml
             evidence/verified-positive-dbsp-t10.xml
             evidence/verified-positive-dbsp-t11.xml
             evidence/verified-positive-dbsp-t12.xml
             evidence/pgviewkit-feldera-overlay-chinook.cdx.json
             evidence/pgviewkit-feldera-overlay-dbsp-safe.cdx.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t08.cdx.json
             evidence/pgviewkit-feldera-overlay-dbsp-t09.cdx.json
             evidence/pgviewkit-feldera-overlay-dbsp-t10.cdx.json
             evidence/pgviewkit-feldera-overlay-dbsp-t11.cdx.json
             evidence/pgviewkit-feldera-overlay-dbsp-t12.cdx.json
             evidence/pgviewkit-feldera-overlay-chinook.attestation.json
             evidence/pgviewkit-feldera-overlay-dbsp-safe.attestation.json
+            evidence/pgviewkit-feldera-overlay-dbsp-t08.attestation.json
             evidence/pgviewkit-feldera-overlay-dbsp-t09.attestation.json
             evidence/pgviewkit-feldera-overlay-dbsp-t10.attestation.json
             evidence/pgviewkit-feldera-overlay-dbsp-t11.attestation.json

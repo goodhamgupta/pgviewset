@@ -9,10 +9,11 @@ from scripts import verified_overlay_shards as manifest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_manifest_has_six_ordered_state_isolated_shards() -> None:
+def test_manifest_has_seven_ordered_state_isolated_shards() -> None:
     assert manifest.SHARDS == (
         "chinook",
         "dbsp-safe",
+        "dbsp-t08",
         "dbsp-t09",
         "dbsp-t10",
         "dbsp-t11",
@@ -28,7 +29,7 @@ def test_all_is_the_unique_ordered_union_and_unknown_shards_are_rejected() -> No
     )
     assert manifest.targets_for_shard("all") == expected
     assert expected == manifest.ALL_EXPECTED_NODE_IDS
-    assert len(expected) == len(set(expected)) == 7
+    assert len(expected) == len(set(expected)) == 8
 
     with pytest.raises(ValueError, match="unknown verified-positive shard"):
         manifest.targets_for_shard("dbsp-tutorial")
@@ -44,6 +45,8 @@ def test_recursive_parameter_targets_have_stable_explicit_ids() -> None:
     assert manifest.STOCK_PROFILE_NODE_IDS == (
         "tests/e2e/test_chinook_cdc.py::"
         "test_stock_runtime_rejects_native_postgres_cdc_without_pipeline_mutation",
+        "tests/e2e/test_dbsp_tutorial.py::"
+        "test_stock_runtime_tutorial08_direct_input_remains_live_across_prefixes",
         "tests/e2e/test_dbsp_tutorial.py::"
         "test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows",
     )

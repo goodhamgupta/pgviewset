@@ -45,6 +45,9 @@ from examples.dbsp_tutorial import (
     insert_population_rows_async,
     load_fixture_async,
     oracle,
+    t02_execution,
+    t04_aggregation,
+    t08_population_join,
 )
 from pgviewkit import (
     AdHocSql,
@@ -52,7 +55,10 @@ from pgviewkit import (
     AsyncPostgresAdvisoryLock,
     AsyncPostgresDeploymentLedger,
     AsyncPostgresDeploymentLedgerReader,
+    BackendTimeoutError,
+    BackendUnavailableError,
     ChangeOperation,
+    ColumnSpec,
     DeploymentDisposition,
     FelderaBackend,
     MaterializedView,
@@ -102,6 +108,7 @@ _PIPELINE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 _CURSOR_KEY = b"pgviewkit-dbsp-tutorial-e2e-cursor-key-v1"
 _DEPLOYMENT_KEY = b"pgviewkit-dbsp-tutorial-e2e-deploy-key-v1"
 _TUTORIAL_09_PHASE_TIMEOUT_SECONDS = 300.0
+_TUTORIAL_08_PHASE_TIMEOUT_SECONDS = 300.0
 _EXPERIMENTAL_CONVERGENCE_TIMEOUT_SECONDS = 120.0
 _EXPERIMENTAL_POLL_INTERVAL_SECONDS = 0.25
 _EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS = 10.0
@@ -511,6 +518,30 @@ def _safe_pipeline(
     return pipeline
 
 
+def _tutorial08_pipeline(
+    config: LiveConfig,
+    resources: Resources,
+) -> NativePostgresPipeline:
+    """Build the smallest native-CDC circuit that can attribute T08 liveness."""
+
+    builder_options = {
+        "source_schema": resources.schema,
+        "vaccinations_publication": resources.publication("vaccinations"),
+        "populations_publication": resources.publication("populations"),
+    }
+    bindings = build_source_bindings(config.source_uri, **builder_options)
+    return NativePostgresPipeline(
+        name=resources.pipeline,
+        sources=bindings,
+        views=(
+            t02_execution.VIEW,
+            t04_aggregation.VIEW,
+            t08_population_join.VIEW,
+        ),
+        description=("Incremental tutorial 08 liveness isolation over native PostgreSQL CDC"),
+    )
+
+
 async def _create_safe_sources(
     engine: AsyncEngine,
     resources: Resources,
@@ -625,11 +656,20 @@ def _normalize_rows(
     return sorted(normalized, key=lambda row: tuple(row[key] for key in keys))
 
 
-async def _snapshot_all(prepared: Any, view_name: str) -> list[dict[str, Any]]:
+async def _snapshot_all(
+    prepared: Any,
+    view_name: str,
+    *,
+    deadline: float,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     cursor: str | None = None
     while True:
-        page = await prepared.service.snapshot(view_name, limit=1_000, cursor=cursor)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{view_name} snapshot deadline expired before dispatch")
+        with anyio.fail_after(remaining):
+            page = await prepared.service.snapshot(view_name, limit=1_000, cursor=cursor)
         rows.extend(dict(row) for row in page.rows)
         cursor = page.next_cursor
         if cursor is None:
@@ -655,14 +695,17 @@ async def _await_safe_rows(
     while time.monotonic() < deadline:
         attempts += 1
         try:
-            last = _normalize_rows(await _snapshot_all(prepared, view_name), keys=keys)
+            last = _normalize_rows(
+                await _snapshot_all(prepared, view_name, deadline=deadline),
+                keys=keys,
+            )
             last_error = None
             # All callers serialize source writes around this fence. Once an
             # exact keyset snapshot is visible, no concurrent writer can make
             # that observation stale before the next transaction begins.
             if last == expected:
                 return last
-        except Exception as error:
+        except (BackendTimeoutError, BackendUnavailableError, TimeoutError) as error:
             last_error = error
         remaining = deadline - time.monotonic()
         if remaining > 0:
@@ -807,6 +850,105 @@ async def test_dbsp_tutorials_01_through_08_match_independent_oracles(
                     keys=key_by_view[view_name],
                 )
                 == expected
+            )
+    finally:
+        await _cleanup_safe(prepared, engine, resources, sources, execution_pool)
+        await engine.dispose()
+
+
+@pytest.mark.e2e
+async def test_dbsp_tutorial_08_remains_live_across_committed_prefixes(
+    live_config: LiveConfig,
+    backend: FelderaBackend,
+    runtime_expectation: RuntimeExpectation,
+) -> None:
+    """Fence every source commit through the minimal T02 -> T04 -> T08 circuit."""
+
+    resources = _resources(live_config, "safe08")
+    engine = create_async_engine(live_config.postgres_url, pool_pre_ping=True)
+    execution_pool = AsyncExecutionPool(
+        max_mutation_concurrency=2,
+        max_observation_concurrency=2,
+    )
+    prepared = None
+    sources = None
+    try:
+        await _require_database_sentinel(engine, live_config)
+        pipeline = _tutorial08_pipeline(live_config, resources)
+        sources = await _create_safe_sources(engine, resources, pipeline)
+        rows = await read_fixture_async()
+        batches = tuple(iter_input_batches(rows))
+        assert [len(batch) for batch in batches] == [500] * 7 + [461]
+        await insert_population_rows_async(
+            sources.translated_engine,
+            oracle.default_populations(),
+        )
+
+        prepared = await _prepare_safe(
+            engine,
+            pipeline,
+            backend,
+            runtime_expectation,
+            execution_pool,
+        )
+        assert (await prepared.apply()).applied
+        assert (
+            await prepared.start(
+                resnapshot_acknowledged=True,
+                wait=True,
+                timeout_s=180,
+            )
+        ).state is PipelineState.RUNNING
+
+        phase_deadline = time.monotonic() + _TUTORIAL_08_PHASE_TIMEOUT_SECONDS
+
+        def remaining_phase_time(context: str) -> float:
+            remaining = phase_deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(
+                    f"{context} exceeded the shared "
+                    f"{_TUTORIAL_08_PHASE_TIMEOUT_SECONDS:g}s phase deadline"
+                )
+            return remaining
+
+        accumulated: list[Vaccination] = []
+        expected_prefix_rows = (17, 35, 51, 69, 78, 78, 90, 105)
+        for step, (batch, expected_row_count) in enumerate(
+            zip(batches, expected_prefix_rows, strict=True),
+            start=1,
+        ):
+            await insert_input_batch_async(sources.translated_engine, batch)
+            accumulated.extend(batch)
+            context = f"tutorial8 step={step} input_total={len(accumulated)}"
+
+            expected_count = _normalize_rows(
+                _dataclass_rows((oracle.tutorial_2(accumulated),)),
+                keys=("metric_id",),
+            )
+            await _await_safe_rows(
+                prepared,
+                "t02_record_count",
+                expected_count,
+                keys=("metric_id",),
+                timeout_seconds=remaining_phase_time(f"{context} phase=count"),
+                context=f"{context} phase=count",
+            )
+
+            expected_t08 = _normalize_rows(
+                _dataclass_rows(oracle.tutorial_8(accumulated)),
+                keys=("location", "report_year", "report_month"),
+            )
+            assert len(expected_t08) == expected_row_count
+            assert (
+                await _await_safe_rows(
+                    prepared,
+                    "t08_vaccination_rates",
+                    expected_t08,
+                    keys=("location", "report_year", "report_month"),
+                    timeout_seconds=remaining_phase_time(f"{context} phase=t08"),
+                    context=f"{context} phase=t08",
+                )
+                == expected_t08
             )
     finally:
         await _cleanup_safe(prepared, engine, resources, sources, execution_pool)
@@ -1368,6 +1510,71 @@ _EDGE_COLUMNS = (
 )
 
 
+def _tutorial08_direct_input_spec(pipeline_name: str) -> PipelineSpec:
+    return PipelineSpec(
+        name=pipeline_name,
+        sources=(
+            SourceTable(
+                name="vaccinations",
+                columns=(
+                    ColumnSpec(name="location", sql_type="VARCHAR", nullable=False),
+                    ColumnSpec(name="report_date", sql_type="DATE", nullable=False),
+                    ColumnSpec(name="daily_vaccinations", sql_type="BIGINT", nullable=True),
+                    ColumnSpec(name="source_ordinal", sql_type="BIGINT", nullable=False),
+                ),
+                primary_key=("location", "report_date"),
+                description="Direct Feldera vaccination input for tutorial 08 isolation.",
+            ),
+            SourceTable(
+                name="populations",
+                columns=(
+                    ColumnSpec(name="location", sql_type="VARCHAR", nullable=False),
+                    ColumnSpec(name="population", sql_type="BIGINT", nullable=False),
+                ),
+                primary_key=("location",),
+                description="Direct Feldera population input for tutorial 08 isolation.",
+            ),
+        ),
+        views=(
+            t02_execution.VIEW,
+            t04_aggregation.VIEW,
+            t08_population_join.VIEW,
+        ),
+        description=("Stock-runtime direct-input control for incremental tutorial 08 liveness"),
+    )
+
+
+def _push_tutorial08_direct_populations(
+    backend: FelderaBackend,
+    pipeline_name: str,
+) -> None:
+    backend._pipeline(pipeline_name).input_json(
+        "populations",
+        [item.as_insert_values() for item in oracle.default_populations()],
+        wait=True,
+    )
+
+
+def _push_tutorial08_direct_batch(
+    backend: FelderaBackend,
+    pipeline_name: str,
+    batch: Sequence[Vaccination],
+) -> None:
+    backend._pipeline(pipeline_name).input_json(
+        "vaccinations",
+        [
+            {
+                "location": item.location,
+                "report_date": item.report_date.isoformat(),
+                "daily_vaccinations": item.daily_vaccinations,
+                "source_ordinal": item.source_ordinal,
+            }
+            for item in batch
+        ],
+        wait=True,
+    )
+
+
 def _tutorial11_direct_input_spec(pipeline_name: str) -> PipelineSpec:
     placeholder_cdc = PostgresCDCConfig(
         uri="postgresql://unused:unused@invalid.invalid:5432/unused",
@@ -1441,6 +1648,128 @@ async def _cleanup_direct_input_pipeline(
                 clear_storage=True,
                 missing_ok=False,
             )
+
+
+@pytest.mark.e2e
+async def test_stock_runtime_tutorial08_direct_input_remains_live_across_prefixes() -> None:
+    """Prove T08's incremental SQL path independently of PostgreSQL CDC."""
+
+    profile = os.environ.get(PROFILE_ENV, "stock-negative")
+    if profile == "verified-positive":
+        pytest.skip("stock direct-input conformance belongs to the stock-negative profile")
+    if profile != "stock-negative":
+        pytest.fail(
+            f"{PROFILE_ENV} must be 'stock-negative' or 'verified-positive', got {profile!r}"
+        )
+
+    feldera_url = os.environ.get(FELDERA_URL_ENV, "http://127.0.0.1:58080")
+    backend = FelderaBackend(
+        feldera_url,
+        timeout=300,
+        connection_timeout=10,
+        compilation_timeout=900,
+        image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
+        build_id=_STOCK_FELDERA_BUILD_ID,
+        platform=_STOCK_FELDERA_PLATFORM,
+    )
+    observation_backend = FelderaBackend(
+        feldera_url,
+        timeout=_EXPERIMENTAL_OBSERVATION_HTTP_TIMEOUT_SECONDS,
+        connection_timeout=5,
+        compilation_timeout=30,
+        image_digest=_STOCK_FELDERA_IMAGE_DIGEST,
+        build_id=_STOCK_FELDERA_BUILD_ID,
+        platform=_STOCK_FELDERA_PLATFORM,
+    )
+    runner = BoundedSyncRunner(1)
+    pipeline_name = f"pgviewkit_dbsp_t08_direct_{os.getpid()}_{time.time_ns()}"
+    program = None
+    try:
+        rows = await read_fixture_async()
+        batches = tuple(iter_input_batches(rows))
+        assert [len(batch) for batch in batches] == [500] * 7 + [461]
+        spec = _tutorial08_direct_input_spec(pipeline_name)
+        program = compile_pipeline(spec)
+        assert (await runner.run(backend.status, program.name)).state is PipelineState.NOT_FOUND
+        deployment_identity = hashlib.sha256(
+            f"stock-direct-input\0{program.name}\0{program.program_hash}".encode()
+        ).hexdigest()
+
+        with anyio.fail_after(1_200):
+            await runner.run(
+                backend.deploy,
+                program,
+                deployment_identity=deployment_identity,
+                replace=False,
+                wait=True,
+            )
+            started = await runner.run(
+                backend.start,
+                program.name,
+                wait=True,
+                timeout_s=180,
+            )
+            assert started.state is PipelineState.RUNNING
+            await runner.run(
+                _push_tutorial08_direct_populations,
+                backend,
+                program.name,
+            )
+
+            accumulated: list[Vaccination] = []
+            expected_prefix_rows = (17, 35, 51, 69, 78, 78, 90, 105)
+            for batch, expected_row_count in zip(
+                batches,
+                expected_prefix_rows,
+                strict=True,
+            ):
+                await runner.run(
+                    _push_tutorial08_direct_batch,
+                    backend,
+                    program.name,
+                    batch,
+                )
+                accumulated.extend(batch)
+                await _await_experimental_rows(
+                    runner,
+                    observation_backend,
+                    program,
+                    deployment_identity,
+                    "t02_record_count",
+                    ("metric_id", "record_count"),
+                    {(1, len(accumulated))},
+                )
+                expected_t08 = {
+                    (
+                        item.location,
+                        item.report_year,
+                        item.report_month,
+                        item.cumulative_vaccinations,
+                        item.population,
+                    )
+                    for item in oracle.tutorial_8(accumulated)
+                }
+                assert len(expected_t08) == expected_row_count
+                await _await_experimental_rows(
+                    runner,
+                    observation_backend,
+                    program,
+                    deployment_identity,
+                    "t08_vaccination_rates",
+                    (
+                        "location",
+                        "report_year",
+                        "report_month",
+                        "cumulative_vaccinations",
+                        "population",
+                    ),
+                    expected_t08,
+                )
+    finally:
+        try:
+            await _cleanup_direct_input_pipeline(runner, backend, program)
+        finally:
+            await runner.aclose(timeout_s=30)
 
 
 @pytest.mark.e2e

@@ -14,6 +14,7 @@ ALL_SHARDS = "all"
 SHARDS = (
     "chinook",
     "dbsp-safe",
+    "dbsp-t08",
     "dbsp-t09",
     "dbsp-t10",
     "dbsp-t11",
@@ -29,6 +30,10 @@ EXPECTED_NODE_IDS: dict[str, tuple[str, ...]] = {
         "test_live_feldera_snapshot_rejects_duplicate_declared_view_keys",
         "tests/e2e/test_dbsp_tutorial.py::"
         "test_dbsp_tutorials_01_through_08_match_independent_oracles",
+    ),
+    "dbsp-t08": (
+        "tests/e2e/test_dbsp_tutorial.py::"
+        "test_dbsp_tutorial_08_remains_live_across_committed_prefixes",
     ),
     "dbsp-t09": (
         "tests/e2e/test_dbsp_tutorial.py::"
@@ -48,6 +53,8 @@ EXPECTED_NODE_IDS: dict[str, tuple[str, ...]] = {
 STOCK_PROFILE_NODE_IDS = (
     "tests/e2e/test_chinook_cdc.py::"
     "test_stock_runtime_rejects_native_postgres_cdc_without_pipeline_mutation",
+    "tests/e2e/test_dbsp_tutorial.py::"
+    "test_stock_runtime_tutorial08_direct_input_remains_live_across_prefixes",
     "tests/e2e/test_dbsp_tutorial.py::"
     "test_stock_runtime_tutorial11_direct_input_reaches_exact_10_and_25_rows",
 )
