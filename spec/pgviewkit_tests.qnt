@@ -2062,14 +2062,21 @@ module PgViewKitTests {
         STOCK_RUNTIME.platform == CDC_RUNTIME.platform,
         STOCK_RUNTIME.buildId != CDC_RUNTIME.buildId,
         STOCK_RUNTIME != CDC_RUNTIME,
+        CDC_RUNTIME.version == ATOMIC_CDC_RUNTIME.version,
+        CDC_RUNTIME.revision == ATOMIC_CDC_RUNTIME.revision,
+        CDC_RUNTIME.platform == ATOMIC_CDC_RUNTIME.platform,
+        CDC_RUNTIME.buildId != ATOMIC_CDC_RUNTIME.buildId,
+        CDC_RUNTIME != ATOMIC_CDC_RUNTIME,
         runtimeIdentityOK(STOCK_RUNTIME),
         runtimeIdentityOK(CDC_RUNTIME),
+        runtimeIdentityOK(ATOMIC_CDC_RUNTIME),
         runtimeIdentityOK(QUALIFIED_RUNTIME),
         runtimeIdentityOK(UNATTESTED_RUNTIME),
         ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
         STOCK_RUNTIME_WITH_OBSERVED_DIGEST
           .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
         CDC_RUNTIME.in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        ATOMIC_CDC_RUNTIME.in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
         not(QUALIFIED_RUNTIME
           .in(KNOWN_BROKEN_RUNTIME_IDENTITIES)),
         not(pinnedCapabilityObservationOK(
@@ -2078,6 +2085,10 @@ module PgViewKitTests {
         )),
         pinnedCapabilityObservationOK(
           CDC_RUNTIME,
+          CdcVerified
+        ),
+        pinnedCapabilityObservationOK(
+          ATOMIC_CDC_RUNTIME,
           CdcVerified
         ),
         pinnedCapabilityObservationOK(
@@ -2146,6 +2157,40 @@ module PgViewKitTests {
         state.observedRuntimeIdentity
           .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
         state.runtimeQualificationReason
+          == QualificationKnownBroken,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
+        safety,
+      }))
+
+  run atomicCompletionRuntimeRemainsKnownBrokenTest =
+    init
+      .then(bindRuntimeIdentity(ATOMIC_CDC_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        state.observedRuntimeIdentity == ATOMIC_CDC_RUNTIME,
+        ATOMIC_CDC_RUNTIME
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
+        state.runtimeQualificationReason
+          == QualificationKnownBroken,
+        expectedRuntimeQualification(state)
           == QualificationKnownBroken,
         state.programValidation
           == ValidationBlockedRuntimeQualification,

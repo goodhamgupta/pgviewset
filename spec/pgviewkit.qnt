@@ -528,12 +528,13 @@ module PgViewKit {
   pure val ZERO_TOTALS = GROUPS.mapBy(_ => 0)
 
   // 79 interns the shared 79b56b76... upstream revision; 64 interns
-  // linux/arm64. Build IDs 324000 and 665201 distinguish the official stock
-  // executable from the PR-6652 diagnostic overlay. The future identity is a
-  // formal fixture only: it lets the model check lifecycle behavior after an
-  // official runtime eventually qualifies without claiming that one exists
-  // in the alpha registry. The extra stock observation models a control plane
-  // that reports a digest when the manifest did not require one.
+  // linux/arm64. Build IDs 324000, 665201, and 665202 distinguish the official
+  // stock executable, historical classifier-v1 overlay, and atomic-completion-
+  // v2 overlay. The future identity is a formal fixture only: it lets the model
+  // check lifecycle behavior after an official runtime eventually qualifies
+  // without claiming that one exists in the alpha registry. The extra stock
+  // observation models a control plane that reports a digest when the manifest
+  // did not require one.
   pure val STOCK_RUNTIME: RuntimeIdentity = {
     version: 324,
     revision: 79,
@@ -550,6 +551,15 @@ module PgViewKit {
     platform: 64,
     imageDigestPresent: true,
     imageDigest: 324001,
+  }
+
+  pure val ATOMIC_CDC_RUNTIME: RuntimeIdentity = {
+    version: 324,
+    revision: 79,
+    buildId: 665202,
+    platform: 64,
+    imageDigestPresent: true,
+    imageDigest: 324004,
   }
 
   pure val QUALIFIED_RUNTIME: RuntimeIdentity = {
@@ -593,15 +603,17 @@ module PgViewKit {
       STOCK_RUNTIME,
       STOCK_RUNTIME_WITH_OBSERVED_DIGEST,
       CDC_RUNTIME,
+      ATOMIC_CDC_RUNTIME,
       CDC_RUNTIME_WRONG_DIGEST_EXPECTATION,
       QUALIFIED_RUNTIME,
       UNATTESTED_RUNTIME
     )
 
   // No runtime identity is qualified for native CDC in 0.4.0a1. Stock 0.324.0
-  // and the classifier-only PR-6652 overlay are explicitly known broken. The
-  // non-empty fixture registry is unreachable until a test-only policy action
-  // selects it; production alpha has no corresponding transition.
+  // plus the classifier-only PR-6652 and atomic-completion-v2 overlays are
+  // explicitly known broken. The non-empty fixture registry is unreachable
+  // until a test-only policy action selects it; production alpha has no
+  // corresponding transition.
   pure val ALPHA_QUALIFIED_RUNTIME_IDENTITIES:
     Set[RuntimeIdentity] = Set()
 
@@ -609,7 +621,11 @@ module PgViewKit {
     Set(QUALIFIED_RUNTIME)
 
   pure val KNOWN_BROKEN_RUNTIME_IDENTITIES =
-    Set(STOCK_RUNTIME_WITH_OBSERVED_DIGEST, CDC_RUNTIME)
+    Set(
+      STOCK_RUNTIME_WITH_OBSERVED_DIGEST,
+      CDC_RUNTIME,
+      ATOMIC_CDC_RUNTIME
+    )
 
   pure val POSTGRES_IDENTITY_A: PostgresObservedIdentity = {
     systemIdentifier: 1,
@@ -1564,6 +1580,7 @@ module PgViewKit {
     (capability == CdcVerified)
       .implies(identity.in(Set(
         CDC_RUNTIME,
+        ATOMIC_CDC_RUNTIME,
         QUALIFIED_RUNTIME,
         UNATTESTED_RUNTIME
       )))
@@ -9267,6 +9284,7 @@ module PgViewKit {
     observeKnownControllerLockContention,
     bindRuntimeIdentity(STOCK_RUNTIME),
     bindRuntimeIdentity(CDC_RUNTIME),
+    bindRuntimeIdentity(ATOMIC_CDC_RUNTIME),
     bindRuntimeIdentity(QUALIFIED_RUNTIME),
     bindRuntimeIdentity(UNATTESTED_RUNTIME),
     observeRuntimeIdentity(STOCK_RUNTIME),
@@ -9274,6 +9292,7 @@ module PgViewKit {
       STOCK_RUNTIME_WITH_OBSERVED_DIGEST
     ),
     observeRuntimeIdentity(CDC_RUNTIME),
+    observeRuntimeIdentity(ATOMIC_CDC_RUNTIME),
     observeRuntimeIdentity(QUALIFIED_RUNTIME),
     observeRuntimeIdentity(UNATTESTED_RUNTIME),
     configureDeploymentGeneration(1, 1),

@@ -25,14 +25,20 @@ probe is not deployment qualification.
 
 The package pins Feldera SDK `0.324.0`, and the repository's stock test stack
 pins Feldera runtime `0.324.0`. Stock fails the connector-generation probe. The
-classifier-only overlay passes that narrow probe but is registered as known
-broken after an unresolved combined-workload run stopped integrating a
-transaction-fenced tutorial 09 batch. A later fresh-stack run passed, but did
-not establish a root cause or the recovery evidence required for qualification.
-Neither artifact is eligible for managed deployment.
+historical classifier-only v1 overlay passes that narrow probe but remains
+registered as known broken after a recurring committed-prefix liveness stall.
+Its dated six-shard, 18-file results remain historical evidence.
 
-The repository's test-only Linux/ARM64 overlay applies only the isolated
-classifier fix used by the diagnostic E2E suite.
+The current test-only Linux/ARM64 v2 overlay retains the isolated classifier
+fix and adds a frozen PostgreSQL CDC atomic-completion patch. The repair binds a
+sender's non-cloneable completion token to the terminal FIFO queue entry before
+the queue can wake the controller, so queue flushing cannot overtake sender
+registration and orphan the acknowledgement. It also cancels outstanding
+completion ownership during shutdown. A dedicated tutorial 08 shard checks all
+eight committed OWID prefixes. V2 remains a known-broken diagnostic artifact:
+Feldera's completed-step counter is not an exact acknowledgement frontier when
+output connectors lag, and the overlay has no general durability or recovery
+proof. Stock, v1, and v2 are all ineligible for managed deployment.
 
 Use this release for PostgreSQL schema contracts, generated setup plans,
 mutation-free inspection, API development, and conformance work. Production
@@ -502,15 +508,18 @@ database sentinel before it resets the database or deletes runtime state. It
 generates JUnit and CycloneDX artifacts, binds their hashes in an in-toto
 attestation, verifies the result, and removes the disposable stack.
 
-CI does not rebuild the overlay in the legacy `verified-positive` profile. A separate
-main-only workflow builds it once on native ARM64, verifies its test-only labels,
-pushes `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and records an immutable
-`@sha256:` reference. The diagnostic workflow accepts only that repository and an
-exact digest, pulls it with Podman, and runs the Chinook and DBSP-tutorial shards
-in parallel. Aggregation accepts the diagnostic set only when all six shards
-produce the exact 18 files naming the same manifest, platform, labels, SBOM,
-and image observation. This workflow is not a package-release or runtime-
-qualification gate.
+CI does not rebuild the overlay in the legacy `verified-positive` profile. A
+separate main-only workflow builds v2 once on native ARM64, verifies its
+test-only labels, pushes `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and
+records an immutable `@sha256:` reference. The diagnostic workflow accepts
+only that repository and an exact admitted digest, pulls it with Podman, and
+runs seven fresh-stack shards in parallel: `chinook`, `dbsp-safe`,
+`dbsp-t08`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and `dbsp-t12`. Aggregation
+accepts the diagnostic set only when all seven shards produce the exact 21
+files naming the same manifest, platform, labels, SBOM, and image observation.
+The earlier classifier-v1 workflow used six shards and 18 files; its recorded
+runs are not rewritten as v2 evidence. Neither workflow is a package-release
+or runtime-qualification gate.
 
 Build reproducible wheel and source archives with:
 
@@ -530,7 +539,8 @@ ownership release, and the permanent name tombstone.
 - [Literate Quint specification](https://github.com/goodhamgupta/pgviewset/blob/main/docs/pgviewkit-spec.md)
 - [Chinook dataset and differential workload](https://github.com/goodhamgupta/pgviewset/blob/main/docs/dataset.md)
 - [DBSP tutorial ports and OWID fixture](https://github.com/goodhamgupta/pgviewset/tree/main/examples/dbsp_tutorial)
-- [Test-only Feldera overlay](https://github.com/goodhamgupta/pgviewset/tree/main/tests/infra/feldera-0.324.0-cdc-classifier)
+- [Current test-only Feldera atomic-completion overlay](https://github.com/goodhamgupta/pgviewset/tree/main/tests/infra/feldera-0.324.0-cdc-atomic-completion-v2)
+- [Historical classifier-only v1 overlay](https://github.com/goodhamgupta/pgviewset/tree/main/tests/infra/feldera-0.324.0-cdc-classifier)
 
 PgViewKit is licensed under Apache-2.0. The derived Chinook fixture retains its
 MIT license.

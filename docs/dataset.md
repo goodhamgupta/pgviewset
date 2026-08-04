@@ -208,7 +208,7 @@ from remote secrets. A separate main-only native-ARM64 workflow builds and
 publishes the test-only image once to
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, recording its immutable manifest
 digest. The gate accepts only that repository with `@sha256:`, pulls it with
-Podman, and may run six self-contained Compose shards in parallel. Every shard
+Podman, and may run seven self-contained Compose shards in parallel. Every shard
 starts a fresh PostgreSQL/Feldera stack with fresh volumes, uses its locally
 provisioned sentinel and fixed exact acknowledgements only for the destructive
 step, and tears that stack down after the test. The shard-to-test mapping is
@@ -218,6 +218,7 @@ source-controlled and exact:
 | --- | --- |
 | `chinook` | `tests/e2e/test_chinook_cdc.py::test_chinook_postgres_cdc_reaches_quiescent_batch_equality` |
 | `dbsp-safe` | `tests/e2e/test_dbsp_tutorial.py::test_live_feldera_snapshot_rejects_duplicate_declared_view_keys`; `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorials_01_through_08_match_independent_oracles` |
+| `dbsp-t08` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorial_08_remains_live_across_committed_prefixes` |
 | `dbsp-t09` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorial_09_preserves_transaction_fenced_signed_diffs` |
 | `dbsp-t10` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorials_10_and_11_recursive_path_deltas[t10]` |
 | `dbsp-t11` | `tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorials_10_and_11_recursive_path_deltas[t11]` |
@@ -227,12 +228,21 @@ After pytest succeeds, each runner generates and verifies
 `verified-positive-<shard>.xml`,
 `pgviewkit-feldera-overlay-<shard>.cdx.json`, and
 `pgviewkit-feldera-overlay-<shard>.attestation.json`. Aggregation accepts only
-that exact 18-file inventory. It rejects non-regular, symlinked, empty, missing,
+that exact 21-file inventory. It rejects non-regular, symlinked, empty, missing,
 or extra entries; any missing, unexpected, duplicate, failed, errored, or
 skipped JUnit identity; a command that names another shard; or a mismatch in
 the digest, platform, labels, SBOM, attestation subject, runtime binary, config,
 or image observation. The assembler also requires every matrix job to succeed
 before CI uploads the complete evidence set.
+
+The tutorial 08 liveness case intentionally overlaps the broad tutorials 01–08
+oracle case but runs in its own stack. It commits the 3,961 vaccination rows in
+eight deterministic batches (`500` seven times, then `461`) and checks exact
+tutorial 02 and tutorial 08 rows after every commit. Expected tutorial 08
+cardinalities are `17, 35, 51, 69, 78, 78, 90, 105`; all 16 convergence checks
+share one 300-second phase deadline. This isolates the minimal tutorial
+02→04→08 circuit and turns an orphaned CDC acknowledgement into a reproducible,
+bounded failure.
 
 Fresh-stack sharding shortens the critical path and makes cross-test state
 leakage diagnosable; it does not relax the workload. Tutorial 09 and tutorial
@@ -278,7 +288,8 @@ The auxiliary config digest is
 the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
 This is historical pre-0.4 local test-only evidence. It does not satisfy the
-0.4 six-shard, 18-file GHCR diagnostic evidence set or production admission.
+historical classifier-v1 0.4 six-shard, 18-file GHCR diagnostic evidence set,
+the current v2 seven-shard, 21-file set, or production admission.
 
 The admitted positive workload expands the former
 three-source/two-view smoke case to the complete source and query catalogue

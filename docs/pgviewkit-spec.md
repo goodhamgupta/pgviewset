@@ -44,24 +44,28 @@ probe SQL. It does not prove full Rust compilation, pipeline creation/start,
 PostgreSQL connectivity, snapshot completion, recovery, or deployment
 qualification. The `0.4.0a1` qualification registry is empty.
 
-The diagnostic conformance architecture has two complementary non-release
-lanes. A passing stock-negative diagnostic requires the exact official Feldera
-`0.324.0` runtime to fail the native-CDC probe cleanly without mutation. A
-distinctly identified, fully attested, test-only `linux/arm64` overlay MAY
-apply exactly one semantic Feldera source patch: the one-line
-missing-`PostgresCdcInput` classifier hunk extracted from unmerged upstream
+The diagnostic conformance architecture has complementary non-release lanes. A
+passing stock-negative diagnostic requires the exact official Feldera `0.324.0`
+runtime to fail the native-CDC probe cleanly without mutation. The historical,
+distinctly identified classifier-v1 `linux/arm64` overlay applies exactly one
+semantic Feldera source patch: the one-line missing-`PostgresCdcInput`
+classifier hunk extracted from unmerged upstream
 [PR #6652](https://github.com/feldera/feldera/pull/6652), commit
 [`19b8d33d8b9fc15049a4b78405e2877dc06cd235`](https://github.com/feldera/feldera/commit/19b8d33d8b9fc15049a4b78405e2877dc06cd235)—and
-is expected to exercise the complete 11-table, 198-row micro-Chinook differential
-suite and all 12 DBSP tutorial programs as six isolated evidence shards. Recursive
-tutorial programs remain isolated compiler/runtime conformance and do not enter
-managed-controller support. This diagnostic
-overlay is not an upstream release or a production runtime, and its immutable
-digest is registered as known broken after the tutorial 09 progress stall. The PR-head commit
-changes eight files; every other hunk, including its durability and shutdown
-changes, MUST be excluded. Neither diagnostic lane gates publication of the
-fail-closed alpha package, and passing both lanes does not open the production
-gate.
+its dated six-shard, 18-file executions remain immutable historical evidence.
+The PR-head commit changes eight files; every other hunk, including its
+durability and shutdown changes, MUST be excluded from v1.
+
+The current atomic-completion-v2 overlay retains that frozen classifier input
+and adds one separately frozen PostgreSQL CDC completion-ownership patch. V2
+MUST use a distinct build/runtime identity and MUST run seven isolated evidence
+shards, including a dedicated tutorial 08 committed-prefix liveness shard, for
+exactly 21 evidence files. Recursive tutorial programs remain isolated
+compiler/runtime conformance and do not enter managed-controller support.
+Neither overlay is an upstream release or production runtime. Both immutable
+identities are registered as known broken, the alpha qualification registry is
+empty, and neither diagnostic lane gates publication of the fail-closed alpha
+package or opens the production gate.
 
 The package earns its keep by making five difficult boundaries coherent:
 
@@ -597,7 +601,7 @@ because two executables built from the same upstream source can differ in
 connector behavior. Changing any supplied expected field creates a new identity
 and requires fresh validation and a newer deployment generation.
 
-#### 4.2.1 Test-only CDC overlay
+#### 4.2.1 Test-only CDC overlay identities
 
 At this specification date, Feldera `0.324.0`, revision
 `79b56b76bc4f23b7d518ce5d48c6f5b21b269214`, defines and builds the
@@ -613,43 +617,82 @@ The stock-negative diagnostic lane resolves image-index digest
 `sha256:7eb67e48f6cb0d6e65db56cd07e3bbf297af8c48a2be41b0618839b7ec50ea48`
 to `linux/arm64` manifest
 `sha256:6832945b559795936d3051dd610618f2d0b716117ad3bb95cecf2028479e7ae5`.
-Its build ID is `feldera-official-0.324.0-arm64`. The diagnostic overlay lane
-uses the same exact upstream version, revision, base manifest, source, and
-toolchain, applies only the one-line classifier hunk from PR #6652, and uses build ID
-`pgviewkit-test-postgres-cdc-classifier-v1`. Its final image digest MUST be
-generated and pinned by the build. Both identities use platform `linux/arm64`;
-the distinct build ID is what prevents the overlay from impersonating stock.
-The normative test inputs are locked in
+Its build ID is `feldera-official-0.324.0-arm64`. The historical classifier-v1
+lane uses the same exact upstream version, revision, base manifest, source, and
+toolchain, applies only the one-line classifier hunk from PR #6652, and uses
+build ID `pgviewkit-test-postgres-cdc-classifier-v1`. Its final image digest
+MUST be generated and pinned by the build. Both identities use platform
+`linux/arm64`; the distinct build ID prevents v1 from impersonating stock. The
+normative v1 test inputs are locked in
 [`tests/infra/feldera-0.324.0-cdc-classifier/provenance.lock.json`](../tests/infra/feldera-0.324.0-cdc-classifier/provenance.lock.json);
 the disposable stack is
 [`compose.verified-e2e.yaml`](../compose.verified-e2e.yaml).
 
+The current v2 lane retains the exact classifier-v1 patch and applies one
+separately frozen PostgreSQL CDC atomic-completion patch to the same pinned
+source/base/toolchain. It MUST use build ID
+`pgviewkit-test-postgres-cdc-atomic-completion-v2`, platform `linux/arm64`, and
+a separately generated immutable manifest. Its ordered source inputs are locked
+in
+[`tests/infra/feldera-0.324.0-cdc-atomic-completion-v2/provenance.lock.json`](../tests/infra/feldera-0.324.0-cdc-atomic-completion-v2/provenance.lock.json).
+V2 MUST NOT reuse v1's identity or evidence, and its final manifest MUST NOT be
+an input to its own source build.
+
 Hosted construction is a separate main-only native-ARM64 workflow. It verifies
 the local image before authenticating, publishes only
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test`, and emits the immutable manifest
-reference. The diagnostic workflow MUST accept only
+reference. The current diagnostic workflow MUST accept only
 `ghcr.io/goodhamgupta/pgviewkit-feldera-test@sha256:<64 lowercase hex>`, resolve
-it once, pull it with Podman, and supply that exact reference to six parallel
-shards: `chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and
-`dbsp-t12`. Each shard MUST run in a fresh self-contained PostgreSQL/Feldera
-Compose stack with fresh volumes. The exact source-controlled pytest allocation
+it once, pull it with Podman, and supply that exact reference to seven parallel
+shards: `chinook`, `dbsp-safe`, `dbsp-t08`, `dbsp-t09`, `dbsp-t10`,
+`dbsp-t11`, and `dbsp-t12`. Each shard MUST run in a fresh self-contained
+PostgreSQL/Feldera Compose stack with fresh volumes. The exact source-controlled pytest allocation
 is one Chinook case; the duplicate-serving-key and tutorials 01–08 cases in
-`dbsp-safe`; tutorial 09; the separately addressed `[t10]` and `[t11]`
-parameter cases; and tutorial 12. No positive shard may rebuild the overlay,
+`dbsp-safe`; the dedicated tutorial 08 liveness case; tutorial 09; the
+separately addressed `[t10]` and `[t11]` parameter cases; and tutorial 12. No
+positive shard may rebuild the overlay,
 select a mutable tag, add a testcase, or omit one of those exact cases.
 
 Each shard MUST produce exactly three files named
 `verified-positive-<shard>.xml` (a legacy internal filename),
 `pgviewkit-feldera-overlay-<shard>.cdx.json`, and
 `pgviewkit-feldera-overlay-<shard>.attestation.json`. Aggregation MUST require
-the exact 18 non-empty regular files with no symlinks or additional entries.
+the exact 21 non-empty regular files with no symlinks or additional entries.
 For every shard it MUST verify that the JUnit `(file, classname, name)` set
 exactly equals the source manifest, all required cases passed, the attested
 command names that shard, the JUnit and SBOM hashes match, and the attestation
 subject and manifest/platform/label/config/runtime-binary/image observations
-are identical across all six shards. Any missing, unexpected, duplicate,
+are identical across all seven shards. Any missing, unexpected, duplicate,
 failed, errored, skipped, malformed, or identity-mismatched evidence, or any
 non-successful matrix job, MUST fail the complete diagnostic set closed.
+
+The v2 adapter patch MUST maintain exclusive completion-token ownership for
+each CDC step. It MUST stage fallible conversion/reservation work before shared
+publication; attach the one non-cloneable token to the terminal FIFO entry
+before that entry can wake the controller; preserve a controller nudge for
+zero-row and tail cases; transfer the token to the completion watcher before
+replying to the producer; treat closed watcher delivery as fatal; and cancel
+producer-, queue-, or watcher-owned tokens on failure and shutdown. Paused and
+table-error waits that precede global sender registration MUST also observe
+local shutdown. The forbidden state is a published/flushed terminal entry whose
+token remains only in producer-local state and has no future completion owner.
+
+The dedicated `dbsp-t08` shard MUST run
+`tests/e2e/test_dbsp_tutorial.py::test_dbsp_tutorial_08_remains_live_across_committed_prefixes`.
+It MUST commit the 3,961-row OWID source as batches of
+`500, 500, 500, 500, 500, 500, 500, 461`; after each commit it MUST require
+exact tutorial 02 and tutorial 08 rows. Tutorial 08 result cardinalities MUST be
+`17, 35, 51, 69, 78, 78, 90, 105`. Its 16 convergence fences MUST share one
+300-second phase deadline, and backend retry waits MUST NOT exceed the caller's
+remaining operation deadline.
+
+Passing this case proves only that the observed sender-publication inversion
+did not recur for those prefixes. Feldera's `total_completed_steps` value is
+not modeled or claimed as an exact initiated-step acknowledgement frontier
+while output connectors can lag. V2 supplies no general source commit barrier,
+sink catch-up, checkpoint, recovery, durability, exactly-once, or
+read-your-writes guarantee. Its exact identity MUST remain known broken,
+production-ineligible, and absent from every qualified-runtime registry.
 
 The qualification registry shipped in source and in the wheel remains empty.
 For the exact provenance-checked overlay only, the E2E harness MAY use a
@@ -665,8 +708,9 @@ is test code excluded from the wheel and cannot alter source-controlled release
 admission. Evidence produced through it is diagnostic only.
 
 Parallel fresh-stack sharding is only a performance and diagnostic change. It
-MUST NOT waive tutorial 09 or tutorial 11 after a failed combined run. In that
-observed run, tutorial 09 committed a fifth 500-row batch, but
+MUST NOT waive tutorial 08, tutorial 09, or tutorial 11 after a failed run. In
+the historical classifier-v1 observed run, tutorial 09 committed a fifth
+500-row batch, but
 `t02_record_count` remained at 2,000 instead of 2,500 for 278.566 seconds over
 748 observations; the expected Feldera CDC/view acknowledgement did not arrive.
 Tutorial 11 also failed to converge. The observation establishes a liveness
@@ -691,8 +735,10 @@ general managed-recursion requirements in section 5.1.
 
 The overlay build/run MUST emit and retain provenance containing the upstream
 version/revision, base index and resolved platform-manifest digests, broad
-PR-head commit plus exact extracted-hunk content hash, build recipe/context and
-toolchain, build ID, platform, final OCI manifest digest, deterministic
+PR-head commit plus exact extracted classifier-hunk content hash, the exact v2
+atomic-completion patch content hash and ordered patch-set hash when building
+v2, build recipe/context and toolchain, build ID, platform, final OCI manifest
+digest, deterministic
 CycloneDX 1.6 SBOM, complete JUnit XML, and an in-toto attestation whose subject
 is that OCI manifest digest and whose predicate binds and revalidates both
 evidence hashes. The image config digest is auxiliary, not the attestation
@@ -717,18 +763,20 @@ operator/build-system-supplied identity values and observed server
 version/revision. It does not query a registry, verify signatures or SBOMs, or
 remotely attest the process behind a URL.
 
-The overlay experiment MUST stop without adding another Feldera patch when any
-of the following is true:
+The v2 overlay experiment MUST stop without adding a third Feldera patch when
+any of the following is true:
 
-- the source change is not exactly the one-line classifier hunk extracted from
-  PR #6652 head `19b8d33d…cd235`;
-- another semantic Feldera source patch or connector/recovery workaround is
+- either source patch is not exactly its frozen, ordered input (the one-line
+  classifier hunk extracted from PR #6652 head `19b8d33d…cd235` and the atomic
+  completion-ownership patch);
+- a third semantic Feldera source patch or connector/recovery workaround is
   needed;
 - base, platform, recipe, SBOM, final digest, or test provenance is missing;
 - the compile-time PostgreSQL archive is missing, duplicated, or fails the
   pinned SHA-256 assertion;
 - capability admission, Chinook equality, pause/write/resume convergence,
   terminal forced stop, or safe cleanup fails;
+- an ownership/shutdown regression or declared operation deadline is violated;
 - the overlay is proposed for production use.
 
 An official, supported release containing the classifier fix retires the
@@ -739,7 +787,7 @@ admission. The isolated shards are diagnostic, not an alpha-package gate.
 Production native CDC remains blocked until an official unmodified runtime
 satisfies the complete qualification gate. Requiring that candidate to pass the
 case does not assert which subsystem caused the current failure.
-Failure of the one-patch experiment does not authorize a growing private fork;
+Failure of the two-patch v2 experiment does not authorize a growing private fork;
 another ingestion path is a new architecture decision.
 
 `validate_program` is non-mutating with respect to every remote and data-plane
@@ -2566,8 +2614,8 @@ Generation two is a real program change and adds:
 | --- | --- | --- |
 | `album_track_summary` | `Album`, `Track` | one left-joined row per album with `album_id`, `album_title`, `track_count`, and `total_milliseconds`, retaining zero-track albums |
 
-The positive live Feldera E2E diagnostic is restricted to the exact, attested
-one-patch overlay. The retained passing run checks:
+The current positive live Feldera E2E diagnostic is restricted to the exact,
+attested two-patch v2 overlay. A passing run is required to check:
 
 1. all eleven secret-free source contracts and all 198 baseline rows;
 2. initial convergence of all ten materialized views;
@@ -2672,13 +2720,14 @@ The database reset safety contract is normative:
 
 The verified Compose database provisions its local sentinel during first
 initialization; external targets require independent provisioning. The
-protected diagnostic workflow uses six self-contained `ubuntu-24.04-arm` Podman shards in a
-non-cancelling matrix with parallelism capped at six; it does not consume remote
+protected diagnostic workflow uses seven self-contained `ubuntu-24.04-arm`
+Podman shards in a non-cancelling matrix with parallelism capped at seven; it
+does not consume remote
 connection, sentinel, or acknowledgement secrets. Every shard starts a fresh
 Compose stack and volumes, then generates and immediately verifies complete
 JUnit XML, a deterministic CycloneDX 1.6 SBOM, and an in-toto attestation whose
 subject is the pulled Podman OCI manifest digest and whose predicate binds and
-revalidates the JUnit and SBOM hashes. A final job validates all 18 exact files,
+revalidates the JUnit and SBOM hashes. A final job validates all 21 exact files,
 the source-controlled testcase identities and commands, every matrix result,
 and the common digest and image observations before upload. The supported local
 reproduction path is Podman-only:
@@ -2709,7 +2758,8 @@ and the pipeline-manager binary SHA-256 is
 `967c24de72c6c5c5c3fd063b8a37294b45022e6a8f074532198f37f5caf95d3b`.
 `verify --require-passed` succeeded and the predicate explicitly records
 `production_eligible=false`. This historical one-shard result does not satisfy
-the 0.4 six-shard, 18-file GHCR diagnostic evidence set.
+the historical classifier-v1 0.4 six-shard, 18-file GHCR diagnostic evidence
+set or the current v2 seven-shard, 21-file set.
 
 The paired official-negative and overlay-positive diagnostics are optional
 runtime-investigation evidence, not alpha package conformance or publication
@@ -3447,12 +3497,13 @@ module PgViewKit {
   pure val ZERO_TOTALS = GROUPS.mapBy(_ => 0)
 
   // 79 interns the shared 79b56b76... upstream revision; 64 interns
-  // linux/arm64. Build IDs 324000 and 665201 distinguish the official stock
-  // executable from the PR-6652 diagnostic overlay. The future identity is a
-  // formal fixture only: it lets the model check lifecycle behavior after an
-  // official runtime eventually qualifies without claiming that one exists
-  // in the alpha registry. The extra stock observation models a control plane
-  // that reports a digest when the manifest did not require one.
+  // linux/arm64. Build IDs 324000, 665201, and 665202 distinguish the official
+  // stock executable, historical classifier-v1 overlay, and atomic-completion-
+  // v2 overlay. The future identity is a formal fixture only: it lets the model
+  // check lifecycle behavior after an official runtime eventually qualifies
+  // without claiming that one exists in the alpha registry. The extra stock
+  // observation models a control plane that reports a digest when the manifest
+  // did not require one.
   pure val STOCK_RUNTIME: RuntimeIdentity = {
     version: 324,
     revision: 79,
@@ -3469,6 +3520,15 @@ module PgViewKit {
     platform: 64,
     imageDigestPresent: true,
     imageDigest: 324001,
+  }
+
+  pure val ATOMIC_CDC_RUNTIME: RuntimeIdentity = {
+    version: 324,
+    revision: 79,
+    buildId: 665202,
+    platform: 64,
+    imageDigestPresent: true,
+    imageDigest: 324004,
   }
 
   pure val QUALIFIED_RUNTIME: RuntimeIdentity = {
@@ -3512,15 +3572,17 @@ module PgViewKit {
       STOCK_RUNTIME,
       STOCK_RUNTIME_WITH_OBSERVED_DIGEST,
       CDC_RUNTIME,
+      ATOMIC_CDC_RUNTIME,
       CDC_RUNTIME_WRONG_DIGEST_EXPECTATION,
       QUALIFIED_RUNTIME,
       UNATTESTED_RUNTIME
     )
 
   // No runtime identity is qualified for native CDC in 0.4.0a1. Stock 0.324.0
-  // and the classifier-only PR-6652 overlay are explicitly known broken. The
-  // non-empty fixture registry is unreachable until a test-only policy action
-  // selects it; production alpha has no corresponding transition.
+  // plus the classifier-only PR-6652 and atomic-completion-v2 overlays are
+  // explicitly known broken. The non-empty fixture registry is unreachable
+  // until a test-only policy action selects it; production alpha has no
+  // corresponding transition.
   pure val ALPHA_QUALIFIED_RUNTIME_IDENTITIES:
     Set[RuntimeIdentity] = Set()
 
@@ -3528,7 +3590,11 @@ module PgViewKit {
     Set(QUALIFIED_RUNTIME)
 
   pure val KNOWN_BROKEN_RUNTIME_IDENTITIES =
-    Set(STOCK_RUNTIME_WITH_OBSERVED_DIGEST, CDC_RUNTIME)
+    Set(
+      STOCK_RUNTIME_WITH_OBSERVED_DIGEST,
+      CDC_RUNTIME,
+      ATOMIC_CDC_RUNTIME
+    )
 
   pure val POSTGRES_IDENTITY_A: PostgresObservedIdentity = {
     systemIdentifier: 1,
@@ -4483,6 +4549,7 @@ module PgViewKit {
     (capability == CdcVerified)
       .implies(identity.in(Set(
         CDC_RUNTIME,
+        ATOMIC_CDC_RUNTIME,
         QUALIFIED_RUNTIME,
         UNATTESTED_RUNTIME
       )))
@@ -12186,6 +12253,7 @@ module PgViewKit {
     observeKnownControllerLockContention,
     bindRuntimeIdentity(STOCK_RUNTIME),
     bindRuntimeIdentity(CDC_RUNTIME),
+    bindRuntimeIdentity(ATOMIC_CDC_RUNTIME),
     bindRuntimeIdentity(QUALIFIED_RUNTIME),
     bindRuntimeIdentity(UNATTESTED_RUNTIME),
     observeRuntimeIdentity(STOCK_RUNTIME),
@@ -12193,6 +12261,7 @@ module PgViewKit {
       STOCK_RUNTIME_WITH_OBSERVED_DIGEST
     ),
     observeRuntimeIdentity(CDC_RUNTIME),
+    observeRuntimeIdentity(ATOMIC_CDC_RUNTIME),
     observeRuntimeIdentity(QUALIFIED_RUNTIME),
     observeRuntimeIdentity(UNATTESTED_RUNTIME),
     configureDeploymentGeneration(1, 1),
@@ -14416,14 +14485,21 @@ module PgViewKitTests {
         STOCK_RUNTIME.platform == CDC_RUNTIME.platform,
         STOCK_RUNTIME.buildId != CDC_RUNTIME.buildId,
         STOCK_RUNTIME != CDC_RUNTIME,
+        CDC_RUNTIME.version == ATOMIC_CDC_RUNTIME.version,
+        CDC_RUNTIME.revision == ATOMIC_CDC_RUNTIME.revision,
+        CDC_RUNTIME.platform == ATOMIC_CDC_RUNTIME.platform,
+        CDC_RUNTIME.buildId != ATOMIC_CDC_RUNTIME.buildId,
+        CDC_RUNTIME != ATOMIC_CDC_RUNTIME,
         runtimeIdentityOK(STOCK_RUNTIME),
         runtimeIdentityOK(CDC_RUNTIME),
+        runtimeIdentityOK(ATOMIC_CDC_RUNTIME),
         runtimeIdentityOK(QUALIFIED_RUNTIME),
         runtimeIdentityOK(UNATTESTED_RUNTIME),
         ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
         STOCK_RUNTIME_WITH_OBSERVED_DIGEST
           .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
         CDC_RUNTIME.in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        ATOMIC_CDC_RUNTIME.in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
         not(QUALIFIED_RUNTIME
           .in(KNOWN_BROKEN_RUNTIME_IDENTITIES)),
         not(pinnedCapabilityObservationOK(
@@ -14432,6 +14508,10 @@ module PgViewKitTests {
         )),
         pinnedCapabilityObservationOK(
           CDC_RUNTIME,
+          CdcVerified
+        ),
+        pinnedCapabilityObservationOK(
+          ATOMIC_CDC_RUNTIME,
           CdcVerified
         ),
         pinnedCapabilityObservationOK(
@@ -14500,6 +14580,40 @@ module PgViewKitTests {
         state.observedRuntimeIdentity
           .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
         state.runtimeQualificationReason
+          == QualificationKnownBroken,
+        state.programValidation
+          == ValidationBlockedRuntimeQualification,
+        state.lastError == RuntimeCapabilityMissing,
+        not(runtimeQualificationAdmits(state)),
+        not(deploymentAdmitted(state)),
+        not(state.deployed),
+        not(state.deploymentEnabled),
+        state.ledgerGeneration == 0,
+        state.status == NotFound,
+        safety,
+      }))
+
+  run atomicCompletionRuntimeRemainsKnownBrokenTest =
+    init
+      .then(bindRuntimeIdentity(ATOMIC_CDC_RUNTIME))
+      .then(recordNativeCdcCapability(CdcVerified))
+      .then(recordVerifiedPostgresPreflight)
+      .then(recordConnectorStateStore(
+        StoreReady,
+        DdlGranted
+      ))
+      .then(bindPostgresPreflightEvidence)
+      .then(acceptAlphaRelease)
+      .then(validateProgram)
+      .then(check(and {
+        state.nativeCdcCapability == CdcVerified,
+        state.observedRuntimeIdentity == ATOMIC_CDC_RUNTIME,
+        ATOMIC_CDC_RUNTIME
+          .in(KNOWN_BROKEN_RUNTIME_IDENTITIES),
+        ALPHA_QUALIFIED_RUNTIME_IDENTITIES.size() == 0,
+        state.runtimeQualificationReason
+          == QualificationKnownBroken,
+        expectedRuntimeQualification(state)
           == QualificationKnownBroken,
         state.programValidation
           == ValidationBlockedRuntimeQualification,
@@ -16236,8 +16350,8 @@ does not use them.
 | Lock/ledger lifecycle errors are detached; uncertain advisory state invalidates its session; known contention does not; cleanup cannot mask the primary body error | `raiseControllerBodyError`, `failControllerLifecycleCleanup`, `failControllerAdvisoryAcquireOrRelease`, `observeKnownControllerLockContention`, `controllerLifecycleInvariant`, `controllerCleanupFailureCannotMaskBodyErrorTest`, `uncertainAdvisoryProtocolInvalidatesSessionAndPreservesBodyTest`, `knownTryLockContentionDoesNotInvalidateSessionTest` |
 | Immutable required runtime fields with conditional expected-digest matching | `bindRuntimeIdentity`, `runtimeIdentityOK`, `runtimeIdentityMatchesExpected`, `runtimeAdmissionInvariant`, `validationIsNonMutatingAndIdentityBoundTest`, `runtimeBuildAndPlatformAreIdentityDimensionsTest`, `omittedExpectedDigestAcceptsObservedDigestTest` |
 | Runtime-version and platform-compiler environment overrides are outside the authenticated program and fail closed | `deploymentEnvironmentOverridesAbsent`, `observeRuntimeVersionEnvironmentOverride`, `observePlatformCompilerEnvironmentOverride`, `ValidationBlockedRuntimeOverride`, `runtimeAndPlatformCompilerEnvironmentOverridesAreRejectedTest` |
-| Narrow `validate_program` endpoint-generation probe, separate from deployment qualification | `recordNativeCdcCapability`, `STOCK_RUNTIME`, `CDC_RUNTIME`, `QUALIFIED_RUNTIME`, `pinnedCapabilityObservationOK`, `runtimeBuildAndPlatformAreIdentityDimensionsTest`, `unsupportedStockRuntimeCleanlyBlocksTest` |
-| Exact runtime qualification fails closed for `KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, and `IDENTITY_MISMATCH`; the alpha registry is empty and a verified probe alone cannot admit deployment | `RuntimeQualificationReason`, `ALPHA_QUALIFIED_RUNTIME_IDENTITIES`, `KNOWN_BROKEN_RUNTIME_IDENTITIES`, `expectedRuntimeQualification`, `runtimeQualificationAdmits`, `runtimeAdmissionInvariant`, `verifiedProbeCannotBypassEmptyAlphaQualificationRegistryTest`, `knownBrokenRuntimeCannotBeQualifiedByVerifiedProbeTest`, `unattestedRuntimeIdentityFailsAsUnknownTest`, `suppliedExpectedDigestMustMatchObservationTest`, `unknownNativeCdcCapabilityFailsClosedTest` |
+| Narrow `validate_program` endpoint-generation probe, separate from deployment qualification | `recordNativeCdcCapability`, `STOCK_RUNTIME`, `CDC_RUNTIME`, `ATOMIC_CDC_RUNTIME`, `QUALIFIED_RUNTIME`, `pinnedCapabilityObservationOK`, `runtimeBuildAndPlatformAreIdentityDimensionsTest`, `unsupportedStockRuntimeCleanlyBlocksTest` |
+| Exact runtime qualification fails closed for `KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, and `IDENTITY_MISMATCH`; classifier-v1 and atomic-completion-v2 are separate known-broken identities, the alpha registry is empty, and a verified probe alone cannot admit deployment | `RuntimeQualificationReason`, `ALPHA_QUALIFIED_RUNTIME_IDENTITIES`, `KNOWN_BROKEN_RUNTIME_IDENTITIES`, `expectedRuntimeQualification`, `runtimeQualificationAdmits`, `runtimeAdmissionInvariant`, `verifiedProbeCannotBypassEmptyAlphaQualificationRegistryTest`, `knownBrokenRuntimeCannotBeQualifiedByVerifiedProbeTest`, `atomicCompletionRuntimeRemainsKnownBrokenTest`, `unattestedRuntimeIdentityFailsAsUnknownTest`, `suppliedExpectedDigestMustMatchObservationTest`, `unknownNativeCdcCapabilityFailsClosedTest` |
 | Randomized formal exploration checks both production alpha fail-closed admission and a non-vacuous hypothetical qualified lifecycle/data plane without adding the fixture transition to production `step` | `alphaFailClosedQualificationInvariant`, `selectFutureQualifiedRuntimeFixture`, `PgViewKitQualifiedSimulation`, `qualifiedSimulationInit`, `qualifiedSimulationStep`, `qualifiedFixtureAdmissionInvariant`, `qualifiedDataPlaneSeedInvariant` |
 | Structured exact-one PostgreSQL CDC source contract | `compiledDeploymentContractAdmissible`, `recordCompiledDeploymentContract`, `runtimeAdmissionInvariant`, `structuredExactSourceConnectorContractIsMandatoryTest` |
 | Native CDC UNKNOWN fails closed | `expectedValidation`, `unknownNativeCdcCapabilityFailsClosedTest` |

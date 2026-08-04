@@ -13,7 +13,7 @@ contract but carries no production support claim.
 | FastAPI | declared `>=0.116,<1`; lock tested at 0.140.0 | Minimum/latest async unary APIs and bounded streaming |
 | Durable control | Schema v3 operation ledger and immutable terminal receipts | Safe unattended cross-process takeover after durably observed worker completion or equivalent reconciliation |
 | Feldera SDK | exactly 0.324.0 | Exact SDK/server pair qualified together |
-| Feldera server | 0.324.0 stock-negative plus a known-broken diagnostic overlay; no qualified runtime | Eligible unmodified image by immutable digest |
+| Feldera server | 0.324.0 stock-negative plus known-broken classifier-v1 and atomic-completion-v2 diagnostic overlays; no qualified runtime | Eligible unmodified image by immutable digest |
 | Linux | ARM64 diagnostic overlay lane | AMD64 and ARM64 qualified-official-runtime gates |
 
 The stable compatibility table will name exact Feldera SDK/server tuples. A
@@ -23,14 +23,41 @@ correctness.
 ## Current runtime qualification block
 
 The legacy `verified-positive` profile name denotes a diagnostic overlay lane,
-not a release or support verdict. It runs six exact, fresh-stack Podman shards:
-`chinook`, `dbsp-safe`, `dbsp-t09`, `dbsp-t10`, `dbsp-t11`, and `dbsp-t12`.
-All six are mandatory. The assembler accepts exactly three authenticated files
-per shard (JUnit, CycloneDX, and in-toto), requires their exact
-source-controlled testcase identities and commands, and rejects any missing,
+not a release or support verdict. Its current v2 matrix runs seven exact,
+fresh-stack Podman shards: `chinook`, `dbsp-safe`, `dbsp-t08`, `dbsp-t09`,
+`dbsp-t10`, `dbsp-t11`, and `dbsp-t12`. All seven are mandatory. The assembler
+accepts exactly three authenticated files per shard (JUnit, CycloneDX, and
+in-toto), for 21 files in total, and requires their exact
+source-controlled testcase identities and commands. It rejects any missing,
 extra, duplicate, skipped, failed, or image-mismatched evidence. Parallelism
 reduces elapsed time and fresh stacks separate prior state; neither property
 changes the acceptance criteria.
+
+The dedicated `dbsp-t08` shard commits the 3,961-row OWID input as seven
+500-row transactions and one 461-row transaction. After every prefix it
+requires exact tutorial 02 and tutorial 08 oracles; the tutorial 08 result
+cardinalities are `17, 35, 51, 69, 78, 78, 90, 105`. Its 16 convergence fences
+share one 300-second phase deadline. This makes a missing acknowledgement a
+bounded, prefix-local failure rather than allowing retries to extend the shard
+indefinitely.
+
+V2 addresses a concrete Feldera `0.324.0` PostgreSQL CDC sender-publication
+race. A queue entry could wake the controller before the sender became visible
+in the global pending-sender collection; a queue flush could then overtake
+sender registration and orphan the ETL completion acknowledgement. The patch
+stages fallible work first, attaches the one-owner completion token to the
+terminal FIFO queue entry before publication, hands ownership to the watcher
+before returning the controller response, and cancels producer-, queue-, and
+watcher-owned completions during shutdown. Closed watcher delivery is fatal,
+not success. Focused Rust regressions cover normal, zero-row, tail, failure,
+and shutdown ownership paths.
+
+That repair is deliberately not a production qualification. Feldera's
+`total_completed_steps` observation is not an exact initiated-step
+acknowledgement frontier while output connectors can lag, and v2 supplies no
+general checkpoint, recovery, or durability proof. The exact v2 identity is
+therefore registered as known broken and production-ineligible even if all
+seven diagnostic shards pass. The alpha qualified-runtime set remains empty.
 
 The previous combined run measured a tutorial 09 liveness failure after the
 fifth committed 500-row batch: `t02_record_count` stayed at 2,000 rather than
@@ -64,11 +91,12 @@ requires tutorial 11's exact 10-row and 25-row oracles under direct input,
 independently of CDC. This validates the fixture, not managed recursive-query
 support; the general semantic and resource-policy blockers remain.
 
-The complete 18-file set is diagnostic evidence only. It neither gates the
-alpha Python package nor qualifies a runtime. TestPyPI publication may proceed
-after the package, formal model, exact wheel, and fail-closed admission tests
-pass. Managed native PostgreSQL CDC remains unavailable until an official,
-unmodified Feldera runtime contains a supportable classifier fix and passes the
+The dated v1 18-file sets and the current v2 21-file set are diagnostic evidence
+only. Neither gates the alpha Python package nor qualifies a runtime. TestPyPI
+publication may proceed after the package, formal model, exact wheel, and
+fail-closed admission tests pass. Managed native PostgreSQL CDC remains
+unavailable until an official, unmodified Feldera runtime contains a supportable
+classifier fix and passes the
 required liveness, recovery, identity, and differential tests. Recursion is a
 separate capability: tutorial 11 can block a recursion claim without blocking
 the non-recursive Python package. Passing the private overlay cannot satisfy a
@@ -77,7 +105,8 @@ runtime qualification requirement.
 Runtime admission combines three independent facts: the live endpoint-generation
 probe, the exact immutable runtime identity, and a source-controlled
 qualification registry. The alpha registry is empty. Stock index/platform
-digests and the classifier overlay digest are registered as known broken.
+digests, the historical classifier-v1 overlay digest, and the
+atomic-completion-v2 overlay digest are registered as known broken.
 `KNOWN_BROKEN`, `UNQUALIFIED_RUNTIME`, `UNKNOWN_RUNTIME`, `PROBE_FAILED`, and
 `IDENTITY_MISMATCH` all reject before mutation; there is no public force bypass.
 

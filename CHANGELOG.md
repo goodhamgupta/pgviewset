@@ -3,6 +3,29 @@
 PgViewKit follows [Semantic Versioning](https://semver.org/). This file records
 user-visible API, behavior, compatibility, and operational changes.
 
+## Unreleased
+
+### Fixed
+
+- Repaired the Feldera `0.324.0` PostgreSQL CDC diagnostic runtime's completion-
+  ownership race: a CDC sender completion token is now attached atomically to
+  the terminal FIFO queue entry before the queue can wake the controller, and
+  shutdown explicitly cancels every remaining owner.
+- Added a dedicated tutorial 08 committed-prefix liveness regression covering
+  all eight OWID input batches and exact tutorial 02/tutorial 08 results after
+  every commit. Feldera HTTP retry sleeps are bounded by the caller's operation
+  deadline so a failed fence cannot silently outlive its phase budget.
+
+### Changed
+
+- Replaced the current classifier-only diagnostic candidate with a separately
+  identified v2 atomic-completion overlay. The protected diagnostic now has
+  seven fresh-stack shards and requires exactly 21 authenticated evidence
+  files. The v2 runtime remains known broken, diagnostic-only, and
+  production-ineligible; the alpha qualification registry remains empty.
+- Retained the classifier-only v1 image and its six-shard, 18-file runs as
+  immutable historical evidence rather than relabeling them as the repair.
+
 ## 0.4.0a1 - 2026-08-03
 
 ### Added
