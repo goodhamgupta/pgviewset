@@ -133,7 +133,7 @@ jobs:
         run: ./scripts/run_verified_overlay_e2e.sh
 
       - name: Upload shard evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pgviewkit-verified-positive-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload shard failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pgviewkit-diagnostics-verified-positive-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: evidence/
@@ -199,7 +199,7 @@ jobs:
 
       - name: Upload complete diagnostic evidence
         if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pgviewkit-verified-positive-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
